@@ -53,6 +53,10 @@ services:
       INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD}
       RUST_LOG: ${LOG_LEVEL:-info}
       ENABLE_DOCS: ${ENABLE_DOCS:-false}
+      # SSRF security: default to false. Set to true to allow routing to local
+      # LLM servers (localhost, 127.0.0.1, [::1]). Do not enable in untrusted
+      # multi-tenant production.
+      ALLOW_LOCALHOST_UPSTREAMS: ${ALLOW_LOCALHOST_UPSTREAMS:-false}
     ports:
       - "${SERVER_PORT:-3000}:3000"
     healthcheck:
