@@ -152,6 +152,72 @@ class HyperInferClient:
         """
         ...
 
+    async def init_with_registry(self, registry_wrapper: ProviderRegistryWrapper) -> None:
+        """Initialize the client with a shared provider registry.
+
+        Args:
+            registry_wrapper: A ProviderRegistryWrapper instance containing
+                Python-registered providers.
+        """
+        ...
+
+class ProviderRegistryWrapper:
+    """Wrapper around the Rust provider registry for Python interop.
+
+    Allows Python code to register custom provider callables that can be
+    used by the HyperInferClient for LLM calls.
+    """
+
+    def __init__(self) -> None: ...
+    def register_provider(
+        self,
+        name: str,
+        chat_callable: Any,
+        stream_callable: Any | None = None,
+    ) -> None:
+        """Register a custom provider.
+
+        Args:
+            name: Provider name (e.g., "my-custom-provider").
+            chat_callable: Async callable for chat requests.
+            stream_callable: Optional async callable for streaming requests.
+        """
+        ...
+
+    def unregister_provider(self, name: str) -> bool:
+        """Unregister a provider by name.
+
+        Args:
+            name: Provider name to unregister.
+
+        Returns:
+            True if the provider was found and removed, False otherwise.
+        """
+        ...
+
+    def list_providers(self) -> list[str]:
+        """List all registered provider names."""
+        ...
+
+    def contains(self, name: str) -> bool:
+        """Check if a provider is registered.
+
+        Args:
+            name: Provider name to check.
+
+        Returns:
+            True if the provider is registered, False otherwise.
+        """
+        ...
+
+def create_provider_registry() -> ProviderRegistryWrapper:
+    """Create a new provider registry wrapper.
+
+    Returns:
+        A new ProviderRegistryWrapper instance.
+    """
+    ...
+
 class ChunkStream:
     """Async iterator over SSE token chunks.  Returned by :meth:`HyperInferClient.chat_stream`."""
 

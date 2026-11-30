@@ -328,6 +328,36 @@ impl HyperInferClient {
         })
     }
 
+    /// Flush pending state and release underlying Rust client resources.
+    ///
+    /// Safe to call multiple times, including on an uninitialized client.
+    pub fn close<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
+        let inner = self.inner.clone();
+        let config_dict = self.config_dict.clone();
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            // Take the client out of the lock, then drop it outside the lock
+            let mut guard = inner.write().await;
+            let client = guard.take();
+            drop(guard);
+            drop(client);
+
+            // Clear any remaining Python config object
+            let mut config_guard = config_dict.write().await;
+            let cfg = config_guard.take();
+            drop(config_guard);
+
+            // Drop the Python config object with the GIL held
+            Python::try_attach(|py| {
+                drop(cfg);
+                Ok(py.None())
+            })
+            .ok_or_else(|| {
+                pyo3::exceptions::PyRuntimeError::new_err("Failed to attach to Python")
+            })?
+        })
+    }
+
     /// Configure traffic mirroring. Pass `None` to disable.
     #[pyo3(signature = (model=None, sample_rate=None))]
     pub fn set_mirror<'a>(
