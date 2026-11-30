@@ -97,7 +97,7 @@
                                         <span class="text-sm font-medium text-[var(--on-surface)]">{team.name}</span>
                                     </div>
                                 </td>
-                                <td class="px-5 py-4 text-sm text-[var(--on-surface)] font-mono">${'$'}{(team.budget_cents / 100).toFixed(2)}</td>
+                                <td class="px-5 py-4 text-sm text-[var(--on-surface)] font-mono">${(team.budget_cents / 100).toFixed(2)}</td>
                                 <td class="px-5 py-4 text-sm text-[var(--on-surface-variant)]">{new Date(team.created_at).toLocaleDateString()}</td>
                                 <td class="px-5 py-4 text-right">
                                     <Button href="/dashboard/teams/{team.id}" variant="ghost" size="sm">
