@@ -9,7 +9,7 @@ from hyperinfer.config import Config, Quota, RoutingRule
 
 # This block is seen by IDEs/Linters but ignored at runtime
 if TYPE_CHECKING:
-    from hyperinfer._hyperinfer import HyperInferClient
+    from hyperinfer._hyperinfer import HyperInferClient, ProviderRegistryWrapper
 
 
 def __getattr__(name: str) -> type["HyperInferClient"]:
@@ -38,6 +38,7 @@ class Client:
         quotas: Mapping[str, Quota | dict[str, int | None]] | None = None,
         default_provider: str | None = None,
         virtual_key: str = "default",
+        provider_registry: "ProviderRegistryWrapper | None" = None,
     ) -> None:
         """Initialize the client.
 
@@ -52,6 +53,10 @@ class Client:
             quotas: Quota configurations.
             default_provider: Default provider name.
             virtual_key: Virtual key for authentication/quota tracking.
+            provider_registry: Optional ProviderRegistryWrapper instance. If
+                provided, the client will be initialized with this registry
+                instead of the default one, allowing Python-registered
+                providers to be used.
         """
         self._redis_url: str = redis_url or os.getenv("REDIS_URL") or "redis://localhost:6379"
         self._virtual_key: str = virtual_key
@@ -99,6 +104,7 @@ class Client:
             else:
                 self._config_dict = None
 
+        self._provider_registry = provider_registry
         self._inner: Any = None
         self._initialized = False
         self._lifecycle_lock = asyncio.Lock()
@@ -116,7 +122,10 @@ class Client:
                     self._redis_url,
                     self._config_dict,
                 )
-            await self._inner.init()
+            if self._provider_registry is not None:
+                await self._inner.init_with_registry(self._provider_registry)
+            else:
+                await self._inner.init()
             self._initialized = True
 
     async def chat(

@@ -1,8 +1,10 @@
 """Tests for Client class."""
 
+import asyncio
 import os
 from unittest import mock
 
+import pytest
 from hyperinfer import Client
 from hyperinfer.config import Config
 
@@ -305,3 +307,232 @@ class TestClientStream:
 
         call_args = client._inner.chat_stream.call_args
         assert call_args[0][1]["tools"] == tools
+
+
+class TestProviderRegistry:
+    """Test provider_registry parameter on Client."""
+
+    def test_client_stores_provider_registry(self):
+        """Client should store the provider_registry parameter."""
+        registry = object()  # Mock registry
+        client = Client(provider_registry=registry)
+        assert client._provider_registry is registry
+
+    def test_client_default_no_provider_registry(self):
+        """Client without provider_registry should have None."""
+        client = Client()
+        assert client._provider_registry is None
+
+    def test_init_with_provider_registry(self):
+        """Client.init() should call init_with_registry when provider_registry is set."""
+        mock_client = mock.MagicMock()
+        mock_client.init = mock.AsyncMock()
+        mock_client.init_with_registry = mock.AsyncMock()
+
+        registry = object()
+        client = Client(provider_registry=registry)
+        client._inner = mock_client
+
+        asyncio.run(client.init())
+
+        mock_client.init_with_registry.assert_called_once_with(registry)
+        mock_client.init.assert_not_called()
+
+    def test_init_without_provider_registry(self):
+        """Client.init() should call init() when no provider_registry is set."""
+        mock_client = mock.MagicMock()
+        mock_client.init = mock.AsyncMock()
+        mock_client.init_with_registry = mock.AsyncMock()
+
+        client = Client()
+        client._inner = mock_client
+
+        asyncio.run(client.init())
+
+        mock_client.init.assert_called_once()
+        mock_client.init_with_registry.assert_not_called()
+
+
+class TestClientClose:
+    """Test Client.close() method."""
+
+    def test_close_calls_inner_close(self):
+        """Client.close() should call inner.close() if available."""
+        mock_client = mock.MagicMock()
+        mock_client.close = mock.AsyncMock()
+
+        client = Client()
+        client._inner = mock_client
+        client._initialized = True
+
+        asyncio.run(client.close())
+
+        mock_client.close.assert_called_once()
+        assert client._inner is None
+        assert client._initialized is False
+
+    def test_close_idempotent(self):
+        """Client.close() should be safe to call multiple times."""
+        mock_client = mock.MagicMock()
+        mock_client.close = mock.AsyncMock()
+
+        client = Client()
+        client._inner = mock_client
+        client._initialized = True
+
+        # First close
+        asyncio.run(client.close())
+        assert client._inner is None
+        assert client._initialized is False
+
+        # Second close (should not raise)
+        asyncio.run(client.close())
+        assert client._inner is None
+        assert client._initialized is False
+
+    def test_async_context_manager_calls_close(self):
+        """async with Client() should call close() on exit."""
+        mock_client = mock.MagicMock()
+        mock_client.init = mock.AsyncMock()
+        mock_client.close = mock.AsyncMock()
+
+        client = Client()
+        client._inner = mock_client
+
+        async def use_client():
+            async with client:
+                pass
+
+        asyncio.run(use_client())
+        mock_client.close.assert_called_once()
+
+
+class TestModuleExports:
+    """Test that ProviderRegistryWrapper and create_provider_registry are exported."""
+
+    def test_all_includes_provider_registry(self):
+        """__all__ should include ProviderRegistryWrapper and create_provider_registry."""
+        import hyperinfer
+
+        assert "ProviderRegistryWrapper" in hyperinfer.__all__
+        assert "create_provider_registry" in hyperinfer.__all__
+
+
+class TestNativeClientClose:
+    """Test native HyperInferClient.close() method."""
+
+    def test_close_uninitialized(self):
+        """close() should work on an uninitialized client."""
+        pytest.importorskip("hyperinfer._hyperinfer")
+        from hyperinfer._hyperinfer import HyperInferClient
+
+        client = HyperInferClient("redis://127.0.0.1:6379", None)
+
+        async def _run():
+            await client.close()
+
+        # Should not raise
+        asyncio.run(_run())
+
+    def test_close_idempotent_uninitialized(self):
+        """close() should be idempotent on an uninitialized client."""
+        pytest.importorskip("hyperinfer._hyperinfer")
+        from hyperinfer._hyperinfer import HyperInferClient
+
+        client = HyperInferClient("redis://127.0.0.1:6379", None)
+
+        async def _run():
+            await client.close()
+            await client.close()
+            await client.close()
+
+        # Multiple closes should not raise
+        asyncio.run(_run())
+
+    def test_close_after_init(self):
+        """close() should work after init()."""
+        pytest.importorskip("hyperinfer._hyperinfer")
+        from hyperinfer._hyperinfer import HyperInferClient
+
+        client = HyperInferClient("redis://127.0.0.1:6379", None)
+
+        async def _run():
+            try:
+                await client.init()
+            except RuntimeError as e:
+                if any(
+                    tok in str(e).lower() for tok in ("connect", "redis", "refused", "os error")
+                ):
+                    pytest.skip("Redis not available")
+                raise
+            await client.close()
+
+        # Should not raise
+        asyncio.run(_run())
+
+    def test_close_idempotent_after_init(self):
+        """close() should be idempotent after init()."""
+        pytest.importorskip("hyperinfer._hyperinfer")
+        from hyperinfer._hyperinfer import HyperInferClient
+
+        client = HyperInferClient("redis://127.0.0.1:6379", None)
+
+        async def _run():
+            try:
+                await client.init()
+            except RuntimeError as e:
+                if any(
+                    tok in str(e).lower() for tok in ("connect", "redis", "refused", "os error")
+                ):
+                    pytest.skip("Redis not available")
+                raise
+            await client.close()
+            await client.close()
+            await client.close()
+
+        # Multiple closes should not raise
+        asyncio.run(_run())
+
+    def test_chat_after_close_raises(self):
+        """chat() after close() should raise RuntimeError."""
+        pytest.importorskip("hyperinfer._hyperinfer")
+        from hyperinfer._hyperinfer import HyperInferClient
+
+        client = HyperInferClient("redis://127.0.0.1:6379", None)
+
+        async def _run():
+            try:
+                await client.init()
+            except RuntimeError as e:
+                if any(
+                    tok in str(e).lower() for tok in ("connect", "redis", "refused", "os error")
+                ):
+                    pytest.skip("Redis not available")
+                raise
+            await client.close()
+            # chat() after close should raise
+            with pytest.raises(RuntimeError, match="not initialized"):
+                await client.chat("test-key", {"model": "gpt-4", "messages": []})
+
+        asyncio.run(_run())
+
+    def test_provider_registry_imports(self):
+        """ProviderRegistryWrapper and create_provider_registry should be importable."""
+        pytest.importorskip("hyperinfer._hyperinfer")
+        import hyperinfer
+
+        # Should be able to import from module
+        registry = hyperinfer.create_provider_registry()
+        assert registry is not None
+
+        # Should be able to use ProviderRegistryWrapper type
+        assert isinstance(registry, hyperinfer.ProviderRegistryWrapper)
+
+    def test_client_with_provider_registry(self):
+        """Client should accept provider_registry parameter."""
+        pytest.importorskip("hyperinfer._hyperinfer")
+        import hyperinfer
+
+        registry = hyperinfer.create_provider_registry()
+        client = hyperinfer.Client(provider_registry=registry)
+        assert client._provider_registry is registry
