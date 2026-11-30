@@ -2,6 +2,8 @@ FROM oven/bun:1-debian as frontend
 
 WORKDIR /app/apps/dashboard
 
+# apps/dashboard depends on @hyperinfer/ui via file:../../packages/ui
+COPY packages/ui /app/packages/ui
 COPY apps/dashboard/package.json apps/dashboard/bun.lock* ./
 RUN bun install --frozen-lockfile
 
