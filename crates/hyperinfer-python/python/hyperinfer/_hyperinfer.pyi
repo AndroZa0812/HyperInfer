@@ -37,6 +37,14 @@ def shutdown_telemetry() -> None:
     """
     ...
 
+def record_span(name: str) -> None:
+    """Emit a completed span through the configured tracing/OpenTelemetry pipeline.
+
+    Args:
+        name: The name of the span to record.
+    """
+    ...
+
 class HyperInferClient:
     """Low-level PyO3-exported Rust client.
 

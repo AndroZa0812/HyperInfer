@@ -25,8 +25,13 @@ fn init_langfuse_telemetry(
 }
 
 #[pyfunction]
-fn shutdown_telemetry() {
-    hyperinfer_client::shutdown_telemetry();
+fn shutdown_telemetry(py: Python<'_>) {
+    py.detach(hyperinfer_client::shutdown_telemetry);
+}
+
+#[pyfunction]
+fn record_span(name: &str) {
+    hyperinfer_client::record_span(name);
 }
 
 #[pymodule]
@@ -36,6 +41,7 @@ fn _hyperinfer(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ProviderRegistryWrapper>()?;
     m.add_function(wrap_pyfunction!(init_langfuse_telemetry, m)?)?;
     m.add_function(wrap_pyfunction!(shutdown_telemetry, m)?)?;
+    m.add_function(wrap_pyfunction!(record_span, m)?)?;
     m.add_function(wrap_pyfunction!(create_provider_registry, m)?)?;
     Ok(())
 }

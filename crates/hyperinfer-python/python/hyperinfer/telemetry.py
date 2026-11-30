@@ -12,3 +12,10 @@ def shutdown_telemetry() -> None:
     from hyperinfer._hyperinfer import shutdown_telemetry as _shutdown
 
     _shutdown()
+
+
+def record_span(name: str) -> None:
+    """Emit a completed span through the configured tracing/OpenTelemetry pipeline."""
+    from hyperinfer._hyperinfer import record_span as _record
+
+    _record(name)
