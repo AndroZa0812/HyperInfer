@@ -146,14 +146,16 @@ fn default_base_url_for_provider(provider: &Provider) -> String {
         Provider::Anthropic => "https://api.anthropic.com".to_string(),
         Provider::Gemini => "https://generativelanguage.googleapis.com".to_string(),
         Provider::Antigravity => "https://cloudcode-pa.googleapis.com".to_string(),
-        Provider::OpenAI | Provider::Other => "https://api.openai.com".to_string(),
+        Provider::OpenAI | Provider::Other | Provider::Custom(_) => {
+            "https://api.openai.com".to_string()
+        }
     }
 }
 
 fn normalize_provider_base_url(base_url: &str, provider: &Provider) -> String {
     let trimmed = base_url.trim_end_matches('/');
     match provider {
-        Provider::OpenAI | Provider::Anthropic | Provider::Other => {
+        Provider::OpenAI | Provider::Anthropic | Provider::Other | Provider::Custom(_) => {
             trimmed.trim_end_matches("/v1").to_string()
         }
         Provider::Gemini | Provider::Antigravity => trimmed.to_string(),
@@ -184,9 +186,11 @@ fn resolve_provider(
         Provider::Antigravity => GeminiProvider::antigravity_with_base_url(normalized)
             .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
             .map_err(|e| HyperInferError::Config(std::io::Error::other(e.to_string()))),
-        Provider::OpenAI | Provider::Other => OpenAiProvider::with_base_url(normalized)
-            .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
-            .map_err(|e| HyperInferError::Config(std::io::Error::other(e.to_string()))),
+        Provider::OpenAI | Provider::Other | Provider::Custom(_) => {
+            OpenAiProvider::with_base_url(normalized)
+                .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+                .map_err(|e| HyperInferError::Config(std::io::Error::other(e.to_string())))
+        }
     }
 }
 
@@ -816,7 +820,7 @@ mod tests {
             "https://cloudcode-pa.googleapis.com"
         );
         assert_eq!(
-            default_base_url_for_provider(&Provider::Other),
+            default_base_url_for_provider(&Provider::Custom("llama".to_string())),
             "https://api.openai.com"
         );
     }
@@ -958,5 +962,125 @@ mod tests {
             }
             _ => panic!("Expected ApiError with status 400"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_custom_provider_end_to_end() {
+        use hyperinfer_providers::LlmProvider;
+        use std::collections::HashMap;
+
+        #[derive(Clone)]
+        struct MockLlamaProvider;
+
+        #[async_trait::async_trait]
+        impl LlmProvider for MockLlamaProvider {
+            fn name(&self) -> &str {
+                "llama"
+            }
+            async fn chat(
+                &self,
+                request: &ChatRequest,
+                _api_key: &str,
+            ) -> Result<ChatResponse, hyperinfer_core::HyperInferError> {
+                Ok(ChatResponse {
+                    id: "mock-1".to_string(),
+                    model: request.model.clone(),
+                    choices: vec![hyperinfer_core::Choice {
+                        index: 0,
+                        message: hyperinfer_core::ChatMessage::assistant("mock response"),
+                        finish_reason: Some("stop".to_string()),
+                    }],
+                    usage: hyperinfer_core::Usage::default(),
+                })
+            }
+            fn stream(
+                &self,
+                _request: &ChatRequest,
+                _api_key: &str,
+            ) -> Pin<
+                Box<
+                    dyn Stream<Item = Result<ChatChunk, hyperinfer_core::HyperInferError>>
+                        + Send
+                        + 'static,
+                >,
+            > {
+                Box::pin(futures::stream::empty())
+            }
+        }
+
+        let mut api_keys = HashMap::new();
+        api_keys.insert("llama".to_string(), "test-key".to_string());
+
+        let client = HyperInferClient::new_local(Config {
+            api_keys: api_keys.clone(),
+            routing_rules: Vec::new(),
+            quotas: HashMap::new(),
+            model_aliases: HashMap::new(),
+            default_provider: None,
+        })
+        .await
+        .unwrap();
+
+        client.register_provider(MockLlamaProvider).await;
+
+        // Test 1: alias to custom provider
+        let mut aliases = HashMap::new();
+        aliases.insert("qwen-local".to_string(), "llama/qwen3".to_string());
+        let client1 = HyperInferClient::new_local(Config {
+            api_keys: api_keys.clone(),
+            routing_rules: Vec::new(),
+            quotas: HashMap::new(),
+            model_aliases: aliases,
+            default_provider: None,
+        })
+        .await
+        .unwrap();
+        client1.register_provider(MockLlamaProvider).await;
+
+        let request = ChatRequest {
+            model: "qwen-local".to_string(),
+            messages: vec![hyperinfer_core::ChatMessage::user("Hello")],
+            ..Default::default()
+        };
+        let response = client1.chat("test-key", request).await.unwrap();
+        assert_eq!(response.choices[0].message.content, "mock response");
+
+        // Test 2: direct custom provider model
+        let request = ChatRequest {
+            model: "llama/org/model".to_string(),
+            messages: vec![hyperinfer_core::ChatMessage::user("Hello")],
+            ..Default::default()
+        };
+        let response = client.chat("test-key", request).await.unwrap();
+        assert_eq!(response.choices[0].message.content, "mock response");
+
+        // Test 3: default_provider with bare model
+        let client3 = HyperInferClient::new_local(Config {
+            api_keys: api_keys.clone(),
+            routing_rules: Vec::new(),
+            quotas: HashMap::new(),
+            model_aliases: HashMap::new(),
+            default_provider: Some(Provider::Custom("llama".to_string())),
+        })
+        .await
+        .unwrap();
+        client3.register_provider(MockLlamaProvider).await;
+
+        let request = ChatRequest {
+            model: "qwen3".to_string(),
+            messages: vec![hyperinfer_core::ChatMessage::user("Hello")],
+            ..Default::default()
+        };
+        let response = client3.chat("test-key", request).await.unwrap();
+        assert_eq!(response.choices[0].message.content, "mock response");
+
+        // Test 4: default_provider with slash model
+        let request = ChatRequest {
+            model: "org/model".to_string(),
+            messages: vec![hyperinfer_core::ChatMessage::user("Hello")],
+            ..Default::default()
+        };
+        let response = client3.chat("test-key", request).await.unwrap();
+        assert_eq!(response.choices[0].message.content, "mock response");
     }
 }

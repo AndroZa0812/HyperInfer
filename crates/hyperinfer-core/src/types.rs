@@ -232,26 +232,86 @@ pub struct Quota {
 }
 
 /// Provider enumeration for LLM services
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Provider {
     OpenAI,
     Anthropic,
     Gemini,
     Antigravity,
-    #[serde(other)]
     Other,
+    Custom(String),
+}
+
+impl Provider {
+    /// Parse a provider string into a `Provider` enum variant.
+    ///
+    /// Built-in providers are matched case-insensitively. Any other string
+    /// is treated as a custom provider name (trimmed, case preserved).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err("Provider name cannot be empty".to_string());
+        }
+        if trimmed.contains('/') {
+            return Err(format!(
+                "Invalid provider name '{}': cannot contain '/'",
+                trimmed
+            ));
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "openai" => Ok(Provider::OpenAI),
+            "anthropic" => Ok(Provider::Anthropic),
+            "gemini" => Ok(Provider::Gemini),
+            "antigravity" => Ok(Provider::Antigravity),
+            "other" => Ok(Provider::Other),
+            _ => Ok(Provider::Custom(trimmed.to_string())),
+        }
+    }
+
+    /// Return the provider name as a string.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Provider::OpenAI => "openai",
+            Provider::Anthropic => "anthropic",
+            Provider::Gemini => "gemini",
+            Provider::Antigravity => "antigravity",
+            Provider::Other => "other",
+            Provider::Custom(name) => name.as_str(),
+        }
+    }
 }
 
 impl std::fmt::Display for Provider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Provider::OpenAI => write!(f, "openai"),
-            Provider::Anthropic => write!(f, "anthropic"),
-            Provider::Gemini => write!(f, "gemini"),
-            Provider::Antigravity => write!(f, "antigravity"),
-            Provider::Other => write!(f, "other"),
-        }
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl std::str::FromStr for Provider {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Provider::parse(s)
+    }
+}
+
+// Custom serde: serialize as plain string, deserialize from string
+impl Serialize for Provider {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Provider {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        Provider::parse(&s).map_err(serde::de::Error::custom)
     }
 }
 
@@ -533,6 +593,66 @@ mod tests {
         assert_eq!(Provider::Gemini.to_string(), "gemini");
         assert_eq!(Provider::Antigravity.to_string(), "antigravity");
         assert_eq!(Provider::Other.to_string(), "other");
+        assert_eq!(Provider::Custom("llama".to_string()).to_string(), "llama");
+    }
+
+    #[test]
+    fn test_provider_parse() {
+        assert_eq!(Provider::parse("openai").unwrap(), Provider::OpenAI);
+        assert_eq!(Provider::parse("OPENAI").unwrap(), Provider::OpenAI);
+        assert_eq!(Provider::parse("anthropic").unwrap(), Provider::Anthropic);
+        assert_eq!(Provider::parse("gemini").unwrap(), Provider::Gemini);
+        assert_eq!(
+            Provider::parse("antigravity").unwrap(),
+            Provider::Antigravity
+        );
+        assert_eq!(Provider::parse("other").unwrap(), Provider::Other);
+        assert_eq!(
+            Provider::parse("llama").unwrap(),
+            Provider::Custom("llama".to_string())
+        );
+        assert_eq!(
+            Provider::parse("  Llama  ").unwrap(),
+            Provider::Custom("Llama".to_string())
+        );
+        assert!(Provider::parse("").is_err());
+        assert!(Provider::parse("  ").is_err());
+        assert!(Provider::parse("a/b").is_err());
+    }
+
+    #[test]
+    fn test_provider_from_str() {
+        let p: Provider = "openai".parse().unwrap();
+        assert_eq!(p, Provider::OpenAI);
+        let p: Provider = "custom".parse().unwrap();
+        assert_eq!(p, Provider::Custom("custom".to_string()));
+        let p: Provider = "other".parse().unwrap();
+        assert_eq!(p, Provider::Other);
+    }
+
+    #[test]
+    fn test_provider_as_str() {
+        assert_eq!(Provider::OpenAI.as_str(), "openai");
+        assert_eq!(Provider::Other.as_str(), "other");
+        assert_eq!(Provider::Custom("llama".to_string()).as_str(), "llama");
+    }
+
+    #[test]
+    fn test_provider_serde_roundtrip() {
+        let p = Provider::Custom("llama".to_string());
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(json, "\"llama\"");
+        let p2: Provider = serde_json::from_str(&json).unwrap();
+        assert_eq!(p, p2);
+    }
+
+    #[test]
+    fn test_provider_serde_builtin() {
+        let p = Provider::OpenAI;
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(json, "\"openai\"");
+        let p2: Provider = serde_json::from_str(&json).unwrap();
+        assert_eq!(p, p2);
     }
 
     #[test]
@@ -705,7 +825,7 @@ mod tests {
 
         let json = "\"unknown\"";
         let provider: Provider = serde_json::from_str(json).unwrap();
-        assert_eq!(provider, Provider::Other);
+        assert_eq!(provider, Provider::Custom("unknown".to_string()));
     }
 
     #[test]

@@ -21,13 +21,7 @@ use crate::state::AppState;
 pub type StandaloneState = AppState<InMemoryDb, InMemoryConfigStore>;
 
 fn provider_from_string(s: &str) -> Provider {
-    match s {
-        "openai" => Provider::OpenAI,
-        "anthropic" => Provider::Anthropic,
-        "gemini" => Provider::Gemini,
-        "antigravity" => Provider::Antigravity,
-        _ => Provider::Other,
-    }
+    Provider::parse(s).unwrap_or(Provider::Other)
 }
 
 pub struct StandaloneBootstrap {

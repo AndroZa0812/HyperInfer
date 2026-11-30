@@ -124,13 +124,7 @@ impl RouterEngine {
     }
 
     fn core_to_router_deployment(&self, d: Deployment) -> RouterDeployment {
-        let provider = match d.provider.as_str() {
-            "openai" => Provider::OpenAI,
-            "anthropic" => Provider::Anthropic,
-            "gemini" => Provider::Gemini,
-            "antigravity" => Provider::Antigravity,
-            _ => Provider::Other,
-        };
+        let provider = Provider::parse(&d.provider).unwrap_or(Provider::Other);
         let mut router_deployment = RouterDeployment::new(
             d.model.clone(),
             provider,

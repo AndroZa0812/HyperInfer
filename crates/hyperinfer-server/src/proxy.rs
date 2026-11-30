@@ -214,7 +214,9 @@ fn default_base_url_for_provider(provider: &Provider) -> String {
         Provider::Anthropic => "https://api.anthropic.com".to_string(),
         Provider::Gemini => "https://generativelanguage.googleapis.com".to_string(),
         Provider::Antigravity => "https://cloudcode-pa.googleapis.com".to_string(),
-        Provider::OpenAI | Provider::Other => "https://api.openai.com".to_string(),
+        Provider::OpenAI | Provider::Other | Provider::Custom(_) => {
+            "https://api.openai.com".to_string()
+        }
     }
 }
 
@@ -223,7 +225,7 @@ fn default_base_url_for_provider(provider: &Provider) -> String {
 fn normalize_provider_base_url(base_url: &str, provider: &Provider) -> String {
     let trimmed = base_url.trim_end_matches('/');
     match provider {
-        Provider::OpenAI | Provider::Anthropic | Provider::Other => {
+        Provider::OpenAI | Provider::Anthropic | Provider::Other | Provider::Custom(_) => {
             trimmed.trim_end_matches("/v1").to_string()
         }
         Provider::Gemini | Provider::Antigravity => trimmed.to_string(),
@@ -403,13 +405,7 @@ impl ProxyRouter {
 }
 
 fn core_to_router_deployment(d: &hyperinfer_core::Deployment) -> RouterDeployment {
-    let provider = match d.provider.as_str() {
-        "openai" => Provider::OpenAI,
-        "anthropic" => Provider::Anthropic,
-        "gemini" => Provider::Gemini,
-        "antigravity" => Provider::Antigravity,
-        _ => Provider::Other,
-    };
+    let provider = Provider::parse(&d.provider).unwrap_or(Provider::Other);
     let mut router_deployment = RouterDeployment::new(
         d.model.clone(),
         provider,
@@ -461,9 +457,11 @@ fn resolve_provider(
         Provider::Antigravity => GeminiProvider::antigravity_with_base_url(normalized)
             .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
             .map_err(|_| 500u16),
-        Provider::OpenAI | Provider::Other => OpenAiProvider::with_base_url(normalized)
-            .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
-            .map_err(|_| 500u16),
+        Provider::OpenAI | Provider::Other | Provider::Custom(_) => {
+            OpenAiProvider::with_base_url(normalized)
+                .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+                .map_err(|_| 500u16)
+        }
     }
 }
 
@@ -580,13 +578,7 @@ pub async fn select_deployment<D: Database>(
     }
 
     for d in deployments {
-        let provider = match d.provider.as_str() {
-            "openai" => Provider::OpenAI,
-            "anthropic" => Provider::Anthropic,
-            "gemini" => Provider::Gemini,
-            "antigravity" => Provider::Antigravity,
-            _ => Provider::Other,
-        };
+        let provider = Provider::parse(&d.provider).unwrap_or(Provider::Other);
         let mut router_deployment = RouterDeployment::new(
             d.model.clone(),
             provider,
