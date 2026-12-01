@@ -418,6 +418,39 @@ class TestModuleExports:
         assert "create_provider_registry" in hyperinfer.__all__
 
 
+class TestCustomProviderNames:
+    """Test custom provider name support."""
+
+    def test_config_custom_default_provider(self):
+        """Config should accept custom provider names."""
+        config = Config(default_provider="llama")
+        assert config.to_dict()["default_provider"] == "llama"
+        assert config._default_provider == "llama"
+
+    def test_client_custom_default_provider(self):
+        """Client should accept custom provider names."""
+        client = Client(default_provider="llama")
+        assert client._config_dict["default_provider"] == "llama"
+
+    def test_client_custom_model_aliases(self):
+        """Client should accept model aliases with custom provider prefixes."""
+        client = Client(model_aliases={"qwen-local": "llama/qwen3"})
+        assert client._config_dict["model_aliases"] == {"qwen-local": "llama/qwen3"}
+
+    def test_provider_registry_custom_name(self):
+        """ProviderRegistryWrapper should register custom provider names."""
+        pytest.importorskip("hyperinfer._hyperinfer")
+        from hyperinfer._hyperinfer import ProviderRegistryWrapper
+
+        registry = ProviderRegistryWrapper()
+        registry.register_provider("llama", lambda req, key: {}, None)
+        assert registry.contains("llama")
+        assert not registry.contains("openai")
+        # Should not raise, and should not overwrite "llama"
+        registry.register_provider("openai", lambda req, key: {}, None)
+        assert registry.contains("openai")
+
+
 class TestNativeClientClose:
     """Test native HyperInferClient.close() method."""
 
