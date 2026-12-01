@@ -1338,31 +1338,36 @@ impl Database for SqlxDb {
             .transpose()
             .map_err(|e| DbError::ValidationError(e.to_string()))?;
 
+        let display_name_set = req.display_name.is_some();
+        let description_set = req.description.is_some();
+
         let row: GatewayModelRow = match sqlx::query_as(
             "UPDATE gateway_models SET
-                name = COALESCE($2, name),
-                display_name = COALESCE($3, display_name),
-                target_model = COALESCE($4, target_model),
-                provider = COALESCE($5, provider),
-                visibility = COALESCE($6, visibility),
-                is_active = COALESCE($7, is_active),
-                deployment_ids = COALESCE($8, deployment_ids),
-                aliases = COALESCE($9, aliases),
-                description = COALESCE($10, description)
+                name = CASE WHEN $2 IS NOT NULL THEN $2 ELSE name END,
+                display_name = CASE WHEN $11 THEN $3 ELSE display_name END,
+                target_model = CASE WHEN $4 IS NOT NULL THEN $4 ELSE target_model END,
+                provider = CASE WHEN $5 IS NOT NULL THEN $5 ELSE provider END,
+                visibility = CASE WHEN $6 IS NOT NULL THEN $6 ELSE visibility END,
+                is_active = CASE WHEN $7 IS NOT NULL THEN $7 ELSE is_active END,
+                deployment_ids = CASE WHEN $8 IS NOT NULL THEN $8 ELSE deployment_ids END,
+                aliases = CASE WHEN $9 IS NOT NULL THEN $9 ELSE aliases END,
+                description = CASE WHEN $12 THEN $10 ELSE description END
              WHERE id = $1
              RETURNING id, name, display_name, target_model, provider, visibility, is_active,
                        deployment_ids, aliases, description, created_at, updated_at",
         )
         .bind(uuid)
         .bind(&req.name)
-        .bind(&req.display_name)
+        .bind(req.display_name.flatten())
         .bind(&req.target_model)
         .bind(&req.provider)
         .bind(&req.visibility)
         .bind(req.is_active)
         .bind(&deployment_ids_json)
         .bind(&aliases_json)
-        .bind(&req.description)
+        .bind(req.description.flatten())
+        .bind(display_name_set)
+        .bind(description_set)
         .fetch_one(&self.pool)
         .await
         {

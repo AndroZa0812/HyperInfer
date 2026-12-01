@@ -936,7 +936,7 @@ impl Database for InMemoryDb {
         }
         let model = &mut store.gateway_models[idx];
         if let Some(display_name) = req.display_name {
-            model.display_name = Some(display_name);
+            model.display_name = display_name;
         }
         if let Some(target_model) = req.target_model {
             model.target_model = target_model;
@@ -957,7 +957,7 @@ impl Database for InMemoryDb {
             model.aliases = aliases;
         }
         if let Some(description) = req.description {
-            model.description = Some(description);
+            model.description = description;
         }
         model.updated_at = Utc::now();
         Ok(model.clone())
@@ -1141,7 +1141,7 @@ mod tests {
 
         // Update
         let update = UpdateGatewayModelRequest {
-            display_name: Some("My Model".to_string()),
+            display_name: Some(Some("My Model".to_string())),
             ..Default::default()
         };
         let updated = db.update_gateway_model(&model.id, update).await.unwrap();

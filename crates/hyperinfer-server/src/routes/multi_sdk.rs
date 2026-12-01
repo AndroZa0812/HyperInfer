@@ -116,6 +116,11 @@ async fn dispatch_sdk_chat<D: Database + Clone + Send + Sync + 'static, C: Confi
         deployments.retain(|d| resolved.deployment_ids.contains(&d.id));
     }
 
+    // Filter by provider (case-insensitive)
+    if let Some(ref provider) = resolved.provider {
+        deployments.retain(|d| d.provider.eq_ignore_ascii_case(provider));
+    }
+
     if deployments.is_empty() {
         return Err(ProxyError {
             error: format!(

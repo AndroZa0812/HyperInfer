@@ -54,18 +54,28 @@ pub struct AdminCreateGatewayModelRequest {
     pub grants: Vec<GrantInput>,
 }
 
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
 /// Request DTO for updating a gateway model with optional grants.
 #[derive(serde::Deserialize)]
 pub struct AdminUpdateGatewayModelRequest {
     pub name: Option<String>,
-    pub display_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub display_name: Option<Option<String>>,
     pub target_model: Option<String>,
     pub provider: Option<String>,
     pub visibility: Option<String>,
     pub is_active: Option<bool>,
     pub deployment_ids: Option<Vec<String>>,
     pub aliases: Option<Vec<String>>,
-    pub description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub description: Option<Option<String>>,
     pub grants: Option<Vec<GrantInput>>,
 }
 
@@ -91,11 +101,17 @@ async fn build_response<D: Database>(db: &D, model: GatewayModel) -> GatewayMode
     let all_deployments = db.list_deployments("", None).await.unwrap_or_default();
     let matching = all_deployments
         .iter()
-        .filter(|d| d.model == model.target_model)
+        .filter(|d| {
+            d.model == model.target_model && d.provider.eq_ignore_ascii_case(&model.provider)
+        })
         .count();
     let active = all_deployments
         .iter()
-        .filter(|d| d.model == model.target_model && d.is_active)
+        .filter(|d| {
+            d.model == model.target_model
+                && d.provider.eq_ignore_ascii_case(&model.provider)
+                && d.is_active
+        })
         .count();
 
     GatewayModelResponse {

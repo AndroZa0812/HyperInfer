@@ -712,15 +712,25 @@ pub struct CreateGatewayModelRequest {
     pub description: Option<String>,
 }
 
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateGatewayModelRequest {
     pub name: Option<String>,
-    pub display_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub display_name: Option<Option<String>>,
     pub target_model: Option<String>,
     pub provider: Option<String>,
     pub visibility: Option<String>,
     pub is_active: Option<bool>,
     pub deployment_ids: Option<Vec<String>>,
     pub aliases: Option<Vec<String>>,
-    pub description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub description: Option<Option<String>>,
 }
