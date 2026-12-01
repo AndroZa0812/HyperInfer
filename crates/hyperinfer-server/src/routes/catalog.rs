@@ -10,6 +10,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use hyperinfer_providers::{anthropic, gemini, LlmProvider};
+
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -20,9 +22,7 @@ use hyperinfer_core::{
     default_cache_path, Database, DiscoveredModel, ModelAccessGrant, ModelCatalog, ModelPricing,
     ModelSpec, DEFAULT_CACHE_TTL_SECS, DEFAULT_CATALOG_URL,
 };
-use hyperinfer_providers::{
-    anthropic::AnthropicProvider, gemini::GeminiProvider, openai::OpenAiProvider, LlmProvider,
-};
+
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
@@ -95,6 +95,12 @@ pub struct EnrichedDiscoveredModel {
     pub discovered: DiscoveredModel,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_spec: Option<ModelSpec>,
+    pub source: String,
+    pub is_local: bool,
+    pub tokenizer_supported: bool,
+    pub tokenizer_source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokenizer_endpoint: Option<String>,
 }
 
 #[derive(Clone)]
@@ -479,6 +485,72 @@ fn resolve_env_key(provider: &str, api_key_ref: Option<&str>) -> Option<String> 
         .filter(|v| !v.trim().is_empty())
 }
 
+async fn discover_anthropic_models(
+    api_key: Option<&str>,
+    base_url: &str,
+) -> Result<super::discovery::LocalDiscoveryResult, (axum::http::StatusCode, String)> {
+    let provider = if base_url != "https://api.anthropic.com" {
+        anthropic::AnthropicProvider::with_base_url(base_url)
+    } else {
+        anthropic::AnthropicProvider::new()
+    }
+    .map_err(|e| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to build Anthropic provider: {e}"),
+        )
+    })?;
+
+    let key = api_key.unwrap_or("");
+    let models = provider.list_models(key).await.map_err(|e| {
+        (
+            axum::http::StatusCode::BAD_GATEWAY,
+            format!("Anthropic list_models failed: {e}"),
+        )
+    })?;
+
+    Ok(super::discovery::LocalDiscoveryResult {
+        provider: "anthropic".to_string(),
+        base_url: base_url.to_string(),
+        models,
+        tokenizer_supported: true,
+        tokenizer_endpoint: None,
+    })
+}
+
+async fn discover_gemini_models(
+    api_key: Option<&str>,
+    base_url: &str,
+) -> Result<super::discovery::LocalDiscoveryResult, (axum::http::StatusCode, String)> {
+    let provider = if base_url != "https://generativelanguage.googleapis.com" {
+        gemini::GeminiProvider::with_base_url(base_url)
+    } else {
+        gemini::GeminiProvider::new()
+    }
+    .map_err(|e| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to build Gemini provider: {e}"),
+        )
+    })?;
+
+    let key = api_key.unwrap_or("");
+    let models = provider.list_models(key).await.map_err(|e| {
+        (
+            axum::http::StatusCode::BAD_GATEWAY,
+            format!("Gemini list_models failed: {e}"),
+        )
+    })?;
+
+    Ok(super::discovery::LocalDiscoveryResult {
+        provider: "gemini".to_string(),
+        base_url: base_url.to_string(),
+        models,
+        tokenizer_supported: true,
+        tokenizer_endpoint: None,
+    })
+}
+
 /// `POST /v1/admin/catalog/discover` — Query a provider's live `list_models()` endpoint and enrich with catalog pricing.
 pub async fn discover_provider_models(
     State(state): State<CatalogState>,
@@ -486,86 +558,145 @@ pub async fn discover_provider_models(
     Json(req): Json<DiscoverModelsRequest>,
 ) -> impl IntoResponse {
     let provider_name = req.provider.trim().to_lowercase();
-    let Some(api_key) = resolve_env_key(&provider_name, req.api_key_ref.as_deref()) else {
+
+    // Look up provider preset for defaults
+    let preset = super::provider_presets::find_provider_preset(&provider_name);
+    let is_local = preset.as_ref().map(|p| p.is_local).unwrap_or(false);
+    let api_key_required = preset.as_ref().map(|p| p.api_key_required).unwrap_or(true);
+
+    // Resolve API key (optional for local providers)
+    let api_key = resolve_env_key(&provider_name, req.api_key_ref.as_deref());
+    if api_key_required && api_key.is_none() {
         return (
             StatusCode::BAD_REQUEST,
             "No API key available for provider (set provider env var or pass api_key_ref)",
         )
             .into_response();
-    };
-
-    if let Some(ref base_url) = req.base_url {
-        let allow_localhost = std::env::var("ALLOW_LOCALHOST_PROVIDERS")
-            .map(|v| v == "true" || v == "1")
-            .unwrap_or(false);
-        if crate::proxy::validate_base_url(base_url, allow_localhost).is_err() {
-            return (StatusCode::BAD_REQUEST, "Invalid or blocked base_url").into_response();
-        }
     }
 
-    let discovered: Result<Vec<DiscoveredModel>, _> = match provider_name.as_str() {
-        "openai" => {
-            let p = match req.base_url.as_deref() {
-                Some(url) => OpenAiProvider::with_base_url(url),
-                None => OpenAiProvider::new(),
-            };
-            match p {
-                Ok(prov) => prov.list_models(&api_key).await,
-                Err(e) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+    // Determine base URL
+    let base_url = match req.base_url {
+        Some(url) => url,
+        None => {
+            if let Some(p) = &preset {
+                if !p.default_base_url.is_empty() {
+                    p.default_base_url.clone()
+                } else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        "base_url required for openai-compatible provider",
+                    )
+                        .into_response();
                 }
+            } else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "base_url required for unknown provider",
+                )
+                    .into_response();
             }
         }
-        "anthropic" => {
-            let p = match req.base_url.as_deref() {
-                Some(url) => AnthropicProvider::with_base_url(url),
-                None => AnthropicProvider::new(),
-            };
-            match p {
-                Ok(prov) => prov.list_models(&api_key).await,
-                Err(e) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
-                }
-            }
-        }
-        "gemini" | "google" => {
-            let p = match req.base_url.as_deref() {
-                Some(url) => GeminiProvider::with_base_url(url),
-                None => GeminiProvider::new(),
-            };
-            match p {
-                Ok(prov) => prov.list_models(&api_key).await,
-                Err(e) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
-                }
-            }
-        }
-        _ => {
+    };
+
+    let allow_localhost = super::discovery::discovery_allow_localhost();
+
+    // Validate base_url
+    if let Err(e) = crate::proxy::validate_base_url(&base_url, allow_localhost) {
+        if crate::proxy::is_localhost_url(&base_url) && !allow_localhost {
             return (
                 StatusCode::BAD_REQUEST,
-                "Unsupported provider for live discovery (use openai, anthropic, or gemini)",
+                "Localhost upstreams are blocked by default. Set ALLOW_LOCALHOST_UPSTREAMS=true to allow local provider discovery.",
             )
                 .into_response();
         }
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("Invalid or blocked base_url: {e}"),
+        )
+            .into_response();
+    }
+
+    // Perform discovery
+    let discovery_result = if provider_name == "anthropic" {
+        match discover_anthropic_models(api_key.as_deref(), &base_url).await {
+            Ok(result) => result,
+            Err((status, msg)) => return (status, msg).into_response(),
+        }
+    } else if provider_name == "gemini" || provider_name == "google" {
+        match discover_gemini_models(api_key.as_deref(), &base_url).await {
+            Ok(result) => result,
+            Err((status, msg)) => return (status, msg).into_response(),
+        }
+    } else {
+        match super::discovery::discover_local_or_compatible(
+            &provider_name,
+            &base_url,
+            api_key.as_deref(),
+            allow_localhost,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err((status, msg)) => return (status, msg).into_response(),
+        }
     };
 
-    match discovered {
-        Ok(models) => {
-            let catalog = state.catalog.read().await;
-            let enriched: Vec<EnrichedDiscoveredModel> = models
-                .into_iter()
-                .map(|m| {
-                    let spec = catalog.get(Some(&m.provider), &m.id).cloned();
-                    EnrichedDiscoveredModel {
-                        discovered: m,
-                        catalog_spec: spec,
-                    }
+    // Merge discovered models into catalog
+    let mut catalog = state.catalog.write().await;
+    let mut enriched = Vec::new();
+
+    for model in discovery_result.models {
+        let source = format!("discovered:{}", provider_name);
+        let tokenizer_source = if discovery_result.tokenizer_supported {
+            "provider".to_string()
+        } else {
+            "openai".to_string()
+        };
+
+        // Check if already in catalog
+        let existing = catalog.get(Some(&model.provider), &model.id).cloned();
+
+        // Create ModelSpec for discovered model
+        let spec = ModelSpec {
+            id: model.id.clone(),
+            name: model.id.clone(),
+            provider: model.provider.clone(),
+            context_window: model.context_window,
+            max_output_tokens: None,
+            pricing: if is_local && existing.is_none() {
+                Some(ModelPricing {
+                    input_per_1m_usd: 0.0,
+                    output_per_1m_usd: 0.0,
+                    cache_read_per_1m_usd: Some(0.0),
+                    cache_write_per_1m_usd: Some(0.0),
+                    reasoning_per_1m_usd: Some(0.0),
                 })
-                .collect();
-            Json(enriched).into_response()
-        }
-        Err(err) => (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
+            } else {
+                existing
+                    .as_ref()
+                    .map(|s| s.pricing.clone())
+                    .unwrap_or_default()
+            },
+            reasoning: false,
+            tool_call: false,
+            source: source.clone(),
+        };
+
+        // Upsert into catalog
+        catalog.insert(spec.clone());
+
+        enriched.push(EnrichedDiscoveredModel {
+            discovered: model,
+            catalog_spec: Some(spec),
+            source,
+            is_local,
+            tokenizer_supported: discovery_result.tokenizer_supported,
+            tokenizer_source,
+            tokenizer_endpoint: discovery_result.tokenizer_endpoint.clone(),
+        });
     }
+
+    Json(enriched).into_response()
 }
 
 #[cfg(test)]

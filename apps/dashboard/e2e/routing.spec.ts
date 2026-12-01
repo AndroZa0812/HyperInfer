@@ -23,7 +23,7 @@ test.describe('Routing Deployments', () => {
 
 		await modal.getByLabel('Name', { exact: true }).fill(depName);
 		await modal.getByLabel('Provider').click();
-		await page.getByRole('option', { name: 'OpenAI' }).click();
+		await page.getByRole('option', { name: 'OpenAI', exact: true }).click();
 		await modal.getByLabel('Model', { exact: true }).fill('gpt-4');
 		await modal.getByLabel('Model Name Override (optional)').fill('gpt-4o-2024-08-06');
 		await modal.getByLabel('Base URL').fill('https://api.openai.com/v1');

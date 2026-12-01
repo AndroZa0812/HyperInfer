@@ -364,8 +364,20 @@ fn default_base_url_for_provider(provider: &Provider) -> String {
         Provider::Anthropic => "https://api.anthropic.com".to_string(),
         Provider::Gemini => "https://generativelanguage.googleapis.com".to_string(),
         Provider::Antigravity => "https://cloudcode-pa.googleapis.com".to_string(),
-        Provider::OpenAI | Provider::Other | Provider::Custom(_) => {
-            "https://api.openai.com".to_string()
+        Provider::OpenAI | Provider::Other => "https://api.openai.com".to_string(),
+        Provider::Custom(name) => {
+            let name = name.to_lowercase();
+            if name == "ollama" {
+                "http://localhost:11434".to_string()
+            } else if name == "llamacpp" || name == "llama.cpp" {
+                "http://localhost:8080/v1".to_string()
+            } else if name == "vllm" {
+                "http://localhost:8000/v1".to_string()
+            } else if name == "lmstudio" || name == "lm-studio" {
+                "http://localhost:1234/v1".to_string()
+            } else {
+                "https://api.openai.com".to_string()
+            }
         }
     }
 }
@@ -527,11 +539,22 @@ impl ProxyRouter {
             .unwrap_or_else(|| default_base_url_for_provider(&selected.provider));
 
         // Look up the original core deployment to extract mutators from metadata.
-        let mutators = deployments
-            .iter()
-            .find(|d| d.id == selected.id)
+        let original = deployments.iter().find(|d| d.id == selected.id);
+        let mutators = original
             .map(|d| crate::mutators::DeploymentMutators::from_metadata(&d.metadata))
             .unwrap_or_default();
+
+        // Log tokenizer source from deployment metadata
+        if let Some(d) = original {
+            let tokenizer_config =
+                hyperinfer_core::TokenizerConfig::from_metadata(Some(&d.metadata));
+            tracing::info!(
+                deployment_id = %selected.id,
+                model = %selected.model,
+                tokenizer_kind = ?tokenizer_config.kind,
+                "selecting deployment"
+            );
+        }
 
         Ok(SelectedDeployment {
             deployment: selected.as_ref().clone(),

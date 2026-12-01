@@ -14,6 +14,7 @@ pub mod redaction;
 pub mod redaction_smart;
 pub mod redis;
 pub mod telemetry_consumer;
+pub mod tokenizer;
 pub mod traits;
 pub mod types;
 
@@ -32,6 +33,10 @@ pub use redaction::{
 };
 pub use redis::{MemoryEventAction, MemoryUpdateEvent, PolicyUpdate, MEMORY_EVENTS_CHANNEL};
 pub use telemetry_consumer::TelemetryConsumer;
+pub use tokenizer::{
+    FallbackTokenizer, NaiveTokenizer, OpenAiTokenizer, ProviderTokenizer, TokenCountInput,
+    TokenCountResult, Tokenizer, TokenizerConfig, TokenizerProtocol, TokenizerSource,
+};
 pub use traits::{
     AgentSession, AgentSessionsPage, ApiKey, ConfigStore, CreateGatewayModelRequest,
     CreateMemoryRequest, Database, GatewayModel, GrantInput, ListAgentSessionsFilter,

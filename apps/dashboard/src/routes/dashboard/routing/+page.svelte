@@ -1,6 +1,6 @@
 <script lang="ts">
     import { api } from '#lib/api';
-    import type { Deployment, CreateDeploymentRequest, ModelSpec, RoutingHealth } from '#lib/types';
+    import type { Deployment, CreateDeploymentRequest, ModelSpec, RoutingHealth, ProviderPreset } from '#lib/types';
     import { onMount } from 'svelte';
     import Card from '@hyperinfer/ui/Card.svelte';
     import Modal from '@hyperinfer/ui/Modal.svelte';
@@ -28,6 +28,21 @@
     let catalogSource = $state('');
     let syncingCatalog = $state(false);
     let catalogStatus = $state('');
+    let providers = $state<ProviderPreset[]>([]);
+
+    const providerOptions = $derived(
+        providers.length > 0
+            ? providers.map((p) => ({ value: p.id, label: p.label }))
+            : [
+                { value: 'openai', label: 'OpenAI' },
+                { value: 'anthropic', label: 'Anthropic' },
+                { value: 'gemini', label: 'Google Gemini' },
+            ]
+    );
+
+    const selectedPreset = $derived(
+        providers.find((p) => p.id === formData.provider) ?? null
+    );
 
     let providerCatalogModels = $derived(
         catalogModels.filter((m) => m.provider === formData.provider)
@@ -37,6 +52,16 @@
         catalogModels.find((m) => m.id === formData.model.trim()) ??
         null
     );
+
+    $effect(() => {
+        if (selectedPreset) {
+            formData.base_url = selectedPreset.default_base_url;
+            if (selectedPreset.default_zero_cost) {
+                formData.cost_per_1k_input_tokens = 0;
+                formData.cost_per_1k_output_tokens = 0;
+            }
+        }
+    });
 
     const STRATEGIES = [
         { value: 'weighted-shuffle', label: 'Weighted Shuffle' },
@@ -58,7 +83,7 @@
     });
 
     onMount(async () => {
-        await Promise.all([loadDeployments(), loadRoutingStatus(), loadCatalog()]);
+        await Promise.all([loadDeployments(), loadRoutingStatus(), loadCatalog(), loadProviderPresets()]);
     });
 
     async function loadCatalog() {
@@ -69,6 +94,20 @@
         } catch {
             // Optional live catalog
         }
+    }
+
+    async function loadProviderPresets() {
+        try {
+            const res = await api.getProviderPresets();
+            providers = res.providers;
+        } catch {
+            // Fall back to hardcoded list
+        }
+    }
+
+    function getTokenizerKind(deployment: Deployment): string {
+        const meta = deployment.metadata as { tokenizer?: { kind?: string } } | undefined;
+        return meta?.tokenizer?.kind ?? 'openai';
     }
 
     async function syncCatalog() {
@@ -349,7 +388,10 @@
                         {#each deployments as deployment}
                             <tr class="border-t border-[var(--ghost-border)] hover:bg-[var(--surface-container-low)]/50 transition-colors">
                                 <td class="p-3.5 text-sm font-medium text-[var(--on-surface)] whitespace-nowrap">{deployment.name}</td>
-                                <td class="p-3.5 text-sm text-[var(--on-surface-variant)] whitespace-nowrap">{deployment.provider}</td>
+                                <td class="p-3.5 text-sm text-[var(--on-surface-variant)] whitespace-nowrap">
+                                    {deployment.provider}
+                                    <Badge variant="neutral" label={`tokenizer: ${getTokenizerKind(deployment)}`} />
+                                </td>
                                 <td class="p-3.5 text-sm font-mono text-[var(--on-surface-variant)] whitespace-nowrap">{deployment.model}</td>
                                 <td class="p-3.5 text-sm text-[var(--on-surface-variant)] truncate max-w-[220px]">{deployment.base_url}</td>
                                 <td class="p-3.5 text-sm text-[var(--on-surface-variant)]">{deployment.weight}</td>
@@ -382,11 +424,7 @@
                     id="dep-provider"
                     label="Provider"
                     bind:value={formData.provider}
-                    options={[
-                        { value: 'openai', label: 'OpenAI' },
-                        { value: 'anthropic', label: 'Anthropic' },
-                        { value: 'gemini', label: 'Google Gemini' },
-                    ]}
+                    options={providerOptions}
                 />
                 <Input
                     id="dep-model"
@@ -407,7 +445,12 @@
                 {/if}
                 <Input id="dep-model-override" label="Model Name Override (optional)" bind:value={modelNameOverride} placeholder="e.g. gpt-4o-2024-08-06" />
                 <Input id="dep-base-url" label="Base URL" bind:value={formData.base_url} />
-                <Input id="dep-api-key-ref" label="API Key Ref" bind:value={formData.api_key_ref} placeholder="env:OPENAI_API_KEY" />
+                <Input
+                    id="dep-api-key-ref"
+                    label={selectedPreset?.api_key_required ? "API Key Ref" : "API Key Ref (optional for local providers)"}
+                    bind:value={formData.api_key_ref}
+                    placeholder="env:OPENAI_API_KEY"
+                />
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div class="space-y-1.5">
                         <label for="dep-weight" class="block text-xs font-medium uppercase tracking-wider text-[var(--on-surface-variant)]">Weight</label>

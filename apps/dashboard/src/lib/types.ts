@@ -287,10 +287,39 @@ export interface DiscoverModelsRequest {
     base_url?: string;
 }
 
+export interface TokenizerCapability {
+    supported: boolean;
+    default_kind: 'provider' | 'openai' | 'naive' | string;
+    protocol: string;
+    endpoint_path?: string | null;
+}
+
+export interface ProviderPreset {
+    id: string;
+    label: string;
+    default_base_url: string;
+    is_local: boolean;
+    api_key_required: boolean;
+    api_shape: string;
+    supports_discovery: boolean;
+    default_zero_cost: boolean;
+    tokenizer: TokenizerCapability;
+}
+
+export interface ProviderPresetsResponse {
+    providers: ProviderPreset[];
+    allow_localhost_upstreams: boolean;
+}
+
 export interface EnrichedDiscoveredModel {
     id: string;
     owned_by?: string;
     catalog_spec?: ModelSpec;
+    source?: string;
+    is_local?: boolean;
+    tokenizer_supported?: boolean;
+    tokenizer_source?: string;
+    tokenizer_endpoint?: string | null;
 }
 
 export interface OpenAiModelListResponse {

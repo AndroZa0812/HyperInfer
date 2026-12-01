@@ -7,6 +7,7 @@
         ApiKey,
         Deployment,
         ModelSpec,
+        ProviderPreset,
     } from '#lib/types';
     import { onMount } from 'svelte';
     import Card from '@hyperinfer/ui/Card.svelte';
@@ -16,6 +17,7 @@
     import Select from '@hyperinfer/ui/Select.svelte';
     import Modal from '@hyperinfer/ui/Modal.svelte';
     import ModelAccessModal from './ModelAccessModal.svelte';
+    import DiscoverModelsModal from './DiscoverModelsModal.svelte';
 
     let models = $state<GatewayModelWithGrants[]>([]);
     let teams = $state<Team[]>([]);
@@ -23,6 +25,8 @@
     let apiKeys = $state<ApiKey[]>([]);
     let deployments = $state<Deployment[]>([]);
     let catalogModels = $state<ModelSpec[]>([]);
+    let providers = $state<ProviderPreset[]>([]);
+    let allowLocalhostUpstreams = $state(false);
     let loading = $state(true);
     let search = $state('');
     let visibilityFilter = $state<'all' | 'public' | 'restricted'>('all');
@@ -31,6 +35,7 @@
     let deletingModel = $state<GatewayModelWithGrants | null>(null);
     let deleting = $state(false);
     let refreshing = $state(false);
+    let showDiscoverModal = $state(false);
 
     let filteredModels = $derived(
         models.filter((m) => {
@@ -78,7 +83,7 @@
     async function loadAll() {
         loading = true;
         try {
-            const [modelsRes, teamsRes, usersRes, keysRes, depsRes, catalogRes] =
+            const [modelsRes, teamsRes, usersRes, keysRes, depsRes, catalogRes, presetsRes] =
                 await Promise.allSettled([
                     api.getAdminModels(),
                     api.getTeams(),
@@ -86,6 +91,7 @@
                     api.getKeys(),
                     api.getDeployments(''),
                     api.getCatalog(),
+                    api.getProviderPresets(),
                 ]);
 
             if (modelsRes.status === 'fulfilled') models = modelsRes.value;
@@ -94,6 +100,10 @@
             if (keysRes.status === 'fulfilled') apiKeys = keysRes.value;
             if (depsRes.status === 'fulfilled') deployments = depsRes.value;
             if (catalogRes.status === 'fulfilled') catalogModels = catalogRes.value.models;
+            if (presetsRes.status === 'fulfilled') {
+                providers = presetsRes.value.providers;
+                allowLocalhostUpstreams = presetsRes.value.allow_localhost_upstreams;
+            }
         } finally {
             loading = false;
         }
@@ -152,7 +162,12 @@
                 Centralized logical models, global aliases, deployment mapping, and visibility controls.
             </p>
         </div>
-        <Button onclick={openAdd}>Add Model</Button>
+        <div class="flex gap-2">
+            <Button variant="secondary" onclick={() => { showDiscoverModal = true; }}>
+                Discover Local / Provider Models
+            </Button>
+            <Button onclick={openAdd}>Add Model</Button>
+        </div>
     </div>
 
     <div class="grid grid-cols-4 gap-4">
@@ -269,6 +284,11 @@
                                             {/each}
                                         </div>
                                     {/if}
+                                    {#if getCatalogSpec(model)?.source?.startsWith('discovered:')}
+                                        <div class="mt-1">
+                                            <Badge variant="neutral" label={getCatalogSpec(model)?.source ?? ""} />
+                                        </div>
+                                    {/if}
                                 </td>
                                 <td class="px-4 py-3">
                                     <div class="text-sm text-[var(--on-surface)]">{model.target_model}</div>
@@ -340,10 +360,22 @@
         apiKeys={apiKeys}
         deployments={deployments}
         catalogModels={catalogModels}
+        providers={providers}
         onClose={() => { modalOpen = false; editingModel = null; }}
         onSaved={async (saved) => {
             modalOpen = false;
             editingModel = null;
+            await loadAll();
+        }}
+    />
+
+    <DiscoverModelsModal
+        open={showDiscoverModal}
+        providers={providers}
+        allowLocalhostUpstreams={allowLocalhostUpstreams}
+        onClose={() => { showDiscoverModal = false; }}
+        onImported={async () => {
+            showDiscoverModal = false;
             await loadAll();
         }}
     />
