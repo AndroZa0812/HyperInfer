@@ -32,6 +32,18 @@ static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("Failed to build secure reqwest HTTP client")
 });
 
+/// HTTP client that allows loopback addresses while blocking all other private,
+/// link-local, and metadata IP ranges. Used when `ALLOW_LOCALHOST_UPSTREAMS` is enabled.
+static LOCALHOST_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .dns_resolver(Arc::new(crate::safe_resolver::LocalhostSafeResolver))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .build()
+        .expect("Failed to build localhost-allowing reqwest HTTP client")
+});
+
 /// Check if a URL points to localhost or loopback addresses.
 pub fn is_localhost_url(url: &str) -> bool {
     match url::Url::parse(url) {
@@ -51,6 +63,22 @@ pub fn is_localhost_url(url: &str) -> bool {
         }
         Err(_) => false,
     }
+}
+
+fn parse_allow_localhost_env(value: Option<&str>) -> bool {
+    value
+        .map(|v| {
+            let normalized = v.trim();
+            normalized.eq_ignore_ascii_case("true") || normalized == "1"
+        })
+        .unwrap_or(false)
+}
+
+/// Check whether `ALLOW_LOCALHOST_UPSTREAMS` is explicitly enabled (`true` or `1`).
+/// Defaults to `false` to preserve SSRF protection in multi-tenant production deployments.
+pub fn allow_localhost_upstreams() -> bool {
+    let value = std::env::var("ALLOW_LOCALHOST_UPSTREAMS").ok();
+    parse_allow_localhost_env(value.as_deref())
 }
 
 pub struct ProxyAuth {
@@ -188,10 +216,7 @@ pub(crate) fn validate_base_url(url: &str, allow_localhost: bool) -> Result<(), 
         .unwrap_or(host);
 
     if let Ok(ip) = host_clean.parse::<IpAddr>() {
-        if crate::safe_resolver::is_blocked(ip) {
-            if allow_localhost && ip.is_loopback() {
-                return Ok(());
-            }
+        if crate::safe_resolver::is_blocked_with_options(ip, allow_localhost) {
             return Err(400);
         }
     }
@@ -286,11 +311,18 @@ impl ProxyRouter {
             };
         let providers = Arc::new(ProviderRegistry::new());
         hyperinfer_providers::init_default_registry(&providers);
+        let allow_localhost = allow_localhost_upstreams();
+        if allow_localhost {
+            warn!(
+                "ALLOW_LOCALHOST_UPSTREAMS is enabled: loopback upstream URLs (localhost, 127.0.0.1, [::1]) are permitted. \
+                 Do not enable in untrusted multi-tenant production deployments."
+            );
+        }
         Self {
             engine: Arc::new(engine),
             state,
             providers,
-            allow_localhost: false,
+            allow_localhost,
         }
     }
 
@@ -652,7 +684,8 @@ pub async fn forward_request(
     api_key: &str,
     provider: &Provider,
 ) -> Result<serde_json::Value, u16> {
-    validate_base_url(base_url, false)?;
+    let allow_localhost = allow_localhost_upstreams();
+    validate_base_url(base_url, allow_localhost)?;
 
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
 
@@ -663,7 +696,13 @@ pub async fn forward_request(
     );
     set_auth_header(&mut headers, provider, api_key)?;
 
-    let response = match HTTP_CLIENT
+    let client = if allow_localhost {
+        &*LOCALHOST_HTTP_CLIENT
+    } else {
+        &*HTTP_CLIENT
+    };
+
+    let response = match client
         .post(&url)
         .headers(headers)
         .json(request)
@@ -690,6 +729,7 @@ pub async fn forward_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn test_normalize_provider_base_url() {
@@ -753,5 +793,140 @@ mod tests {
         )
         .expect("custom anthropic");
         assert_eq!(custom.name(), "anthropic");
+    }
+
+    #[test]
+    fn test_parse_allow_localhost_env() {
+        // False cases
+        assert!(!parse_allow_localhost_env(None));
+        assert!(!parse_allow_localhost_env(Some("")));
+        assert!(!parse_allow_localhost_env(Some("false")));
+        assert!(!parse_allow_localhost_env(Some("0")));
+        assert!(!parse_allow_localhost_env(Some("no")));
+        assert!(!parse_allow_localhost_env(Some("yes")));
+
+        // True cases
+        assert!(parse_allow_localhost_env(Some("true")));
+        assert!(parse_allow_localhost_env(Some("TRUE")));
+        assert!(parse_allow_localhost_env(Some(" True ")));
+        assert!(parse_allow_localhost_env(Some("1")));
+        assert!(parse_allow_localhost_env(Some(" 1 ")));
+    }
+
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// RAII guard that restores or removes an environment variable on drop.
+    struct EnvVarGuard {
+        name: String,
+        restore: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(name: &str, value: &str) -> Self {
+            let restore = std::env::var(name).ok();
+            std::env::set_var(name, value);
+            Self {
+                name: name.to_string(),
+                restore,
+            }
+        }
+
+        fn remove(name: &str) -> Self {
+            let restore = std::env::var(name).ok();
+            std::env::remove_var(name);
+            Self {
+                name: name.to_string(),
+                restore,
+            }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.restore.take() {
+                Some(value) => std::env::set_var(&self.name, value),
+                None => std::env::remove_var(&self.name),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_proxy_router_with_redis_allow_localhost_default_and_opt_in() {
+        let _env_lock = ENV_LOCK.lock().await;
+
+        // Default: ALLOW_LOCALHOST_UPSTREAMS unset -> false
+        let _guard = EnvVarGuard::remove("ALLOW_LOCALHOST_UPSTREAMS");
+        let router = ProxyRouter::with_redis("redis://127.0.0.1:1").await;
+        assert!(!router.allows_localhost());
+        assert!(validate_base_url("http://127.0.0.1:9931", router.allows_localhost()).is_err());
+
+        // Opt-in: ALLOW_LOCALHOST_UPSTREAMS=true -> true
+        let _guard = EnvVarGuard::set("ALLOW_LOCALHOST_UPSTREAMS", "true");
+        let router = ProxyRouter::with_redis("redis://127.0.0.1:1").await;
+        assert!(router.allows_localhost());
+        assert!(validate_base_url("http://127.0.0.1:9931", router.allows_localhost()).is_ok());
+        assert!(validate_base_url("http://localhost:11434", router.allows_localhost()).is_ok());
+        assert!(validate_base_url("http://[::1]:8080", router.allows_localhost()).is_ok());
+        // Private and metadata ranges should still be blocked
+        assert!(validate_base_url(
+            "http://169.254.169.254/latest/meta-data",
+            router.allows_localhost()
+        )
+        .is_err());
+        assert!(validate_base_url("http://10.0.0.1:8080", router.allows_localhost()).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_forward_request_respects_allow_localhost_upstreams() {
+        let _env_lock = ENV_LOCK.lock().await;
+
+        let request = ChatRequest {
+            model: "test".to_string(),
+            messages: vec![],
+            ..Default::default()
+        };
+
+        // With ALLOW_LOCALHOST_UPSTREAMS unset, forward_request should fail with 400
+        // before any HTTP request is made.
+        let _guard = EnvVarGuard::remove("ALLOW_LOCALHOST_UPSTREAMS");
+        let result = forward_request(
+            &request,
+            "http://127.0.0.1:9931",
+            "test-key",
+            &Provider::OpenAI,
+        )
+        .await;
+        assert_eq!(result, Err(400));
+
+        // Start a minimal HTTP server on an ephemeral port for the success case
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+
+        let server_handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let mut reader = tokio::io::BufReader::new(stream);
+            let _ = reader.read(&mut buf).await.unwrap();
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"id\":\"ok\"}";
+            let mut stream = reader.into_inner();
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        // With ALLOW_LOCALHOST_UPSTREAMS=true, forward_request should succeed
+        let _guard = EnvVarGuard::set("ALLOW_LOCALHOST_UPSTREAMS", "true");
+        let result = forward_request(
+            &request,
+            &format!("http://127.0.0.1:{}", port),
+            "test-key",
+            &Provider::OpenAI,
+        )
+        .await;
+        assert!(result.is_ok());
+        let body = result.unwrap();
+        assert_eq!(body["id"], "ok");
+
+        let _ = tokio::join!(server_handle);
     }
 }
