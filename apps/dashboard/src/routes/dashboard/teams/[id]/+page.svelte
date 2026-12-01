@@ -3,7 +3,7 @@
     import { page } from '$app/state';
     import { api } from '#lib/api';
     import { auth } from '#lib/stores/auth';
-    import type { ApiKey, ModelAlias, Quota, Team, UsageData } from '#lib/types';
+    import type { ApiKey, GatewayModel, ModelAlias, Quota, Team, UsageData } from '#lib/types';
     import StatCard from '#lib/components/StatCard.svelte';
     import Card from '@hyperinfer/ui/Card.svelte';
     import Badge from '@hyperinfer/ui/Badge.svelte';
@@ -18,6 +18,7 @@
     let usage = $state<UsageData | null>(null);
     let quota = $state<Quota | null>(null);
     let aliases = $state<ModelAlias[]>([]);
+    let accessibleModels = $state<GatewayModel[]>([]);
     let loading = $state(true);
     let error = $state<string | null>(null);
 
@@ -61,14 +62,16 @@
             api.getUsage(teamId).catch(() => null),
             api.getQuota(teamId).catch(() => null),
             api.getModelAliases(teamId).catch(() => []),
+            api.getTeamModels(teamId).catch(() => []),
         ])
-            .then(([t, k, u, q, a]) => {
+            .then(([t, k, u, q, a, m]) => {
                 if (cancelled) return;
                 team = t;
                 keys = k;
                 usage = u;
                 quota = q;
                 aliases = a;
+                accessibleModels = m;
                 loading = false;
             })
             .catch((e) => {
@@ -299,6 +302,52 @@
                 </div>
             </Card>
         </div>
+
+        <Card padding="none">
+            <div class="p-5 flex flex-wrap items-start justify-between gap-3 border-b border-[var(--ghost-border)]">
+                <div class="min-w-[200px] flex-1">
+                    <h2 class="text-lg font-semibold text-[var(--on-surface)]">Accessible Models</h2>
+                    <p class="text-sm text-[var(--on-surface-variant)]">Models available to this team via public visibility or team grants.</p>
+                </div>
+                <Button variant="secondary" size="sm" class="shrink-0" onclick={() => goto('/dashboard/models')}>
+                    <span class="material-symbols-outlined" style="font-size: 18px">open_in_new</span>
+                    Manage in Models & Access
+                </Button>
+            </div>
+            {#if accessibleModels.length === 0}
+                <div class="p-8 text-center text-sm text-[var(--on-surface-variant)]">No models accessible to this team yet</div>
+            {:else}
+                <div class="overflow-x-auto">
+                    <table class="w-full">
+                        <thead>
+                            <tr class="text-left text-xs uppercase tracking-wider text-[var(--on-surface-variant)]">
+                                <th class="p-4">Model</th>
+                                <th class="p-4">Provider</th>
+                                <th class="p-4">Target</th>
+                                <th class="p-4">Aliases</th>
+                                <th class="p-4">Access</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {#each accessibleModels as m}
+                                <tr class="border-t border-[var(--ghost-border)]">
+                                    <td class="p-4 text-sm font-medium text-[var(--on-surface)]">{m.name}</td>
+                                    <td class="p-4 text-sm text-[var(--on-surface-variant)]">{m.provider}</td>
+                                    <td class="p-4 text-sm text-[var(--on-surface-variant)]">{m.target_model}</td>
+                                    <td class="p-4 text-xs text-[var(--on-surface-variant)]">{m.aliases.length > 0 ? m.aliases.join(', ') : '—'}</td>
+                                    <td class="p-4">
+                                        <Badge
+                                            variant={m.visibility === 'public' ? 'success' : 'info'}
+                                            label={m.visibility === 'public' ? 'Public' : 'Team Grant'}
+                                        />
+                                    </td>
+                                </tr>
+                            {/each}
+                        </tbody>
+                    </table>
+                </div>
+            {/if}
+        </Card>
 
         <Card padding="none">
             <div class="p-5 flex flex-wrap items-start justify-between gap-3 border-b border-[var(--ghost-border)]">

@@ -165,8 +165,13 @@
                     <Input
                         label="Model or Alias"
                         suggestions={[
-                            ...aliases.map((a) => ({ value: a.alias, label: `Alias → ${a.target_model}` })),
-                            ...deployedModels.map((m) => ({ value: m.id, label: m.owned_by })),
+                            ...deployedModels
+                                .filter((m) => m.is_alias)
+                                .map((m) => ({ value: m.id, label: `Alias → ${m.target_model}` })),
+                            ...deployedModels
+                                .filter((m) => !m.is_alias)
+                                .map((m) => ({ value: m.id, label: m.owned_by })),
+                            ...aliases.map((a) => ({ value: a.alias, label: `Team Alias → ${a.target_model}` })),
                         ]}
                         bind:value={model}
                         placeholder={deployedModels.length > 0 || aliases.length > 0 ? 'Select active model or alias' : 'No active deployments yet'}
@@ -174,8 +179,22 @@
                     <Input label="Virtual API Key" type="password" bind:value={apiKey} placeholder="hi-..." />
                 </div>
 
-                {#if aliases.length > 0 || deployedModels.length > 0}
+                {#if deployedModels.length > 0 || aliases.length > 0}
                     <div class="space-y-1.5">
+                        {#if deployedModels.length > 0}
+                            <div class="flex flex-wrap items-center gap-1.5">
+                                <span class="text-xs text-[var(--on-surface-variant)]">Models & aliases:</span>
+                                {#each deployedModels as m}
+                                    <button
+                                        type="button"
+                                        onclick={() => model = m.id}
+                                        class="px-2 py-0.5 text-xs font-mono rounded border cursor-pointer transition-colors {model === m.id ? 'bg-[var(--primary)]/10 border-[var(--primary)] text-[var(--primary)]' : 'bg-[var(--surface-container-low)] border-[var(--ghost-border)] text-[var(--on-surface)] hover:bg-[var(--surface-container)]'}"
+                                    >
+                                        {m.is_alias ? `${m.id} → ${m.target_model}` : m.id}
+                                    </button>
+                                {/each}
+                            </div>
+                        {/if}
                         {#if aliases.length > 0}
                             <div class="flex flex-wrap items-center gap-1.5">
                                 <span class="text-xs text-[var(--on-surface-variant)]">Team aliases:</span>
@@ -186,20 +205,6 @@
                                         class="px-2 py-0.5 text-xs font-mono rounded border cursor-pointer transition-colors {model === alias.alias ? 'bg-[var(--primary)]/10 border-[var(--primary)] text-[var(--primary)]' : 'bg-[var(--surface-container-low)] border-[var(--ghost-border)] text-[var(--on-surface)] hover:bg-[var(--surface-container)]'}"
                                     >
                                         {alias.alias}
-                                    </button>
-                                {/each}
-                            </div>
-                        {/if}
-                        {#if deployedModels.length > 0}
-                            <div class="flex flex-wrap items-center gap-1.5">
-                                <span class="text-xs text-[var(--on-surface-variant)]">Active deployments:</span>
-                                {#each deployedModels as m}
-                                    <button
-                                        type="button"
-                                        onclick={() => model = m.id}
-                                        class="px-2 py-0.5 text-xs font-mono rounded border cursor-pointer transition-colors {model === m.id ? 'bg-[var(--primary)]/10 border-[var(--primary)] text-[var(--primary)]' : 'bg-[var(--surface-container-low)] border-[var(--ghost-border)] text-[var(--on-surface)] hover:bg-[var(--surface-container)]'}"
-                                    >
-                                        {m.id}
                                     </button>
                                 {/each}
                             </div>

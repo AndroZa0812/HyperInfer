@@ -263,6 +263,78 @@ pub trait Database: Clone + Send + Sync + 'static {
         let _ = id;
         Ok(None)
     }
+
+    // Gateway models
+    async fn list_gateway_models(&self) -> Result<Vec<GatewayModel>, DbError> {
+        Ok(vec![])
+    }
+    async fn get_gateway_model(&self, id: &str) -> Result<Option<GatewayModel>, DbError> {
+        let _ = id;
+        Ok(None)
+    }
+    async fn find_gateway_model_by_name_or_alias(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<GatewayModel>, DbError> {
+        let _ = identifier;
+        Ok(None)
+    }
+    async fn create_gateway_model(
+        &self,
+        req: CreateGatewayModelRequest,
+    ) -> Result<GatewayModel, DbError> {
+        let _ = req;
+        Err(DbError::NotFound)
+    }
+    async fn update_gateway_model(
+        &self,
+        id: &str,
+        req: UpdateGatewayModelRequest,
+    ) -> Result<GatewayModel, DbError> {
+        let _ = (id, req);
+        Err(DbError::NotFound)
+    }
+    async fn delete_gateway_model(&self, id: &str) -> Result<(), DbError> {
+        let _ = id;
+        Err(DbError::NotFound)
+    }
+
+    // Model access grants
+    async fn list_model_access_grants(
+        &self,
+        model_id: &str,
+    ) -> Result<Vec<ModelAccessGrant>, DbError> {
+        let _ = model_id;
+        Ok(vec![])
+    }
+    async fn list_all_model_access_grants(&self) -> Result<Vec<ModelAccessGrant>, DbError> {
+        Ok(vec![])
+    }
+    async fn set_model_access_grants(
+        &self,
+        model_id: &str,
+        grants: Vec<GrantInput>,
+    ) -> Result<Vec<ModelAccessGrant>, DbError> {
+        let _ = (model_id, grants);
+        Err(DbError::NotFound)
+    }
+    async fn add_model_access_grant(
+        &self,
+        model_id: &str,
+        principal_type: &str,
+        principal_id: &str,
+    ) -> Result<ModelAccessGrant, DbError> {
+        let _ = (model_id, principal_type, principal_id);
+        Err(DbError::NotFound)
+    }
+    async fn remove_model_access_grant(
+        &self,
+        model_id: &str,
+        grant_id: &str,
+    ) -> Result<(), DbError> {
+        let _ = (model_id, grant_id);
+        Err(DbError::NotFound)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -580,4 +652,75 @@ pub struct AgentSessionsPage {
     pub total: i64,
     pub limit: i64,
     pub offset: i64,
+}
+
+fn default_visibility() -> String {
+    "public".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayModel {
+    pub id: String,
+    pub name: String,
+    pub display_name: Option<String>,
+    pub target_model: String,
+    pub provider: String,
+    pub visibility: String,
+    pub is_active: bool,
+    #[serde(default)]
+    pub deployment_ids: Vec<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    pub description: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelAccessGrant {
+    pub id: String,
+    pub model_id: String,
+    pub principal_type: String,
+    pub principal_id: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantInput {
+    pub principal_type: String,
+    pub principal_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateGatewayModelRequest {
+    pub name: String,
+    pub display_name: Option<String>,
+    pub target_model: String,
+    pub provider: String,
+    #[serde(default = "default_visibility")]
+    pub visibility: String,
+    #[serde(default = "default_true")]
+    pub is_active: bool,
+    #[serde(default)]
+    pub deployment_ids: Vec<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateGatewayModelRequest {
+    pub name: Option<String>,
+    pub display_name: Option<String>,
+    pub target_model: Option<String>,
+    pub provider: Option<String>,
+    pub visibility: Option<String>,
+    pub is_active: Option<bool>,
+    pub deployment_ids: Option<Vec<String>>,
+    pub aliases: Option<Vec<String>>,
+    pub description: Option<String>,
 }

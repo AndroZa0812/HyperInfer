@@ -155,8 +155,9 @@ pub async fn chat_completions_handler<
         }
     };
 
-    // 1a. Check virtual key model allowlist and budget
-    auth.check_request_allowed(&request.model)
+    // 1a. Resolve and authorize model access (gateway models + legacy aliases)
+    let resolved = proxy::resolve_and_authorize_model(&state.db, &request.model, &auth)
+        .await
         .map_err(|(code, error)| ProxyError { error, code })?;
 
     // 1b. Run GatewayPlugin pre-request pipeline
@@ -304,21 +305,33 @@ pub async fn chat_completions_handler<
     }
 
     // 3. Load active deployments from database
-    let deployments = state
+    let mut deployments = state
         .db
-        .list_deployments(&request.model, Some(true))
+        .list_deployments(&resolved.target_model, Some(true))
         .await
         .map_err(|e| ProxyError {
             error: format!("Failed to load deployments: {}", e),
             code: 500,
         })?;
 
+    // Filter by gateway model's deployment_ids if specified
+    if !resolved.deployment_ids.is_empty() {
+        deployments.retain(|d| resolved.deployment_ids.contains(&d.id));
+    }
+
     if deployments.is_empty() {
         return Err(ProxyError {
-            error: format!("No active deployments found for model '{}'", request.model),
+            error: format!(
+                "No active deployments found for model '{}'",
+                resolved.target_model
+            ),
             code: 404,
         });
     }
+
+    // Use resolved target model for deployment selection
+    let mut request = request;
+    request.model = resolved.target_model.clone();
 
     // 4. Select deployment using the shared ProxyRouter
     let proxy_router = match &state.proxy_router {
@@ -342,7 +355,6 @@ pub async fn chat_completions_handler<
         })?;
 
     // Apply deployment mutators (model override, max_tokens cap, temperature override).
-    let mut request = request;
     selected.mutators.apply_to_request(&mut request);
 
     let deployment_id = selected.deployment.id.clone();

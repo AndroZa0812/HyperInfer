@@ -17,8 +17,8 @@ use axum::{
     Json,
 };
 use hyperinfer_core::{
-    default_cache_path, Database, DiscoveredModel, ModelCatalog, ModelPricing, ModelSpec,
-    DEFAULT_CACHE_TTL_SECS, DEFAULT_CATALOG_URL,
+    default_cache_path, Database, DiscoveredModel, ModelAccessGrant, ModelCatalog, ModelPricing,
+    ModelSpec, DEFAULT_CACHE_TTL_SECS, DEFAULT_CATALOG_URL,
 };
 use hyperinfer_providers::{
     anthropic::AnthropicProvider, gemini::GeminiProvider, openai::OpenAiProvider, LlmProvider,
@@ -26,7 +26,8 @@ use hyperinfer_providers::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::auth::RequireAdmin;
+use crate::auth::{extract_bearer_token, extract_cookie_token, validate_auth_token, RequireAdmin};
+use crate::proxy::validate_api_key;
 
 #[derive(Clone, Default)]
 pub struct CatalogState {
@@ -100,13 +101,38 @@ pub struct EnrichedDiscoveredModel {
 pub struct ModelsRouteState<D> {
     pub db: D,
     pub catalog: CatalogState,
+    pub jwt_secret: Arc<String>,
 }
 
-/// `GET /v1/models` — OpenAI-compatible model listing of active gateway deployments.
+/// `GET /v1/models` — OpenAI-compatible model listing with visibility filtering.
 pub async fn list_openai_models<D: Database>(
     State(state): State<ModelsRouteState<D>>,
+    headers: axum::http::HeaderMap,
     Query(query): Query<CatalogQuery>,
 ) -> impl IntoResponse {
+    // Resolve caller identity: API key → JWT → Anonymous
+    let caller = resolve_caller(&state, &headers).await;
+
+    // Load gateway models and grants
+    let gateway_models = match state.db.list_gateway_models().await {
+        Ok(list) => list,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to list gateway models",
+            )
+                .into_response()
+        }
+    };
+
+    let grants = match state.db.list_all_model_access_grants().await {
+        Ok(list) => list,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to list grants").into_response()
+        }
+    };
+
+    // Load active deployments
     let deployments = match state.db.list_deployments("", Some(true)).await {
         Ok(list) => list,
         Err(_) => {
@@ -128,12 +154,100 @@ pub async fn list_openai_models<D: Database>(
     let mut seen = HashSet::new();
     let mut data: Vec<serde_json::Value> = Vec::new();
 
+    // Emit visible active GatewayModels and their aliases
+    for gm in &gateway_models {
+        if !gm.is_active {
+            continue;
+        }
+
+        // Check visibility
+        let visible = match gm.visibility.as_str() {
+            "public" => is_allowed_by_key(&caller, &[gm.name.as_str(), gm.target_model.as_str()]),
+            "restricted" => {
+                is_granted(&grants, gm.id.as_str(), &caller)
+                    && is_allowed_by_key(&caller, &[gm.name.as_str(), gm.target_model.as_str()])
+            }
+            _ => true,
+        };
+
+        if !visible {
+            continue;
+        }
+
+        // Emit the main model
+        if let Some(pf) = provider_filter {
+            if !gm.provider.eq_ignore_ascii_case(pf) {
+                continue;
+            }
+        }
+        let dedup_key = (gm.provider.to_lowercase(), gm.name.clone());
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+
+        let spec = catalog.get(Some(&gm.provider), &gm.target_model);
+        let pricing = spec.and_then(|s| s.pricing.clone());
+
+        data.push(serde_json::json!({
+            "id": gm.name,
+            "object": "model",
+            "owned_by": gm.provider,
+            "context_window": spec.and_then(|s| s.context_window),
+            "pricing": pricing,
+            "visibility": gm.visibility,
+            "target_model": gm.target_model,
+            "is_alias": false,
+        }));
+
+        // Emit aliases
+        for alias in &gm.aliases {
+            if let Some(pf) = provider_filter {
+                if !gm.provider.eq_ignore_ascii_case(pf) {
+                    continue;
+                }
+            }
+            let alias_dedup_key = (gm.provider.to_lowercase(), alias.clone());
+            if !seen.insert(alias_dedup_key) {
+                continue;
+            }
+
+            data.push(serde_json::json!({
+                "id": alias,
+                "object": "model",
+                "owned_by": gm.provider,
+                "context_window": spec.and_then(|s| s.context_window),
+                "pricing": pricing,
+                "visibility": gm.visibility,
+                "target_model": gm.target_model,
+                "is_alias": true,
+            }));
+        }
+    }
+
+    // Emit unmanaged active deployments not shadowed by restricted/inactive gateway models
     for d in deployments {
         if let Some(pf) = provider_filter {
             if !d.provider.eq_ignore_ascii_case(pf) {
                 continue;
             }
         }
+
+        // Check if shadowed by a gateway model
+        let shadowed = gateway_models.iter().any(|gm| {
+            gm.target_model == d.model
+                && gm.provider.eq_ignore_ascii_case(&d.provider)
+                && (!gm.is_active || gm.visibility == "restricted")
+        });
+
+        if shadowed {
+            continue;
+        }
+
+        // Check API key model restrictions for unmanaged deployments
+        if !is_allowed_by_key(&caller, &[d.model.as_str()]) {
+            continue;
+        }
+
         let dedup_key = (d.provider.to_lowercase(), d.model.clone());
         if !seen.insert(dedup_key) {
             continue;
@@ -171,6 +285,102 @@ pub async fn list_openai_models<D: Database>(
         "data": data,
     }))
     .into_response()
+}
+
+/// Resolve caller identity from headers.
+async fn resolve_caller<D: Database>(
+    state: &ModelsRouteState<D>,
+    headers: &axum::http::HeaderMap,
+) -> CallerIdentity {
+    // Try API key first
+    if let Some(api_key) = extract_bearer_token(headers) {
+        if let Ok(auth) = validate_api_key(&state.db, &api_key).await {
+            return CallerIdentity::ApiKey {
+                team_id: auth.team_id,
+                api_key_id: auth.api_key_id,
+                user_id: if auth.user_id.is_empty() {
+                    None
+                } else {
+                    Some(auth.user_id)
+                },
+                allowed_models: auth.allowed_models,
+            };
+        }
+    }
+
+    // Try JWT
+    if let Some(token) = extract_bearer_token(headers).or_else(|| extract_cookie_token(headers)) {
+        if let Ok(claims) = validate_auth_token(&token, &state.jwt_secret) {
+            return CallerIdentity::User {
+                user_id: claims.sub,
+                team_id: claims.team_id,
+                role: claims.role,
+            };
+        }
+    }
+
+    CallerIdentity::Anonymous
+}
+
+enum CallerIdentity {
+    Anonymous,
+    ApiKey {
+        team_id: String,
+        api_key_id: String,
+        user_id: Option<String>,
+        allowed_models: Option<Vec<String>>,
+    },
+    User {
+        user_id: String,
+        team_id: String,
+        role: String,
+    },
+}
+
+fn is_granted(grants: &[ModelAccessGrant], model_id: &str, caller: &CallerIdentity) -> bool {
+    match caller {
+        CallerIdentity::Anonymous => false,
+        CallerIdentity::ApiKey {
+            team_id,
+            api_key_id,
+            user_id,
+            ..
+        } => grants.iter().any(|g| {
+            g.model_id == model_id
+                && ((g.principal_type == "team" && g.principal_id == *team_id)
+                    || (g.principal_type == "api_key" && g.principal_id == *api_key_id)
+                    || (g.principal_type == "user"
+                        && user_id.as_deref() == Some(g.principal_id.as_str())))
+        }),
+        CallerIdentity::User {
+            user_id,
+            team_id,
+            role,
+        } => {
+            if *role == "admin" {
+                return true;
+            }
+            grants.iter().any(|g| {
+                g.model_id == model_id
+                    && ((g.principal_type == "team" && g.principal_id == *team_id)
+                        || (g.principal_type == "user" && g.principal_id == *user_id))
+            })
+        }
+    }
+}
+
+fn is_allowed_by_key(caller: &CallerIdentity, candidates: &[&str]) -> bool {
+    match caller {
+        CallerIdentity::ApiKey { allowed_models, .. } => {
+            if let Some(ref list) = allowed_models {
+                if !list.is_empty() {
+                    return candidates.iter().any(|c| list.contains(&c.to_string()));
+                }
+            }
+            true
+        }
+        _ => true,
+    }
 }
 
 /// `GET /v1/admin/catalog` — Admin model catalog with optional provider/search filter.
@@ -456,6 +666,7 @@ mod tests {
             .with_state(ModelsRouteState {
                 db,
                 catalog: state.clone(),
+                jwt_secret: Arc::new("test-secret".to_string()),
             });
         let admin_router = Router::new()
             .route("/v1/admin/catalog", get(get_admin_catalog))
