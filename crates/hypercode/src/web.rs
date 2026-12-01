@@ -27,7 +27,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use futures::stream::Stream;
-use hyperinfer_core::ToolCall;
+use hyperinfer_core::{ChatRequest, ChatResponse, HyperInferError, ToolCall};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -38,6 +38,24 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const AUTH_COOKIE_NAME: &str = "hypercode_web_token";
+
+/// Backend that returns an error when no provider is configured.
+struct UnconfiguredBackend {
+    message: String,
+}
+
+#[async_trait]
+impl ChatBackend for UnconfiguredBackend {
+    async fn chat(
+        &self,
+        _key: &str,
+        _request: ChatRequest,
+    ) -> Result<ChatResponse, HyperInferError> {
+        Err(HyperInferError::Config(std::io::Error::other(
+            self.message.clone(),
+        )))
+    }
+}
 
 /// Configuration for [`WebServer`].
 #[derive(Debug, Clone)]
@@ -1066,7 +1084,7 @@ async fn put_config_handler(
     }
 
     // Try to build new client
-    let new_client = match build_client_from_effective(&eff).await {
+    let new_client: Option<Arc<dyn ChatBackend>> = match build_client_from_effective(&eff).await {
         Ok((client, resolved_model)) => {
             // Swap backend
             {
@@ -1078,15 +1096,24 @@ async fn put_config_handler(
                 let mut ac = state.agent_config.write().await;
                 ac.model = resolved_model;
             }
-            Some(client)
+            Some(client as Arc<dyn ChatBackend>)
         }
-        Err(_) => None,
+        Err(msg) => {
+            // Swap to unconfigured backend so stale credentials are never retained
+            let unconfigured =
+                Arc::new(UnconfiguredBackend { message: msg }) as Arc<dyn ChatBackend>;
+            {
+                let mut backend = state.backend.write().await;
+                *backend = unconfigured.clone();
+            }
+            Some(unconfigured)
+        }
     };
 
     // Update existing sessions
     {
         let sessions = state.sessions.read().await;
-        for (_id, session) in sessions.iter() {
+        for session in sessions.values() {
             let mut s = session.lock().await;
             s.agent
                 .set_model(state.agent_config.read().await.model.clone());
@@ -1251,6 +1278,7 @@ mod tests {
     fn test_web_server(root: &std::path::Path) -> (WebServer, TestServer, String) {
         let token = "test-secret-token-12345".to_string();
         let ws = WorkspaceContext::discover(root);
+        let store = ConfigStore::new(root.join(".hypercode-config"));
         let server = WebServer::new(
             WebServerConfig {
                 auth_token: token.clone(),
@@ -1267,7 +1295,8 @@ mod tests {
             ToolRegistry::with_default_coding_tools(),
             ToolContext::new(root),
             ws,
-        );
+        )
+        .with_config_store(store);
         let test_server = TestServer::new(server.router()).unwrap();
         (server, test_server, token)
     }
@@ -1425,9 +1454,7 @@ mod tests {
     #[tokio::test]
     async fn test_config_put_persists_redacts_and_hot_reloads() {
         let dir = tempfile::tempdir().unwrap();
-        let store = ConfigStore::new(dir.path().to_path_buf());
         let (_web, server, token) = test_web_server(dir.path());
-        let _ = store;
 
         // PUT config with API key and model
         let resp = server
