@@ -53,7 +53,21 @@ async function fetchApi<T>(path: string, options?: RequestInit): Promise<T> {
   });
 
   if (!response.ok) {
-    throw new Error(`API error: ${response.status}`);
+    let detail = "";
+    try {
+      const text = await response.text();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text);
+          detail = parsed?.error?.message || parsed?.error || parsed?.message || text;
+        } catch {
+          detail = text;
+        }
+      }
+    } catch {
+      // Ignore unreadable error bodies
+    }
+    throw new Error(detail ? `API error: ${response.status}: ${detail}` : `API error: ${response.status}`);
   }
 
   if (response.status === 204) {

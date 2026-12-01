@@ -76,7 +76,7 @@ test.describe('Teams', () => {
 		await aliasDialog.getByLabel('Alias').fill('fast-chat');
 		await aliasDialog.getByLabel('Target Model').fill('gpt-4o-mini');
 		await aliasDialog.getByLabel('Provider').click();
-		await page.getByRole('option', { name: 'OpenAI' }).click();
+		await page.getByRole('option', { name: 'OpenAI', exact: true }).click();
 		await aliasDialog.getByRole('button', { name: 'Create Alias' }).click();
 		await expect(aliasDialog).toBeHidden();
 
