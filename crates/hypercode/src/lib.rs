@@ -4,6 +4,7 @@ pub mod a2a;
 pub mod agent;
 pub mod cli;
 pub mod context;
+pub mod line_editor;
 pub mod output_filter;
 pub mod sandbox;
 pub mod tool;
@@ -31,6 +32,7 @@ pub use context::{
     set_model_catalog, CompactionConfig, ModelContextProfile, ModelUsage, TokenAccounting,
     WorkspaceContext, INSTRUCTION_FILES,
 };
+pub use line_editor::{EditorAction, LineEditor};
 pub use output_filter::{
     FilterOutcome, FilterStats, OutputFilter, OutputFilterConfig, SessionFilterSnapshot,
     SessionFilterStats,
