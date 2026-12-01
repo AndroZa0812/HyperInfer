@@ -6,8 +6,45 @@ use std::sync::OnceLock;
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+/// Dedicated single-threaded Tokio runtime for OTLP HTTP exports.
+///
+/// The `BatchSpanProcessor` spawns a plain OS thread (not a Tokio task) to
+/// periodically flush spans. `reqwest::Client::execute` is async and requires
+/// an active Tokio reactor. By providing our own runtime and spawning the
+/// request on it, we guarantee the reactor is always available regardless of
+/// the caller's context.
+static OTLP_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+
+fn otlp_runtime_handle() -> Result<tokio::runtime::Handle, Box<dyn std::error::Error + Send + Sync>>
+{
+    let rt = OTLP_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .thread_name("hyperinfer-otlp")
+            .build()
+            .map_err(|e| format!("failed to build OTLP Tokio runtime: {e}"))
+    });
+    match rt {
+        Ok(runtime) => Ok(runtime.handle().clone()),
+        Err(msg) => Err(msg.clone().into()),
+    }
+}
+
 #[derive(Debug, Clone)]
-struct ReqwestHttpClient(reqwest::Client);
+struct ReqwestHttpClient {
+    client: reqwest::Client,
+    handle: tokio::runtime::Handle,
+}
+
+impl ReqwestHttpClient {
+    fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self {
+            client: reqwest::Client::new(),
+            handle: otlp_runtime_handle()?,
+        })
+    }
+}
 
 #[async_trait::async_trait]
 impl HttpClient for ReqwestHttpClient {
@@ -15,17 +52,32 @@ impl HttpClient for ReqwestHttpClient {
         &self,
         request: http::Request<bytes::Bytes>,
     ) -> Result<http::Response<bytes::Bytes>, opentelemetry_http::HttpError> {
-        let mut response = self
-            .0
-            .execute(request.try_into()?)
-            .await?
-            .error_for_status()?;
-        let status = response.status();
-        let headers = std::mem::take(response.headers_mut());
-        let body = response.bytes().await?;
-        let mut http_response = http::Response::builder().status(status).body(body)?;
-        *http_response.headers_mut() = headers;
-        Ok(http_response)
+        let reqwest_request = request.try_into()?;
+        let client = self.client.clone();
+        let handle = self.handle.clone();
+
+        handle
+            .spawn(async move {
+                let mut response = client
+                    .execute(reqwest_request)
+                    .await
+                    .map_err(|e| -> opentelemetry_http::HttpError { e.into() })?
+                    .error_for_status()
+                    .map_err(|e| -> opentelemetry_http::HttpError { e.into() })?;
+                let status = response.status();
+                let headers = std::mem::take(response.headers_mut());
+                let body = response
+                    .bytes()
+                    .await
+                    .map_err(|e| -> opentelemetry_http::HttpError { e.into() })?;
+                let mut http_response = http::Response::builder().status(status).body(body)?;
+                *http_response.headers_mut() = headers;
+                Ok(http_response)
+            })
+            .await
+            .map_err(|e| -> opentelemetry_http::HttpError {
+                std::io::Error::other(format!("OTLP request task join error: {e}")).into()
+            })?
     }
 }
 
@@ -65,9 +117,10 @@ pub fn init_telemetry_with_headers(
     }
 
     // 1. Prepare the exporter (fallible). Only reached on first call.
+    let http_client = ReqwestHttpClient::new()?;
     let mut http_builder = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
-        .with_http_client(ReqwestHttpClient(reqwest::Client::new()))
+        .with_http_client(http_client)
         .with_endpoint(endpoint);
 
     if !headers.is_empty() {
@@ -182,6 +235,15 @@ pub fn set_gen_ai_usage(span: &Span, input_tokens: u32, output_tokens: u32) {
 pub fn set_gen_ai_response(span: &Span, response_id: &str, finish_reason: &str) {
     span.set_attribute("gen_ai.response.id", response_id.to_owned());
     span.set_attribute("gen_ai.response.finish_reasons", finish_reason.to_owned());
+}
+
+/// Emit a completed span through the configured tracing/OpenTelemetry pipeline.
+///
+/// This is a convenience helper for tests and simple instrumentation that
+/// don't need to manage span lifetimes manually.
+pub fn record_span(name: &str) {
+    let span = tracing::info_span!("hyperinfer.span", otel.name = %name);
+    let _enter = span.enter();
 }
 
 // ---------------------------------------------------------------------------

@@ -19,7 +19,7 @@ import threading
 from http.server import BaseHTTPRequestHandler
 from typing import Any
 
-from hyperinfer.telemetry import init_langfuse_telemetry, shutdown_telemetry
+from hyperinfer.telemetry import init_langfuse_telemetry, record_span, shutdown_telemetry
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -105,7 +105,7 @@ class _Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(content_length)
         _capture.record(
             self.path,
-            dict(self.headers),
+            {k.lower(): v for k, v in self.headers.items()},
             body,
         )
         self.send_response(200)
@@ -133,29 +133,27 @@ class TestMockOtlpCollector:
         server_thread.start()
 
         try:
+            # Clear any previously captured requests
+            with _capture._lock:
+                _capture.requests.clear()
+
             # Initialize telemetry to point to the mock server
             init_langfuse_telemetry(public_key, secret_key, langfuse_host=host)
 
-            # Create a test span to ensure an OTLP export actually occurs
-            from opentelemetry import trace
+            # Emit a span through the Rust telemetry pipeline
+            record_span("test-auth-span")
 
-            tracer = trace.get_tracer(__name__)
-            with tracer.start_as_current_span("test-auth-span"):
-                pass
-
-            # Since we exposed shutdown_telemetry we can force flush
+            # Force flush the batch processor
             shutdown_telemetry()
 
-            # If the Tokio runtime is available and a request was captured, verify the header
-            if _capture.count > 0:
-                req = _capture.requests[-1]
-                auth_header = req["headers"].get("Authorization", "")
-                expected = _make_basic_auth(public_key, secret_key)
-                assert auth_header == expected, f"Expected {expected}, got {auth_header}"
-            else:
-                import pytest
-
-                pytest.skip("No OTLP request captured (Tokio runtime may be absent)")
+            # Verify the captured request
+            assert _capture.count > 0, "Expected at least one OTLP export request"
+            req = _capture.requests[-1]
+            assert req["path"] == "/api/public/otel/v1/traces"
+            auth_header = req["headers"].get("authorization", "")
+            expected = _make_basic_auth(public_key, secret_key)
+            assert auth_header == expected, f"Expected {expected}, got {auth_header}"
+            assert b"test-auth-span" in req["body"]
 
         finally:
             server.shutdown()

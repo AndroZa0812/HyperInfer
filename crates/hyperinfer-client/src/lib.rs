@@ -17,8 +17,8 @@ pub use router::Router;
 pub use router_engine::RouterEngine;
 pub use telemetry::Telemetry;
 pub use telemetry_otlp::{
-    init_langfuse_telemetry, init_telemetry, init_telemetry_with_headers, set_gen_ai_attributes,
-    set_gen_ai_response, set_gen_ai_usage, shutdown_telemetry,
+    init_langfuse_telemetry, init_telemetry, init_telemetry_with_headers, record_span,
+    set_gen_ai_attributes, set_gen_ai_response, set_gen_ai_usage, shutdown_telemetry,
 };
 
 use futures::{Stream, StreamExt};
