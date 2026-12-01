@@ -13,6 +13,7 @@ pub mod safe_resolver;
 pub mod seeding;
 pub mod standalone;
 pub mod state;
+pub mod telemetry;
 
 pub use db::{RedisConfigStore, SqlxDb};
 pub use routes::build_router;

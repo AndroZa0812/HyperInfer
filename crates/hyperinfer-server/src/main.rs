@@ -61,12 +61,7 @@ fn parse_args() -> (bool, Option<u16>, Option<String>) {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Initialize tracing with log level from RUST_LOG env var (defaults to INFO)
-    use tracing_subscriber::EnvFilter;
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    let otlp_enabled = hyperinfer_server::telemetry::init_server_tracing();
 
     let (cli_standalone, cli_port, cli_bind) = parse_args();
 
@@ -74,10 +69,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let use_standalone = cli_standalone || std::env::var("DATABASE_URL").is_err();
 
     if use_standalone {
-        return run_standalone(cli_port, cli_bind).await;
+        let result = run_standalone(cli_port, cli_bind).await;
+        if otlp_enabled {
+            hyperinfer_server::telemetry::shutdown_server_tracing();
+        }
+        return result;
     }
 
-    run_postgres(cli_port, cli_bind).await
+    let result = run_postgres(cli_port, cli_bind).await;
+    if otlp_enabled {
+        hyperinfer_server::telemetry::shutdown_server_tracing();
+    }
+    result
 }
 
 fn resolve_bind_addr(

@@ -6,6 +6,17 @@ use std::sync::OnceLock;
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+pub const LANGFUSE_INGESTION_VERSION_HEADER: &str = "x-langfuse-ingestion-version";
+pub const LANGFUSE_INGESTION_VERSION: &str = "4";
+
+/// Normalize a Langfuse host URL to the OTLP traces endpoint.
+pub fn normalize_langfuse_otlp_endpoint(langfuse_host: Option<&str>) -> String {
+    let host = langfuse_host
+        .unwrap_or("https://cloud.langfuse.com")
+        .trim_end_matches('/');
+    format!("{host}/api/public/otel/v1/traces")
+}
+
 /// Dedicated single-threaded Tokio runtime for OTLP HTTP exports.
 ///
 /// The `BatchSpanProcessor` spawns a plain OS thread (not a Tokio task) to
@@ -105,6 +116,15 @@ pub fn init_telemetry_with_headers(
     endpoint: &str,
     headers: Vec<(String, String)>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    init_telemetry_inner(endpoint, headers, false)
+}
+
+/// Internal telemetry initialization shared by all public init functions.
+fn init_telemetry_inner(
+    endpoint: &str,
+    headers: Vec<(String, String)>,
+    with_fmt: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
     use tracing_subscriber::layer::SubscriberExt;
@@ -141,18 +161,18 @@ pub fn init_telemetry_with_headers(
     global::set_tracer_provider(provider.clone());
     global::set_text_map_propagator(TraceContextPropagator::new());
 
-    // 2. Create the tracer and wire it into the `tracing` subscriber.
+    // 3. Create the tracer and wire it into the `tracing` subscriber.
     let tracer = provider.tracer("hyperinfer-client");
     let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
-    let subscriber_init = tracing_subscriber::registry()
-        .with(filter)
-        .with(otel_layer)
-        .try_init();
-
-    if let Err(e) = subscriber_init {
-        return Err(e.into());
+    let subscriber = tracing_subscriber::registry().with(filter).with(otel_layer);
+    if with_fmt {
+        subscriber
+            .with(tracing_subscriber::fmt::layer())
+            .try_init()?;
+    } else {
+        subscriber.try_init()?;
     }
 
     Ok(())
@@ -195,7 +215,7 @@ pub fn init_langfuse_telemetry(
         );
     }
 
-    let endpoint = format!("{}/api/public/otel/v1/traces", host);
+    let endpoint = normalize_langfuse_otlp_endpoint(Some(host));
 
     // Langfuse uses HTTP Basic Auth: Base64("public_key:secret_key")
     use base64::Engine as _;
@@ -203,7 +223,53 @@ pub fn init_langfuse_telemetry(
         base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", public_key, secret_key));
     let auth_header = format!("Basic {}", credentials);
 
-    init_telemetry_with_headers(&endpoint, vec![("Authorization".to_string(), auth_header)])
+    init_telemetry_with_headers(
+        &endpoint,
+        vec![
+            ("Authorization".to_string(), auth_header),
+            (
+                LANGFUSE_INGESTION_VERSION_HEADER.to_string(),
+                LANGFUSE_INGESTION_VERSION.to_string(),
+            ),
+        ],
+    )
+}
+
+/// Like [`init_langfuse_telemetry`] but also adds a `tracing_subscriber::fmt`
+/// layer so spans are printed to stdout in addition to being exported.
+pub fn init_langfuse_telemetry_with_fmt(
+    public_key: &str,
+    secret_key: &str,
+    langfuse_host: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let host = langfuse_host.unwrap_or("https://cloud.langfuse.com");
+
+    if is_insecure_langfuse_url(host) {
+        return Err(
+            "Langfuse OTLP endpoint uses Basic Authentication, which requires HTTPS. \
+             Use an https:// URL, or set ALLOW_INSECURE_LANGFUSE_HTTP=1 to override."
+                .into(),
+        );
+    }
+
+    let endpoint = normalize_langfuse_otlp_endpoint(Some(host));
+
+    use base64::Engine as _;
+    let credentials =
+        base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", public_key, secret_key));
+    let auth_header = format!("Basic {}", credentials);
+
+    init_telemetry_inner(
+        &endpoint,
+        vec![
+            ("Authorization".to_string(), auth_header),
+            (
+                LANGFUSE_INGESTION_VERSION_HEADER.to_string(),
+                LANGFUSE_INGESTION_VERSION.to_string(),
+            ),
+        ],
+        true,
+    )
 }
 
 /// Flush and shut down the global tracer provider.
@@ -235,6 +301,81 @@ pub fn set_gen_ai_usage(span: &Span, input_tokens: u32, output_tokens: u32) {
 pub fn set_gen_ai_response(span: &Span, response_id: &str, finish_reason: &str) {
     span.set_attribute("gen_ai.response.id", response_id.to_owned());
     span.set_attribute("gen_ai.response.finish_reasons", finish_reason.to_owned());
+}
+
+pub fn set_gen_ai_response_model(span: &Span, response_model: &str) {
+    span.set_attribute("gen_ai.response.model", response_model.to_owned());
+}
+
+/// Context for Langfuse observation attributes.
+#[derive(Debug, Clone, Default)]
+pub struct LangfuseObservationContext {
+    pub observation_type: Option<String>,
+    pub user_id: Option<String>,
+    pub session_id: Option<String>,
+    pub team_id: Option<String>,
+    pub api_key_id: Option<String>,
+    pub deployment_id: Option<String>,
+    pub cache_hit: Option<bool>,
+    pub is_fallback: Option<bool>,
+    pub metadata: std::collections::HashMap<String, String>,
+}
+
+pub fn set_langfuse_observation_context(span: &Span, ctx: &LangfuseObservationContext) {
+    if let Some(t) = &ctx.observation_type {
+        span.set_attribute("langfuse.observation.type", t.clone());
+    }
+    if let Some(uid) = &ctx.user_id {
+        span.set_attribute("user.id", uid.clone());
+    }
+    if let Some(sid) = &ctx.session_id {
+        span.set_attribute("session.id", sid.clone());
+    }
+    if let Some(tid) = &ctx.team_id {
+        span.set_attribute("langfuse.metadata.team_id", tid.clone());
+    }
+    if let Some(akid) = &ctx.api_key_id {
+        span.set_attribute("langfuse.metadata.api_key_id", akid.clone());
+    }
+    if let Some(did) = &ctx.deployment_id {
+        span.set_attribute("langfuse.metadata.deployment_id", did.clone());
+    }
+    if let Some(ch) = ctx.cache_hit {
+        span.set_attribute("langfuse.metadata.cache_hit", ch);
+    }
+    if let Some(fb) = ctx.is_fallback {
+        span.set_attribute("langfuse.metadata.is_fallback", fb);
+    }
+    for (k, v) in &ctx.metadata {
+        span.set_attribute(format!("langfuse.metadata.{}", k), v.clone());
+    }
+}
+
+static REDACTION_PLUGIN: OnceLock<hyperinfer_core::RedactionPlugin> = OnceLock::new();
+
+fn get_redaction_plugin(
+    redactor: Option<&hyperinfer_core::RedactionPlugin>,
+) -> &hyperinfer_core::RedactionPlugin {
+    redactor.unwrap_or_else(|| {
+        REDACTION_PLUGIN.get_or_init(hyperinfer_core::RedactionPlugin::with_defaults)
+    })
+}
+
+pub fn set_langfuse_redacted_io(
+    span: &Span,
+    input: Option<&str>,
+    output: Option<&str>,
+    redactor: Option<&hyperinfer_core::RedactionPlugin>,
+) {
+    let plugin = get_redaction_plugin(redactor);
+    if let Some(i) = input {
+        let redacted = plugin.redact_str(i);
+        span.set_attribute("langfuse.observation.input", redacted);
+    }
+    if let Some(o) = output {
+        let redacted = plugin.redact_str(o);
+        span.set_attribute("langfuse.observation.output", redacted);
+    }
 }
 
 /// Emit a completed span through the configured tracing/OpenTelemetry pipeline.
@@ -347,5 +488,62 @@ mod tests {
         assert!(!super::is_insecure_langfuse_url("http://example.com"));
 
         std::env::remove_var("ALLOW_INSECURE_LANGFUSE_HTTP");
+    }
+
+    #[test]
+    fn test_normalize_langfuse_otlp_endpoint() {
+        assert_eq!(
+            super::normalize_langfuse_otlp_endpoint(None),
+            "https://cloud.langfuse.com/api/public/otel/v1/traces"
+        );
+        assert_eq!(
+            super::normalize_langfuse_otlp_endpoint(Some("https://my-host.com")),
+            "https://my-host.com/api/public/otel/v1/traces"
+        );
+        assert_eq!(
+            super::normalize_langfuse_otlp_endpoint(Some("https://my-host.com/")),
+            "https://my-host.com/api/public/otel/v1/traces"
+        );
+    }
+
+    #[test]
+    fn test_set_gen_ai_response_model_no_panic() {
+        let span = tracing::info_span!("test_span");
+        let _guard = span.enter();
+        super::set_gen_ai_response_model(&tracing::Span::current(), "gpt-4");
+    }
+
+    #[test]
+    fn test_set_langfuse_observation_context_no_panic() {
+        let span = tracing::info_span!("test_span");
+        let _guard = span.enter();
+        let ctx = super::LangfuseObservationContext {
+            observation_type: Some("generation".to_string()),
+            user_id: Some("user-123".to_string()),
+            session_id: Some("session-456".to_string()),
+            team_id: Some("team-789".to_string()),
+            api_key_id: Some("key-abc".to_string()),
+            deployment_id: Some("deploy-xyz".to_string()),
+            cache_hit: Some(true),
+            is_fallback: Some(false),
+            metadata: std::collections::HashMap::new(),
+        };
+        super::set_langfuse_observation_context(&tracing::Span::current(), &ctx);
+    }
+
+    #[test]
+    fn test_set_langfuse_redacted_io_redacts_email() {
+        let span = tracing::info_span!("test_span");
+        let _guard = span.enter();
+        let redactor = hyperinfer_core::RedactionPlugin::with_defaults();
+        super::set_langfuse_redacted_io(
+            &tracing::Span::current(),
+            Some("Contact alice@example.com for help"),
+            Some("Sent to alice@example.com"),
+            Some(&redactor),
+        );
+        // Verify redaction works on the plugin directly
+        let redacted = redactor.redact_str("Contact alice@example.com for help");
+        assert!(!redacted.contains("alice@example.com"));
     }
 }

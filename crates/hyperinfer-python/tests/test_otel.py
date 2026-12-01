@@ -77,6 +77,13 @@ class TestLangfuseAuthEncoding:
         endpoint = f"{host}/api/public/otel/v1/traces"
         assert endpoint == "https://langfuse.example.com/api/public/otel/v1/traces"
 
+    def test_langfuse_trailing_slash_normalization(self):
+        """Host URLs with trailing slashes should normalize correctly."""
+        host = "https://cloud.langfuse.com/"
+        # Rust normalizes trailing slashes before appending the path
+        endpoint = f"{host.rstrip('/')}/api/public/otel/v1/traces"
+        assert endpoint == "https://cloud.langfuse.com/api/public/otel/v1/traces"
+
 
 # ---------------------------------------------------------------------------
 # Mock OTLP collector – verifies span export reaches the configured endpoint
@@ -141,8 +148,8 @@ class TestMockOtlpCollector:
             with _capture._lock:
                 _capture.requests.clear()
 
-            # Initialize telemetry to point to the mock server
-            init_langfuse_telemetry(public_key, secret_key, langfuse_host=host)
+            # Initialize telemetry to point to the mock server (with trailing slash)
+            init_langfuse_telemetry(public_key, secret_key, langfuse_host=f"{host}/")
 
             # Emit a span through the Rust telemetry pipeline
             record_span("test-auth-span")
@@ -154,6 +161,7 @@ class TestMockOtlpCollector:
             assert _capture.count > 0, "Expected at least one OTLP export request"
             req = _capture.requests[-1]
             assert req["path"] == "/api/public/otel/v1/traces"
+            assert req["headers"].get("x-langfuse-ingestion-version") == "4"
             auth_header = req["headers"].get("authorization", "")
             expected = _make_basic_auth(public_key, secret_key)
             assert auth_header == expected, f"Expected {expected}, got {auth_header}"

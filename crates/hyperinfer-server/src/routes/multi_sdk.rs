@@ -38,6 +38,9 @@ async fn dispatch_sdk_chat<D: Database + Clone + Send + Sync + 'static, C: Confi
 ) -> Result<Response, ProxyError> {
     let start = std::time::Instant::now();
 
+    let proxy_span =
+        tracing::info_span!("hyperinfer.proxy.chat", otel.name = "hyperinfer.proxy.chat");
+
     // 1. Validate API key
     let auth = match proxy::validate_api_key(&state.db, api_key).await {
         Ok(a) => a,
@@ -209,6 +212,28 @@ async fn dispatch_sdk_chat<D: Database + Clone + Send + Sync + 'static, C: Confi
                 return;
             }
 
+            // Record telemetry span attributes for streaming
+            crate::telemetry::record_proxy_span_attributes(
+                &proxy_span,
+                &crate::telemetry::ProxySpanAttributes {
+                    provider: &selected.provider.to_string(),
+                    request_model: &model_name,
+                    response_model: None,
+                    operation: "chat",
+                    team_id: &team_id,
+                    api_key_id: &api_key_id,
+                    deployment_id: &deployment_id,
+                    is_fallback: false,
+                    input_tokens,
+                    output_tokens,
+                    response_id: None,
+                    finish_reason: None,
+                    input_preview: None,
+                    output_preview: None,
+                },
+                state.plugins.redaction().as_deref(),
+            );
+
             let elapsed_ms = start.elapsed().as_millis() as i64;
             let total_tokens = (input_tokens + output_tokens) as u64;
             router_clone
@@ -283,6 +308,31 @@ async fn dispatch_sdk_chat<D: Database + Clone + Send + Sync + 'static, C: Confi
     {
         warn!(error = ?e, "Failed to record proxy usage log");
     }
+
+    // Record telemetry span attributes
+    crate::telemetry::record_proxy_span_attributes(
+        &proxy_span,
+        &crate::telemetry::ProxySpanAttributes {
+            provider: &selected.provider.to_string(),
+            request_model: &request.model,
+            response_model: Some(&response.model),
+            operation: "chat",
+            team_id: &auth.team_id,
+            api_key_id: &auth.api_key_id,
+            deployment_id: &deployment_id,
+            is_fallback: false,
+            input_tokens: response.usage.input_tokens,
+            output_tokens: response.usage.output_tokens,
+            response_id: Some(&response.id),
+            finish_reason: response
+                .choices
+                .first()
+                .and_then(|c| c.finish_reason.as_deref()),
+            input_preview: None,
+            output_preview: None,
+        },
+        state.plugins.redaction().as_deref(),
+    );
 
     let body = match format {
         SdkFormat::Anthropic => anthropic::from_chat_response(&response, &request_model),

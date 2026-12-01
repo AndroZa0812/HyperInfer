@@ -54,10 +54,29 @@ init_langfuse_telemetry(
 ).expect("Failed to init Langfuse");
 ```
 
-!!! note "Langfuse Version Requirement"
-    `init_langfuse_telemetry` exports to `{host}/api/public/otel/v1/traces`, which requires **Langfuse v3.22+** for self-hosted deployments (or Langfuse Cloud). Self-hosted Langfuse v2 (`langfuse/langfuse:2`) returns `404` on `/api/public/otel/v1/traces`.
+!!! note "Langfuse v4 OTLP"
+    `init_langfuse_telemetry` exports to `{host}/api/public/otel/v1/traces` with HTTP Basic Auth and the header `x-langfuse-ingestion-version: 4` for the Langfuse v4 OTLP observations pipeline. Trailing slashes on the host URL are normalized. Requires Langfuse Cloud or self-hosted Langfuse v4.
 
-### 2.3. Generic OTLP Export (Python)
+### 2.3. Server-Side Langfuse v4 OTLP Tracing
+
+The HyperInfer server can export traces to Langfuse v4 via OTLP when the following environment variables are set:
+
+| Variable | Description |
+| :--- | :--- |
+| `LANGFUSE_PUBLIC_KEY` | Langfuse public key (required) |
+| `LANGFUSE_SECRET_KEY` | Langfuse secret key (required) |
+| `LANGFUSE_HOST` | Langfuse host URL (default: `https://cloud.langfuse.com`) |
+
+When both `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set, the server automatically initializes OTLP export to Langfuse. All proxy routes are traced:
+
+- `/v1/chat/completions`
+- `/v1/messages`
+- `/v1/responses`
+- `/v1beta/models/{model}:generateContent` / `:streamGenerateContent`
+
+Each span includes GenAI semantic convention attributes, Langfuse observation context, and redacted input/output previews. The `RedactionPlugin` automatically scrubs PII and secrets from span attributes.
+
+### 2.4. Generic OTLP Export (Python)
 
 For any OTLP-compatible collector (Jaeger, Tempo, Grafana Cloud, etc.):
 
@@ -90,7 +109,7 @@ init_telemetry_with_headers(
 )
 ```
 
-### 2.4. Local Jaeger with Docker Compose
+### 2.5. Local Jaeger with Docker Compose
 
 HyperInfer includes an optional `observability` Docker Compose profile that spins up Jaeger:
 
@@ -113,7 +132,7 @@ init_telemetry("http://localhost:4318/v1/traces")
 shutdown_telemetry()
 ```
 
-### 2.5. Langfuse Integration (Python)
+### 2.6. Langfuse Integration (Python)
 
 ```python
 from hyperinfer.telemetry import init_langfuse_telemetry, shutdown_telemetry
@@ -127,7 +146,7 @@ init_langfuse_telemetry(
 shutdown_telemetry()
 ```
 
-### 2.6. LangSmith Integration
+### 2.7. LangSmith Integration
 
 **Option 1: Direct OTLP export from Python**
 
@@ -167,18 +186,30 @@ response = model.invoke("Hello!")
 # Traces automatically sent to LangSmith
 ```
 
-### 2.7. GenAI Span Attributes
+### 2.8. GenAI & Langfuse v4 Span Attributes
 
-The client library automatically attaches GenAI-convention attributes to every LLM call span:
+The client library automatically attaches GenAI-convention attributes to every LLM call span. For Langfuse v4, child spans are propagated via context to form observation trees.
 
 | Attribute | Description |
 | :--- | :--- |
-| `gen_ai.system` | Provider name (e.g., `openai`, `anthropic`) |
+| `gen_ai.provider.name` | Provider name (e.g., `openai`, `anthropic`) |
+| `gen_ai.operation.name` | Operation type (e.g., `chat`, `completion`) |
 | `gen_ai.request.model` | The requested model |
 | `gen_ai.response.model` | The actual model that responded |
 | `gen_ai.usage.input_tokens` | Prompt tokens |
 | `gen_ai.usage.output_tokens` | Completion tokens |
-| `gen_ai.response.finish_reason` | `stop`, `length`, etc. |
+| `gen_ai.response.id` | Response ID from the provider |
+| `gen_ai.response.finish_reasons` | Finish reason(s) (e.g., `stop`, `length`) |
+| `langfuse.observation.type` | Observation type (e.g., `generation`) |
+| `langfuse.observation.input` | Redacted input preview |
+| `langfuse.observation.output` | Redacted output preview |
+| `user.id` | User identifier |
+| `session.id` | Session identifier |
+| `langfuse.metadata.team_id` | Team ID |
+| `langfuse.metadata.api_key_id` | API key ID |
+| `langfuse.metadata.deployment_id` | Deployment ID |
+| `langfuse.metadata.cache_hit` | Whether the response was cached |
+| `langfuse.metadata.is_fallback` | Whether a fallback model was used |
 
 These are set via helper functions:
 
@@ -278,7 +309,7 @@ This task runs until `close()` is called.
 
 | Feature | Data Plane (Client) | Control Plane (Server) |
 | :--- | :--- | :--- |
-| **OpenTelemetry Traces** | Emits per-request spans | N/A (no traces on server) |
+| **OpenTelemetry Traces** | Emits per-request spans | Opt-in Langfuse v4 OTLP via `LANGFUSE_*` env vars |
 | **Structured Logs** | Yes (via `tracing`) | Yes (via `tracing`) |
 | **Usage Tracking** | Pushes to Redis Streams | Consumes via `TelemetryConsumer` |
 | **Health Endpoints** | N/A (client-side) | `/healthz` (liveness only) |

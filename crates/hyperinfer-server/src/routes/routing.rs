@@ -138,6 +138,9 @@ pub async fn chat_completions_handler<
 ) -> Result<Response, ProxyError> {
     let start = std::time::Instant::now();
 
+    let proxy_span =
+        tracing::info_span!("hyperinfer.proxy.chat", otel.name = "hyperinfer.proxy.chat");
+
     // 1. Extract and validate API key
     let api_key = headers
         .get("authorization")
@@ -483,8 +486,8 @@ pub async fn chat_completions_handler<
                 }
                 if !tail.is_empty() || !flushed_calls.is_empty() {
                     let final_chunk = hyperinfer_core::ChatChunk {
-                        id: last_chunk_id,
-                        model: last_chunk_model,
+                        id: last_chunk_id.clone(),
+                        model: last_chunk_model.clone(),
                         delta: tail,
                         finish_reason: None,
                         usage: None,
@@ -499,6 +502,28 @@ pub async fn chat_completions_handler<
                     }
                 }
             }
+
+            // Record telemetry span attributes for streaming
+            crate::telemetry::record_proxy_span_attributes(
+                &proxy_span,
+                &crate::telemetry::ProxySpanAttributes {
+                    provider: &selected.provider.to_string(),
+                    request_model: &model_name,
+                    response_model: Some(last_chunk_model.as_str()),
+                    operation: "chat",
+                    team_id: &team_id,
+                    api_key_id: &api_key_id,
+                    deployment_id: &deployment_id,
+                    is_fallback: false,
+                    input_tokens,
+                    output_tokens,
+                    response_id: Some(last_chunk_id.as_str()),
+                    finish_reason: None,
+                    input_preview: None,
+                    output_preview: None,
+                },
+                state.plugins.redaction().as_deref(),
+            );
 
             yield Ok::<SseEvent, std::convert::Infallible>(SseEvent::default().data("[DONE]"));
 
@@ -582,6 +607,31 @@ pub async fn chat_completions_handler<
         .plugins
         .run_post_response(&mut plugin_ctx, &mut response)
         .await;
+
+    // Record telemetry span attributes
+    crate::telemetry::record_proxy_span_attributes(
+        &proxy_span,
+        &crate::telemetry::ProxySpanAttributes {
+            provider: &selected.provider.to_string(),
+            request_model: &request.model,
+            response_model: Some(&response.model),
+            operation: "chat",
+            team_id: &auth.team_id,
+            api_key_id: &auth.api_key_id,
+            deployment_id: &deployment_id,
+            is_fallback: false,
+            input_tokens: response.usage.input_tokens,
+            output_tokens: response.usage.output_tokens,
+            response_id: Some(&response.id),
+            finish_reason: response
+                .choices
+                .first()
+                .and_then(|c| c.finish_reason.as_deref()),
+            input_preview: None,
+            output_preview: None,
+        },
+        state.plugins.redaction().as_deref(),
+    );
 
     let elapsed_ms = start.elapsed().as_millis() as i64;
     let total_tokens = (response.usage.input_tokens + response.usage.output_tokens) as u64;
