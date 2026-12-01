@@ -2,7 +2,6 @@ target/
 .worktrees/
 .git/
 .github/
-.opencode/
 .understand-anything/
 .trunk/
 .jules/
