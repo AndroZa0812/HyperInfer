@@ -165,7 +165,7 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
+pub fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
     let cookie_header = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
     for cookie in cookie_header.split(';') {
         let cookie = cookie.trim();

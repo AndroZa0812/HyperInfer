@@ -216,6 +216,81 @@ export interface OpenAiModelListItem {
     owned_by: string;
     context_window?: number;
     pricing?: ModelPricing;
+    visibility?: string;
+    target_model?: string;
+    is_alias?: boolean;
+}
+
+export interface ModelAccessGrant {
+    id: string;
+    model_id: string;
+    principal_type: 'team' | 'user' | 'api_key';
+    principal_id: string;
+    created_at: string;
+}
+
+export interface GrantInput {
+    principal_type: 'team' | 'user' | 'api_key';
+    principal_id: string;
+}
+
+export interface GatewayModel {
+    id: string;
+    name: string;
+    display_name?: string | null;
+    target_model: string;
+    provider: string;
+    visibility: 'public' | 'restricted';
+    is_active: boolean;
+    deployment_ids: string[];
+    aliases: string[];
+    description?: string | null;
+    created_at: string;
+    updated_at: string;
+}
+
+export interface GatewayModelWithGrants extends GatewayModel {
+    grants: ModelAccessGrant[];
+    matching_deployments: number;
+    active_deployments: number;
+}
+
+export interface CreateGatewayModelRequest {
+    name: string;
+    display_name?: string | null;
+    target_model: string;
+    provider: string;
+    visibility?: 'public' | 'restricted';
+    is_active?: boolean;
+    deployment_ids?: string[];
+    aliases?: string[];
+    description?: string | null;
+    grants?: GrantInput[];
+}
+
+export interface UpdateGatewayModelRequest {
+    name?: string;
+    display_name?: string | null;
+    target_model?: string;
+    provider?: string;
+    visibility?: 'public' | 'restricted';
+    is_active?: boolean;
+    deployment_ids?: string[];
+    aliases?: string[];
+    description?: string | null;
+    grants?: GrantInput[];
+}
+
+export interface DiscoverModelsRequest {
+    provider: string;
+    api_key_ref?: string;
+    base_url?: string;
+}
+
+export interface EnrichedDiscoveredModel {
+    id: string;
+    owned_by?: string;
+    catalog_spec?: ModelSpec;
 }
 
 export interface OpenAiModelListResponse {

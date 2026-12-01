@@ -84,11 +84,135 @@ pub fn allow_localhost_upstreams() -> bool {
 pub struct ProxyAuth {
     pub team_id: String,
     pub api_key_id: String,
+    pub user_id: String,
     pub budget_cents: Option<i64>,
     pub spent_cents: i64,
     pub allowed_models: Option<Vec<String>>,
     pub rpm_limit: Option<i32>,
     pub tpm_limit: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedModelAccess {
+    pub requested_model: String,
+    pub target_model: String,
+    pub provider: Option<String>,
+    pub deployment_ids: Vec<String>,
+}
+
+pub async fn resolve_and_authorize_model<D: Database>(
+    db: &D,
+    requested_model: &str,
+    auth: &ProxyAuth,
+) -> Result<ResolvedModelAccess, (u16, String)> {
+    // Step 1: Look up gateway model by name or alias
+    match db
+        .find_gateway_model_by_name_or_alias(requested_model)
+        .await
+    {
+        Ok(Some(gw)) => {
+            // Step 2: Gateway model found
+            if !gw.is_active {
+                return Err((403, format!("Model '{}' is inactive", requested_model)));
+            }
+
+            // Check visibility and grants
+            if gw.visibility == "restricted" {
+                let grants = db
+                    .list_model_access_grants(&gw.id)
+                    .await
+                    .unwrap_or_default();
+                let has_access = grants.iter().any(|g| {
+                    (g.principal_type == "team" && g.principal_id == auth.team_id)
+                        || (g.principal_type == "user"
+                            && !auth.user_id.is_empty()
+                            && g.principal_id == auth.user_id)
+                        || (g.principal_type == "api_key" && g.principal_id == auth.api_key_id)
+                });
+                if !has_access {
+                    return Err((403, format!("Access denied to model '{}'", requested_model)));
+                }
+            }
+
+            // Check per-key allowlist
+            if let Some(ref models) = auth.allowed_models {
+                if !models.is_empty() {
+                    let allowed = models.contains(&requested_model.to_string())
+                        || models.contains(&gw.name)
+                        || models.contains(&gw.target_model);
+                    if !allowed {
+                        return Err((
+                            403,
+                            format!(
+                                "Model '{}' is not allowed for this API key",
+                                requested_model
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            // Check budget
+            if let Some(budget) = auth.budget_cents {
+                if auth.spent_cents >= budget {
+                    return Err((402, "API key budget exceeded".to_string()));
+                }
+            }
+
+            Ok(ResolvedModelAccess {
+                requested_model: requested_model.to_string(),
+                target_model: gw.target_model,
+                provider: Some(gw.provider),
+                deployment_ids: gw.deployment_ids,
+            })
+        }
+        Ok(None) => {
+            // Step 3: No gateway model found, fall back to legacy model aliases
+            let aliases = db
+                .list_model_aliases(&auth.team_id)
+                .await
+                .unwrap_or_default();
+            let alias_match = aliases.iter().find(|a| a.alias == requested_model);
+
+            let (target_model, provider) = if let Some(alias) = alias_match {
+                (alias.target_model.clone(), Some(alias.provider.clone()))
+            } else {
+                (requested_model.to_string(), None)
+            };
+
+            // Check per-key allowlist
+            if let Some(ref models) = auth.allowed_models {
+                if !models.is_empty() {
+                    let allowed = models.contains(&requested_model.to_string())
+                        || models.contains(&target_model);
+                    if !allowed {
+                        return Err((
+                            403,
+                            format!(
+                                "Model '{}' is not allowed for this API key",
+                                requested_model
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            // Check budget
+            if let Some(budget) = auth.budget_cents {
+                if auth.spent_cents >= budget {
+                    return Err((402, "API key budget exceeded".to_string()));
+                }
+            }
+
+            Ok(ResolvedModelAccess {
+                requested_model: requested_model.to_string(),
+                target_model,
+                provider,
+                deployment_ids: vec![],
+            })
+        }
+        Err(e) => Err((500, format!("Database error: {}", e))),
+    }
 }
 
 pub struct NoopState;
@@ -158,6 +282,7 @@ pub async fn validate_api_key<D: Database>(db: &D, api_key: &str) -> Result<Prox
             Ok(ProxyAuth {
                 team_id: key.team_id,
                 api_key_id: key.id,
+                user_id: key.user_id,
                 budget_cents: key.budget_cents,
                 spent_cents: key.spent_cents,
                 allowed_models: key.allowed_models,

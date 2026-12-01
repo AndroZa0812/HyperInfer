@@ -52,6 +52,11 @@ async fn dispatch_sdk_chat<D: Database + Clone + Send + Sync + 'static, C: Confi
         }
     };
 
+    // 1a. Resolve and authorize model access (gateway models + legacy aliases)
+    let resolved = proxy::resolve_and_authorize_model(&state.db, &request_model, &auth)
+        .await
+        .map_err(|(code, error)| ProxyError { error, code })?;
+
     // 2. Enforce team RPM/TPM quotas
     let estimated_tokens: u64 = (request
         .messages
@@ -100,21 +105,37 @@ async fn dispatch_sdk_chat<D: Database + Clone + Send + Sync + 'static, C: Confi
     }
 
     // 3. Load active deployments
-    let deployments = state
+    let mut deployments = state
         .db
-        .list_deployments(&request.model, Some(true))
+        .list_deployments(&resolved.target_model, Some(true))
         .await
         .map_err(|e| ProxyError {
             error: format!("Failed to load deployments: {}", e),
             code: 500,
         })?;
 
+    // Filter by gateway model's deployment_ids if specified
+    if !resolved.deployment_ids.is_empty() {
+        deployments.retain(|d| resolved.deployment_ids.contains(&d.id));
+    }
+
+    // Filter by provider (case-insensitive)
+    if let Some(ref provider) = resolved.provider {
+        deployments.retain(|d| d.provider.eq_ignore_ascii_case(provider));
+    }
+
     if deployments.is_empty() {
         return Err(ProxyError {
-            error: format!("No active deployments found for model '{}'", request.model),
+            error: format!(
+                "No active deployments found for model '{}'",
+                resolved.target_model
+            ),
             code: 404,
         });
     }
+
+    // Use resolved target model for deployment selection
+    request.model = resolved.target_model.clone();
 
     // 4. Select deployment
     let proxy_router = match &state.proxy_router {

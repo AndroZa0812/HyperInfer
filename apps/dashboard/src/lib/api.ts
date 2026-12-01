@@ -29,6 +29,14 @@ import type {
   AgentSession,
   AgentSessionsFilter,
   AgentSessionsPage,
+  GatewayModel,
+  GatewayModelWithGrants,
+  CreateGatewayModelRequest,
+  UpdateGatewayModelRequest,
+  ModelAccessGrant,
+  GrantInput,
+  DiscoverModelsRequest,
+  EnrichedDiscoveredModel,
 } from "./types";
 
 const API_BASE = "/v1";
@@ -261,4 +269,35 @@ export const api = {
   },
   getAgentSession: (id: string) =>
     fetchApi<AgentSession>(`/agent/sessions/${encodeURIComponent(id)}`),
+
+  // Models & Access (HYP-105)
+  getAdminModels: () => fetchApi<GatewayModelWithGrants[]>("/admin/models"),
+  getAdminModel: (id: string) =>
+    fetchApi<GatewayModelWithGrants>(`/admin/models/${encodeURIComponent(id)}`),
+  createAdminModel: (req: CreateGatewayModelRequest) =>
+    fetchApi<GatewayModelWithGrants>("/admin/models", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  updateAdminModel: (id: string, req: UpdateGatewayModelRequest) =>
+    fetchApi<GatewayModelWithGrants>(`/admin/models/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(req),
+    }),
+  deleteAdminModel: (id: string) =>
+    fetchApi<void>(`/admin/models/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  setAdminModelGrants: (id: string, grants: GrantInput[]) =>
+    fetchApi<ModelAccessGrant[]>(`/admin/models/${encodeURIComponent(id)}/grants`, {
+      method: "PUT",
+      body: JSON.stringify({ grants }),
+    }),
+  discoverProviderModels: (req: DiscoverModelsRequest) =>
+    fetchApi<EnrichedDiscoveredModel[]>("/admin/catalog/discover", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  getTeamModels: (teamId: string) =>
+    fetchApi<GatewayModel[]>(`/teams/${encodeURIComponent(teamId)}/models`),
 };

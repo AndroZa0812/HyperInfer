@@ -3,6 +3,7 @@
 pub mod agent_sessions;
 pub mod catalog;
 pub mod deployments;
+pub mod gateway_models;
 pub mod gateway_settings;
 pub mod keys;
 pub mod logs;
@@ -244,6 +245,30 @@ where
         )
         .route("/v1/quotas", post(teams::create_quota))
         .route(
+            "/v1/admin/models",
+            get(gateway_models::list_gateway_models).post(gateway_models::create_gateway_model),
+        )
+        .route(
+            "/v1/admin/models/{id}",
+            get(gateway_models::get_gateway_model)
+                .put(gateway_models::update_gateway_model)
+                .delete(gateway_models::delete_gateway_model),
+        )
+        .route(
+            "/v1/admin/models/{id}/grants",
+            get(gateway_models::list_model_grants)
+                .put(gateway_models::set_model_grants)
+                .post(gateway_models::add_model_grant),
+        )
+        .route(
+            "/v1/admin/models/{id}/grants/{grant_id}",
+            axum::routing::delete(gateway_models::remove_model_grant),
+        )
+        .route(
+            "/v1/teams/{id}/models",
+            get(gateway_models::list_team_models),
+        )
+        .route(
             "/v1/deployments",
             get(deployments::list_deployments).post(deployments::create_deployment),
         )
@@ -330,6 +355,7 @@ where
         .with_state(catalog::ModelsRouteState {
             db: state.db.clone(),
             catalog: catalog_state.clone(),
+            jwt_secret: state.jwt_secret.clone(),
         });
 
     let catalog_admin_router = Router::new()

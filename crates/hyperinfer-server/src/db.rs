@@ -1217,6 +1217,366 @@ impl Database for SqlxDb {
 
         Ok(row.map(hyperinfer_core::AgentSession::from))
     }
+
+    async fn list_gateway_models(&self) -> Result<Vec<hyperinfer_core::GatewayModel>, DbError> {
+        let rows: Vec<GatewayModelRow> = sqlx::query_as(
+            "SELECT id, name, display_name, target_model, provider, visibility, is_active,
+                    deployment_ids, aliases, description, created_at, updated_at
+             FROM gateway_models ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(hyperinfer_core::GatewayModel::from)
+            .collect())
+    }
+
+    async fn get_gateway_model(
+        &self,
+        id: &str,
+    ) -> Result<Option<hyperinfer_core::GatewayModel>, DbError> {
+        let uuid = uuid::Uuid::parse_str(id).map_err(|_| DbError::InvalidUuid)?;
+        let row: Option<GatewayModelRow> = sqlx::query_as(
+            "SELECT id, name, display_name, target_model, provider, visibility, is_active,
+                    deployment_ids, aliases, description, created_at, updated_at
+             FROM gateway_models WHERE id = $1",
+        )
+        .bind(uuid)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(hyperinfer_core::GatewayModel::from))
+    }
+
+    async fn find_gateway_model_by_name_or_alias(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<hyperinfer_core::GatewayModel>, DbError> {
+        let row: Option<GatewayModelRow> = sqlx::query_as(
+            "SELECT id, name, display_name, target_model, provider, visibility, is_active,
+                    deployment_ids, aliases, description, created_at, updated_at
+             FROM gateway_models
+             WHERE name = $1 OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(aliases) AS a WHERE a = $1)
+             LIMIT 1",
+        )
+        .bind(identifier)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(hyperinfer_core::GatewayModel::from))
+    }
+
+    async fn create_gateway_model(
+        &self,
+        req: hyperinfer_core::CreateGatewayModelRequest,
+    ) -> Result<hyperinfer_core::GatewayModel, DbError> {
+        if req.visibility != "public" && req.visibility != "restricted" {
+            return Err(DbError::ValidationError(
+                "visibility must be 'public' or 'restricted'".to_string(),
+            ));
+        }
+        let deployment_ids_json = serde_json::to_value(&req.deployment_ids)
+            .map_err(|e| DbError::ValidationError(e.to_string()))?;
+        let aliases_json = serde_json::to_value(&req.aliases)
+            .map_err(|e| DbError::ValidationError(e.to_string()))?;
+
+        let row: GatewayModelRow = match sqlx::query_as(
+            "INSERT INTO gateway_models (name, display_name, target_model, provider, visibility, is_active, deployment_ids, aliases, description)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             RETURNING id, name, display_name, target_model, provider, visibility, is_active,
+                       deployment_ids, aliases, description, created_at, updated_at",
+        )
+        .bind(&req.name)
+        .bind(&req.display_name)
+        .bind(&req.target_model)
+        .bind(&req.provider)
+        .bind(&req.visibility)
+        .bind(req.is_active)
+        .bind(&deployment_ids_json)
+        .bind(&aliases_json)
+        .bind(&req.description)
+        .fetch_one(&self.pool)
+        .await
+        {
+            Ok(row) => row,
+            Err(e) => {
+                if e.as_database_error().map(|db| db.is_unique_violation()).unwrap_or(false) {
+                    return Err(DbError::UniqueViolation(format!(
+                        "gateway model name '{}' already exists",
+                        req.name
+                    )));
+                }
+                return Err(DbError::Sqlx(e));
+            }
+        };
+        Ok(hyperinfer_core::GatewayModel::from(row))
+    }
+
+    async fn update_gateway_model(
+        &self,
+        id: &str,
+        req: hyperinfer_core::UpdateGatewayModelRequest,
+    ) -> Result<hyperinfer_core::GatewayModel, DbError> {
+        let uuid = uuid::Uuid::parse_str(id).map_err(|_| DbError::InvalidUuid)?;
+        if let Some(ref vis) = req.visibility {
+            if vis != "public" && vis != "restricted" {
+                return Err(DbError::ValidationError(
+                    "visibility must be 'public' or 'restricted'".to_string(),
+                ));
+            }
+        }
+
+        let deployment_ids_json = req
+            .deployment_ids
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| DbError::ValidationError(e.to_string()))?;
+        let aliases_json = req
+            .aliases
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| DbError::ValidationError(e.to_string()))?;
+
+        let display_name_set = req.display_name.is_some();
+        let description_set = req.description.is_some();
+
+        let row: GatewayModelRow = match sqlx::query_as(
+            "UPDATE gateway_models SET
+                name = CASE WHEN $2 IS NOT NULL THEN $2 ELSE name END,
+                display_name = CASE WHEN $11 THEN $3 ELSE display_name END,
+                target_model = CASE WHEN $4 IS NOT NULL THEN $4 ELSE target_model END,
+                provider = CASE WHEN $5 IS NOT NULL THEN $5 ELSE provider END,
+                visibility = CASE WHEN $6 IS NOT NULL THEN $6 ELSE visibility END,
+                is_active = CASE WHEN $7 IS NOT NULL THEN $7 ELSE is_active END,
+                deployment_ids = CASE WHEN $8 IS NOT NULL THEN $8 ELSE deployment_ids END,
+                aliases = CASE WHEN $9 IS NOT NULL THEN $9 ELSE aliases END,
+                description = CASE WHEN $12 THEN $10 ELSE description END
+             WHERE id = $1
+             RETURNING id, name, display_name, target_model, provider, visibility, is_active,
+                       deployment_ids, aliases, description, created_at, updated_at",
+        )
+        .bind(uuid)
+        .bind(&req.name)
+        .bind(req.display_name.flatten())
+        .bind(&req.target_model)
+        .bind(&req.provider)
+        .bind(&req.visibility)
+        .bind(req.is_active)
+        .bind(&deployment_ids_json)
+        .bind(&aliases_json)
+        .bind(req.description.flatten())
+        .bind(display_name_set)
+        .bind(description_set)
+        .fetch_one(&self.pool)
+        .await
+        {
+            Ok(row) => row,
+            Err(sqlx::Error::RowNotFound) => return Err(DbError::NotFound),
+            Err(e) => {
+                if e.as_database_error()
+                    .map(|db| db.is_unique_violation())
+                    .unwrap_or(false)
+                {
+                    return Err(DbError::UniqueViolation(format!(
+                        "gateway model name '{}' already exists",
+                        req.name.as_deref().unwrap_or(id)
+                    )));
+                }
+                return Err(DbError::Sqlx(e));
+            }
+        };
+        Ok(hyperinfer_core::GatewayModel::from(row))
+    }
+
+    async fn delete_gateway_model(&self, id: &str) -> Result<(), DbError> {
+        let uuid = uuid::Uuid::parse_str(id).map_err(|_| DbError::InvalidUuid)?;
+        let result = sqlx::query("DELETE FROM gateway_models WHERE id = $1")
+            .bind(uuid)
+            .execute(&self.pool)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn list_model_access_grants(
+        &self,
+        model_id: &str,
+    ) -> Result<Vec<hyperinfer_core::ModelAccessGrant>, DbError> {
+        let uuid = uuid::Uuid::parse_str(model_id).map_err(|_| DbError::InvalidUuid)?;
+        let rows: Vec<ModelAccessGrantRow> = sqlx::query_as(
+            "SELECT id, model_id, principal_type, principal_id, created_at
+             FROM model_access_grants WHERE model_id = $1 ORDER BY created_at ASC",
+        )
+        .bind(uuid)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(hyperinfer_core::ModelAccessGrant::from)
+            .collect())
+    }
+
+    async fn list_all_model_access_grants(
+        &self,
+    ) -> Result<Vec<hyperinfer_core::ModelAccessGrant>, DbError> {
+        let rows: Vec<ModelAccessGrantRow> = sqlx::query_as(
+            "SELECT id, model_id, principal_type, principal_id, created_at
+             FROM model_access_grants ORDER BY created_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(hyperinfer_core::ModelAccessGrant::from)
+            .collect())
+    }
+
+    async fn set_model_access_grants(
+        &self,
+        model_id: &str,
+        grants: Vec<hyperinfer_core::GrantInput>,
+    ) -> Result<Vec<hyperinfer_core::ModelAccessGrant>, DbError> {
+        let model_uuid = uuid::Uuid::parse_str(model_id).map_err(|_| DbError::InvalidUuid)?;
+
+        // Validate principal types
+        for g in &grants {
+            if g.principal_type != "team"
+                && g.principal_type != "user"
+                && g.principal_type != "api_key"
+            {
+                return Err(DbError::ValidationError(format!(
+                    "invalid principal_type '{}'",
+                    g.principal_type
+                )));
+            }
+            uuid::Uuid::parse_str(&g.principal_id).map_err(|_| DbError::InvalidUuid)?;
+        }
+
+        let mut tx = self.pool.begin().await?;
+
+        // Verify model exists
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM gateway_models WHERE id = $1)")
+                .bind(model_uuid)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !exists {
+            return Err(DbError::NotFound);
+        }
+
+        // Delete existing grants
+        sqlx::query("DELETE FROM model_access_grants WHERE model_id = $1")
+            .bind(model_uuid)
+            .execute(&mut *tx)
+            .await?;
+
+        // Insert new grants
+        let mut inserted = Vec::with_capacity(grants.len());
+        for g in grants {
+            let principal_uuid =
+                uuid::Uuid::parse_str(&g.principal_id).map_err(|_| DbError::InvalidUuid)?;
+            let row: ModelAccessGrantRow = match sqlx::query_as(
+                "INSERT INTO model_access_grants (model_id, principal_type, principal_id)
+                 VALUES ($1, $2, $3)
+                 RETURNING id, model_id, principal_type, principal_id, created_at",
+            )
+            .bind(model_uuid)
+            .bind(&g.principal_type)
+            .bind(principal_uuid)
+            .fetch_one(&mut *tx)
+            .await
+            {
+                Ok(row) => row,
+                Err(e) => {
+                    if e.as_database_error()
+                        .map(|db| db.is_unique_violation())
+                        .unwrap_or(false)
+                    {
+                        // Duplicate grant, skip
+                        continue;
+                    }
+                    return Err(DbError::Sqlx(e));
+                }
+            };
+            inserted.push(hyperinfer_core::ModelAccessGrant::from(row));
+        }
+
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
+    async fn add_model_access_grant(
+        &self,
+        model_id: &str,
+        principal_type: &str,
+        principal_id: &str,
+    ) -> Result<hyperinfer_core::ModelAccessGrant, DbError> {
+        if principal_type != "team" && principal_type != "user" && principal_type != "api_key" {
+            return Err(DbError::ValidationError(format!(
+                "invalid principal_type '{}'",
+                principal_type
+            )));
+        }
+        let model_uuid = uuid::Uuid::parse_str(model_id).map_err(|_| DbError::InvalidUuid)?;
+        let principal_uuid =
+            uuid::Uuid::parse_str(principal_id).map_err(|_| DbError::InvalidUuid)?;
+
+        let row: ModelAccessGrantRow = match sqlx::query_as(
+            "INSERT INTO model_access_grants (model_id, principal_type, principal_id)
+             VALUES ($1, $2, $3)
+             RETURNING id, model_id, principal_type, principal_id, created_at",
+        )
+        .bind(model_uuid)
+        .bind(principal_type)
+        .bind(principal_uuid)
+        .fetch_one(&self.pool)
+        .await
+        {
+            Ok(row) => row,
+            Err(e) => {
+                if e.as_database_error()
+                    .map(|db| db.is_unique_violation())
+                    .unwrap_or(false)
+                {
+                    // Already exists, return it
+                    let existing: ModelAccessGrantRow = sqlx::query_as(
+                        "SELECT id, model_id, principal_type, principal_id, created_at
+                         FROM model_access_grants
+                         WHERE model_id = $1 AND principal_type = $2 AND principal_id = $3",
+                    )
+                    .bind(model_uuid)
+                    .bind(principal_type)
+                    .bind(principal_uuid)
+                    .fetch_one(&self.pool)
+                    .await?;
+                    return Ok(hyperinfer_core::ModelAccessGrant::from(existing));
+                }
+                return Err(DbError::Sqlx(e));
+            }
+        };
+        Ok(hyperinfer_core::ModelAccessGrant::from(row))
+    }
+
+    async fn remove_model_access_grant(
+        &self,
+        model_id: &str,
+        grant_id: &str,
+    ) -> Result<(), DbError> {
+        let model_uuid = uuid::Uuid::parse_str(model_id).map_err(|_| DbError::InvalidUuid)?;
+        let grant_uuid = uuid::Uuid::parse_str(grant_id).map_err(|_| DbError::InvalidUuid)?;
+        let result = sqlx::query("DELETE FROM model_access_grants WHERE id = $1 AND model_id = $2")
+            .bind(grant_uuid)
+            .bind(model_uuid)
+            .execute(&self.pool)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::NotFound);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -1581,6 +1941,80 @@ impl From<MemorySearchRow> for MemorySearchResult {
                 updated_at: row.updated_at,
             },
             score: row.score,
+        }
+    }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct GatewayModelRow {
+    id: uuid::Uuid,
+    name: String,
+    display_name: Option<String>,
+    target_model: String,
+    provider: String,
+    visibility: String,
+    is_active: bool,
+    deployment_ids: serde_json::Value,
+    aliases: serde_json::Value,
+    description: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<GatewayModelRow> for hyperinfer_core::GatewayModel {
+    fn from(row: GatewayModelRow) -> Self {
+        let deployment_ids: Vec<String> = row
+            .deployment_ids
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let aliases: Vec<String> = row
+            .aliases
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        hyperinfer_core::GatewayModel {
+            id: row.id.to_string(),
+            name: row.name,
+            display_name: row.display_name,
+            target_model: row.target_model,
+            provider: row.provider,
+            visibility: row.visibility,
+            is_active: row.is_active,
+            deployment_ids,
+            aliases,
+            description: row.description,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct ModelAccessGrantRow {
+    id: uuid::Uuid,
+    model_id: uuid::Uuid,
+    principal_type: String,
+    principal_id: uuid::Uuid,
+    created_at: DateTime<Utc>,
+}
+
+impl From<ModelAccessGrantRow> for hyperinfer_core::ModelAccessGrant {
+    fn from(row: ModelAccessGrantRow) -> Self {
+        hyperinfer_core::ModelAccessGrant {
+            id: row.id.to_string(),
+            model_id: row.model_id.to_string(),
+            principal_type: row.principal_type,
+            principal_id: row.principal_id.to_string(),
+            created_at: row.created_at,
         }
     }
 }

@@ -25,6 +25,7 @@
 		{ path: '/dashboard/teams', label: 'Teams', icon: 'group', admin: true },
 		{ path: '/dashboard/users', label: 'Users', icon: 'manage_accounts', admin: true },
 		{ path: '/dashboard/keys', label: 'Keys', icon: 'vpn_key' },
+		{ path: '/dashboard/models', label: 'Models', icon: 'model_training', admin: true },
 		{ path: '/dashboard/routing', label: 'Routing', icon: 'route', admin: true },
 		{ path: '/dashboard/mcp', label: 'MCP Gateway', icon: 'hub', admin: true },
 		{ path: '/dashboard/settings', label: 'Settings', icon: 'settings' },

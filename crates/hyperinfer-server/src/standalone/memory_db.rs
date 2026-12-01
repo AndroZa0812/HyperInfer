@@ -3,9 +3,10 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use chrono::Utc;
 use hyperinfer_core::{
-    ApiKey, CreateDeploymentRequest, CreateMemoryRequest, Database, DbError, Deployment,
-    ListMemoriesFilter, Memory, MemorySearchResult, ModelAlias, Quota, RoutingConfig,
-    SearchMemoriesRequest, Team, UpdateMemoryRequest, UpdateRoutingConfigRequest, UsageLog,
+    ApiKey, CreateDeploymentRequest, CreateGatewayModelRequest, CreateMemoryRequest, Database,
+    DbError, Deployment, GatewayModel, GrantInput, ListMemoriesFilter, Memory, MemorySearchResult,
+    ModelAccessGrant, ModelAlias, Quota, RoutingConfig, SearchMemoriesRequest, Team,
+    UpdateGatewayModelRequest, UpdateMemoryRequest, UpdateRoutingConfigRequest, UsageLog,
     UsageSummary, User,
 };
 use uuid::Uuid;
@@ -22,6 +23,8 @@ struct MemoryStore {
     routing_config: Option<RoutingConfig>,
     memories: Vec<Memory>,
     agent_sessions: Vec<hyperinfer_core::AgentSession>,
+    gateway_models: Vec<GatewayModel>,
+    model_access_grants: Vec<ModelAccessGrant>,
 }
 
 #[derive(Clone, Default)]
@@ -841,5 +844,465 @@ impl Database for InMemoryDb {
     ) -> Result<Option<hyperinfer_core::AgentSession>, DbError> {
         let store = self.store.read().unwrap();
         Ok(store.agent_sessions.iter().find(|s| s.id == id).cloned())
+    }
+
+    async fn list_gateway_models(&self) -> Result<Vec<GatewayModel>, DbError> {
+        let store = self.store.read().unwrap();
+        Ok(store.gateway_models.clone())
+    }
+
+    async fn get_gateway_model(&self, id: &str) -> Result<Option<GatewayModel>, DbError> {
+        let store = self.store.read().unwrap();
+        Ok(store.gateway_models.iter().find(|m| m.id == id).cloned())
+    }
+
+    async fn find_gateway_model_by_name_or_alias(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<GatewayModel>, DbError> {
+        let store = self.store.read().unwrap();
+        Ok(store
+            .gateway_models
+            .iter()
+            .find(|m| m.name == identifier || m.aliases.iter().any(|a| a == identifier))
+            .cloned())
+    }
+
+    async fn create_gateway_model(
+        &self,
+        req: CreateGatewayModelRequest,
+    ) -> Result<GatewayModel, DbError> {
+        if req.visibility != "public" && req.visibility != "restricted" {
+            return Err(DbError::ValidationError(
+                "visibility must be 'public' or 'restricted'".to_string(),
+            ));
+        }
+        let mut store = self.store.write().unwrap();
+        if store.gateway_models.iter().any(|m| m.name == req.name) {
+            return Err(DbError::UniqueViolation(format!(
+                "gateway model name: {}",
+                req.name
+            )));
+        }
+        let now = Utc::now();
+        let model = GatewayModel {
+            id: Uuid::new_v4().to_string(),
+            name: req.name,
+            display_name: req.display_name,
+            target_model: req.target_model,
+            provider: req.provider,
+            visibility: req.visibility,
+            is_active: req.is_active,
+            deployment_ids: req.deployment_ids,
+            aliases: req.aliases,
+            description: req.description,
+            created_at: now,
+            updated_at: now,
+        };
+        store.gateway_models.push(model.clone());
+        Ok(model)
+    }
+
+    async fn update_gateway_model(
+        &self,
+        id: &str,
+        req: UpdateGatewayModelRequest,
+    ) -> Result<GatewayModel, DbError> {
+        if let Some(ref vis) = req.visibility {
+            if vis != "public" && vis != "restricted" {
+                return Err(DbError::ValidationError(
+                    "visibility must be 'public' or 'restricted'".to_string(),
+                ));
+            }
+        }
+        let mut store = self.store.write().unwrap();
+        let idx = store
+            .gateway_models
+            .iter()
+            .position(|m| m.id == id)
+            .ok_or(DbError::NotFound)?;
+        if let Some(name) = req.name {
+            if store
+                .gateway_models
+                .iter()
+                .any(|m| m.name == name && m.id != id)
+            {
+                return Err(DbError::UniqueViolation(format!(
+                    "gateway model name: {}",
+                    name
+                )));
+            }
+            store.gateway_models[idx].name = name;
+        }
+        let model = &mut store.gateway_models[idx];
+        if let Some(display_name) = req.display_name {
+            model.display_name = display_name;
+        }
+        if let Some(target_model) = req.target_model {
+            model.target_model = target_model;
+        }
+        if let Some(provider) = req.provider {
+            model.provider = provider;
+        }
+        if let Some(visibility) = req.visibility {
+            model.visibility = visibility;
+        }
+        if let Some(is_active) = req.is_active {
+            model.is_active = is_active;
+        }
+        if let Some(deployment_ids) = req.deployment_ids {
+            model.deployment_ids = deployment_ids;
+        }
+        if let Some(aliases) = req.aliases {
+            model.aliases = aliases;
+        }
+        if let Some(description) = req.description {
+            model.description = description;
+        }
+        model.updated_at = Utc::now();
+        Ok(model.clone())
+    }
+
+    async fn delete_gateway_model(&self, id: &str) -> Result<(), DbError> {
+        let mut store = self.store.write().unwrap();
+        let idx = store
+            .gateway_models
+            .iter()
+            .position(|m| m.id == id)
+            .ok_or(DbError::NotFound)?;
+        store.gateway_models.remove(idx);
+        // Cascade delete grants
+        store.model_access_grants.retain(|g| g.model_id != id);
+        Ok(())
+    }
+
+    async fn list_model_access_grants(
+        &self,
+        model_id: &str,
+    ) -> Result<Vec<ModelAccessGrant>, DbError> {
+        let store = self.store.read().unwrap();
+        Ok(store
+            .model_access_grants
+            .iter()
+            .filter(|g| g.model_id == model_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn list_all_model_access_grants(&self) -> Result<Vec<ModelAccessGrant>, DbError> {
+        let store = self.store.read().unwrap();
+        Ok(store.model_access_grants.clone())
+    }
+
+    async fn set_model_access_grants(
+        &self,
+        model_id: &str,
+        grants: Vec<GrantInput>,
+    ) -> Result<Vec<ModelAccessGrant>, DbError> {
+        // Validate principal types
+        for g in &grants {
+            if g.principal_type != "team"
+                && g.principal_type != "user"
+                && g.principal_type != "api_key"
+            {
+                return Err(DbError::ValidationError(format!(
+                    "invalid principal_type '{}'",
+                    g.principal_type
+                )));
+            }
+        }
+        let mut store = self.store.write().unwrap();
+        // Verify model exists
+        if !store.gateway_models.iter().any(|m| m.id == model_id) {
+            return Err(DbError::NotFound);
+        }
+        // Remove existing grants for this model
+        store.model_access_grants.retain(|g| g.model_id != model_id);
+        // Insert new grants, deduplicating by (principal_type, principal_id)
+        let mut inserted: Vec<ModelAccessGrant> = Vec::new();
+        for g in grants {
+            if inserted.iter().any(|ig: &ModelAccessGrant| {
+                ig.principal_type == g.principal_type && ig.principal_id == g.principal_id
+            }) {
+                continue;
+            }
+            let grant = ModelAccessGrant {
+                id: Uuid::new_v4().to_string(),
+                model_id: model_id.to_string(),
+                principal_type: g.principal_type,
+                principal_id: g.principal_id,
+                created_at: Utc::now(),
+            };
+            inserted.push(grant.clone());
+            store.model_access_grants.push(grant);
+        }
+        Ok(inserted)
+    }
+
+    async fn add_model_access_grant(
+        &self,
+        model_id: &str,
+        principal_type: &str,
+        principal_id: &str,
+    ) -> Result<ModelAccessGrant, DbError> {
+        if principal_type != "team" && principal_type != "user" && principal_type != "api_key" {
+            return Err(DbError::ValidationError(format!(
+                "invalid principal_type '{}'",
+                principal_type
+            )));
+        }
+        let mut store = self.store.write().unwrap();
+        // Verify model exists
+        if !store.gateway_models.iter().any(|m| m.id == model_id) {
+            return Err(DbError::NotFound);
+        }
+        // Check for duplicate
+        if let Some(existing) = store
+            .model_access_grants
+            .iter()
+            .find(|g| {
+                g.model_id == model_id
+                    && g.principal_type == principal_type
+                    && g.principal_id == principal_id
+            })
+            .cloned()
+        {
+            return Ok(existing);
+        }
+        let grant = ModelAccessGrant {
+            id: Uuid::new_v4().to_string(),
+            model_id: model_id.to_string(),
+            principal_type: principal_type.to_string(),
+            principal_id: principal_id.to_string(),
+            created_at: Utc::now(),
+        };
+        store.model_access_grants.push(grant.clone());
+        Ok(grant)
+    }
+
+    async fn remove_model_access_grant(
+        &self,
+        model_id: &str,
+        grant_id: &str,
+    ) -> Result<(), DbError> {
+        let mut store = self.store.write().unwrap();
+        let idx = store
+            .model_access_grants
+            .iter()
+            .position(|g| g.id == grant_id && g.model_id == model_id)
+            .ok_or(DbError::NotFound)?;
+        store.model_access_grants.remove(idx);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::test;
+
+    fn make_create_req(name: &str) -> CreateGatewayModelRequest {
+        CreateGatewayModelRequest {
+            name: name.to_string(),
+            display_name: None,
+            target_model: "gpt-4".to_string(),
+            provider: "openai".to_string(),
+            visibility: "public".to_string(),
+            is_active: true,
+            deployment_ids: vec![],
+            aliases: vec![],
+            description: None,
+        }
+    }
+
+    #[test]
+    async fn test_gateway_model_crud() {
+        let db = InMemoryDb::new();
+
+        // Create
+        let req = make_create_req("my-model");
+        let model = db.create_gateway_model(req).await.unwrap();
+        assert_eq!(model.name, "my-model");
+        assert_eq!(model.visibility, "public");
+        assert!(model.is_active);
+
+        // Get
+        let got = db.get_gateway_model(&model.id).await.unwrap().unwrap();
+        assert_eq!(got.name, "my-model");
+
+        // List
+        let list = db.list_gateway_models().await.unwrap();
+        assert_eq!(list.len(), 1);
+
+        // Duplicate name rejected
+        let req2 = make_create_req("my-model");
+        let err = db.create_gateway_model(req2).await.unwrap_err();
+        assert!(matches!(err, DbError::UniqueViolation(_)));
+
+        // Update
+        let update = UpdateGatewayModelRequest {
+            display_name: Some(Some("My Model".to_string())),
+            ..Default::default()
+        };
+        let updated = db.update_gateway_model(&model.id, update).await.unwrap();
+        assert_eq!(updated.display_name, Some("My Model".to_string()));
+
+        // Delete
+        db.delete_gateway_model(&model.id).await.unwrap();
+        let gone = db.get_gateway_model(&model.id).await.unwrap();
+        assert!(gone.is_none());
+    }
+
+    #[test]
+    async fn test_find_by_name_or_alias() {
+        let db = InMemoryDb::new();
+
+        let req = CreateGatewayModelRequest {
+            name: "primary".to_string(),
+            display_name: None,
+            target_model: "gpt-4".to_string(),
+            provider: "openai".to_string(),
+            visibility: "public".to_string(),
+            is_active: true,
+            deployment_ids: vec![],
+            aliases: vec!["alias1".to_string(), "alias2".to_string()],
+            description: None,
+        };
+        let model = db.create_gateway_model(req).await.unwrap();
+
+        // Find by name
+        let by_name = db
+            .find_gateway_model_by_name_or_alias("primary")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_name.id, model.id);
+
+        // Find by alias
+        let by_alias = db
+            .find_gateway_model_by_name_or_alias("alias1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_alias.id, model.id);
+
+        // Not found
+        let not_found = db
+            .find_gateway_model_by_name_or_alias("nonexistent")
+            .await
+            .unwrap();
+        assert!(not_found.is_none());
+    }
+
+    #[test]
+    async fn test_access_grants() {
+        let db = InMemoryDb::new();
+
+        let req = make_create_req("restricted-model");
+        let model = db.create_gateway_model(req).await.unwrap();
+
+        // Add grant
+        let grant = db
+            .add_model_access_grant(&model.id, "team", "team-123")
+            .await
+            .unwrap();
+        assert_eq!(grant.principal_type, "team");
+        assert_eq!(grant.principal_id, "team-123");
+
+        // Duplicate add returns existing
+        let grant2 = db
+            .add_model_access_grant(&model.id, "team", "team-123")
+            .await
+            .unwrap();
+        assert_eq!(grant.id, grant2.id);
+
+        // List grants for model
+        let grants = db.list_model_access_grants(&model.id).await.unwrap();
+        assert_eq!(grants.len(), 1);
+
+        // Set grants (replaces)
+        let new_grants = vec![
+            GrantInput {
+                principal_type: "user".to_string(),
+                principal_id: "user-456".to_string(),
+            },
+            GrantInput {
+                principal_type: "user".to_string(),
+                principal_id: "user-456".to_string(),
+            },
+        ];
+        let set = db
+            .set_model_access_grants(&model.id, new_grants)
+            .await
+            .unwrap();
+        assert_eq!(set.len(), 1); // Deduplicated
+
+        let listed = db.list_model_access_grants(&model.id).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].principal_type, "user");
+
+        // List all grants
+        let all = db.list_all_model_access_grants().await.unwrap();
+        assert_eq!(all.len(), 1);
+
+        // Remove grant
+        db.remove_model_access_grant(&model.id, &set[0].id)
+            .await
+            .unwrap();
+        let after_remove = db.list_model_access_grants(&model.id).await.unwrap();
+        assert_eq!(after_remove.len(), 0);
+    }
+
+    #[test]
+    async fn test_cascade_delete_grants() {
+        let db = InMemoryDb::new();
+
+        let req = make_create_req("cascade-model");
+        let model = db.create_gateway_model(req).await.unwrap();
+
+        db.add_model_access_grant(&model.id, "team", "team-789")
+            .await
+            .unwrap();
+
+        let all_before = db.list_all_model_access_grants().await.unwrap();
+        assert_eq!(all_before.len(), 1);
+
+        db.delete_gateway_model(&model.id).await.unwrap();
+
+        let all_after = db.list_all_model_access_grants().await.unwrap();
+        assert_eq!(all_after.len(), 0);
+    }
+
+    #[test]
+    async fn test_invalid_principal_type() {
+        let db = InMemoryDb::new();
+
+        let req = make_create_req("test-model");
+        let model = db.create_gateway_model(req).await.unwrap();
+
+        let err = db
+            .add_model_access_grant(&model.id, "invalid_type", "id-123")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DbError::ValidationError(_)));
+    }
+
+    #[test]
+    async fn test_invalid_visibility() {
+        let db = InMemoryDb::new();
+
+        let req = CreateGatewayModelRequest {
+            name: "bad-vis".to_string(),
+            display_name: None,
+            target_model: "gpt-4".to_string(),
+            provider: "openai".to_string(),
+            visibility: "invalid".to_string(),
+            is_active: true,
+            deployment_ids: vec![],
+            aliases: vec![],
+            description: None,
+        };
+        let err = db.create_gateway_model(req).await.unwrap_err();
+        assert!(matches!(err, DbError::ValidationError(_)));
     }
 }

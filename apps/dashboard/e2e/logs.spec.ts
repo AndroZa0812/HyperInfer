@@ -10,7 +10,7 @@ test.describe('Request Logs Explorer (HYP-71)', () => {
 		await expect(page.getByText('No request logs match the current filters.')).toBeVisible();
 
 		// Exercise filter controls
-		await page.getByLabel('Model').fill('claude');
+		await page.getByLabel('Model', { exact: true }).fill('claude');
 		await page.getByLabel('Status').click();
 		await page.getByRole('option', { name: '200 OK' }).click();
 		await page.getByLabel('Cache').click();
@@ -20,7 +20,7 @@ test.describe('Request Logs Explorer (HYP-71)', () => {
 
 		// Reset filters & toggle Live Tail
 		await page.getByRole('button', { name: 'Reset' }).click();
-		await expect(page.getByLabel('Model')).toHaveValue('');
+		await expect(page.getByLabel('Model', { exact: true })).toHaveValue('');
 		const liveTail = page.getByLabel(/Live Tail/);
 		await liveTail.check();
 		await expect(liveTail).toBeChecked();
