@@ -50,11 +50,124 @@ use hyperinfer_client::init_langfuse_telemetry;
 init_langfuse_telemetry(
     "lf-public-key",
     "lf-secret-key",
-    "https://cloud.langfuse.com",
+    Some("https://cloud.langfuse.com"),
 ).expect("Failed to init Langfuse");
 ```
 
-### 2.3. GenAI Span Attributes
+!!! note "Langfuse Version Requirement"
+    `init_langfuse_telemetry` exports to `{host}/api/public/otel/v1/traces`, which requires **Langfuse v3.22+** for self-hosted deployments (or Langfuse Cloud). Self-hosted Langfuse v2 (`langfuse/langfuse:2`) returns `404` on `/api/public/otel/v1/traces`.
+
+### 2.3. Generic OTLP Export (Python)
+
+For any OTLP-compatible collector (Jaeger, Tempo, Grafana Cloud, etc.):
+
+```python
+from hyperinfer.telemetry import init_telemetry, shutdown_telemetry
+
+# Point at your OTLP HTTP endpoint
+init_telemetry("http://localhost:4318/v1/traces")
+
+# ... make LLM calls ...
+
+shutdown_telemetry()
+```
+
+With custom headers (e.g., for authentication):
+
+```python
+from hyperinfer.telemetry import init_telemetry_with_headers
+
+# Dict form
+init_telemetry_with_headers(
+    "https://otel.example.com/v1/traces",
+    {"Authorization": "Bearer my-token"}
+)
+
+# List-of-tuples form (also supported)
+init_telemetry_with_headers(
+    "https://otel.example.com/v1/traces",
+    [("Authorization", "Bearer my-token")]
+)
+```
+
+### 2.4. Local Jaeger with Docker Compose
+
+HyperInfer includes an optional `observability` Docker Compose profile that spins up Jaeger:
+
+```bash
+# Start Jaeger alongside your stack
+docker compose --profile observability up -d
+
+# Jaeger UI: http://localhost:16686
+# OTLP HTTP endpoint: http://localhost:4318/v1/traces
+# OTLP gRPC endpoint: localhost:4317
+```
+
+Then configure your Python client:
+
+```python
+from hyperinfer.telemetry import init_telemetry, shutdown_telemetry
+
+init_telemetry("http://localhost:4318/v1/traces")
+# ... make calls, spans appear in Jaeger UI ...
+shutdown_telemetry()
+```
+
+### 2.5. Langfuse Integration (Python)
+
+```python
+from hyperinfer.telemetry import init_langfuse_telemetry, shutdown_telemetry
+
+init_langfuse_telemetry(
+    public_key="pk-lf-...",
+    secret_key="sk-lf-...",
+    langfuse_host="https://cloud.langfuse.com"  # optional
+)
+# ... make calls, traces appear in Langfuse ...
+shutdown_telemetry()
+```
+
+### 2.6. LangSmith Integration
+
+**Option 1: Direct OTLP export from Python**
+
+LangSmith accepts OTLP traces with API key headers:
+
+```python
+from hyperinfer.telemetry import init_telemetry_with_headers, shutdown_telemetry
+
+init_telemetry_with_headers(
+    "https://api.smith.langchain.com/otel/v1/traces",
+    {
+        "x-api-key": "ls-your-api-key",
+        "Langsmith-Project": "your-project-name"
+    }
+)
+# ... make calls, traces appear in LangSmith ...
+shutdown_telemetry()
+```
+
+Note: `init_telemetry_with_headers` also accepts `list[tuple[str, str]]` for headers.
+
+**Option 2: Using `hyperinfer-langchain` with LangSmith auto-tracing**
+
+If you're using the LangChain integration, LangSmith tracing is built-in:
+
+```bash
+export LANGSMITH_TRACING=true
+export LANGSMITH_API_KEY=ls-your-api-key
+export LANGSMITH_PROJECT=your-project-name
+```
+
+```python
+from hyperinfer_langchain import HyperInferChatModel
+
+model = HyperInferChatModel(model="gpt-4o")
+response = model.invoke("Hello!")
+# Traces automatically sent to LangSmith
+```
+
+### 2.7. GenAI Span Attributes
 
 The client library automatically attaches GenAI-convention attributes to every LLM call span:
 

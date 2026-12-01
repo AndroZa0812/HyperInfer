@@ -80,6 +80,18 @@ services:
     profiles:
       - debug
 
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    container_name: hyperinfer-jaeger
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "127.0.0.1:${JAEGER_UI_PORT:-16686}:16686"
+      - "127.0.0.1:${JAEGER_OTLP_GRPC_PORT:-4317}:4317"
+      - "127.0.0.1:${JAEGER_OTLP_HTTP_PORT:-4318}:4318"
+    profiles:
+      - observability
+
 volumes:
   postgres_data:
   redis_data:

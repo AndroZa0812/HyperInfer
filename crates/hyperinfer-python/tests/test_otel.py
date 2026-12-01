@@ -6,6 +6,8 @@ These tests verify:
    Authorization headers.
 2. The ``Config`` builder produces a dict that can be consumed by the
    OTel helpers without errors.
+3. Generic OTLP init functions (init_telemetry, init_telemetry_with_headers)
+   work with dict and list-of-tuples header formats.
 
 All tests run without a live OTLP endpoint – they use a mock HTTP server to
 capture export requests so no real Redis or Langfuse instance is required.
@@ -15,6 +17,8 @@ from __future__ import annotations
 
 import base64
 import http.server
+import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler
 from typing import Any
@@ -158,6 +162,135 @@ class TestMockOtlpCollector:
         finally:
             server.shutdown()
             server_thread.join()
+
+
+# ---------------------------------------------------------------------------
+# Generic OTLP init tests (run in subprocesses due to OnceLock)
+# ---------------------------------------------------------------------------
+
+
+def _run_subprocess_test(endpoint: str, headers: Any, span_name: str) -> None:
+    """Run an OTLP init test in a fresh subprocess."""
+    headers_code = repr(headers)
+
+    code = f"""
+from hyperinfer.telemetry import init_telemetry, init_telemetry_with_headers, record_span, shutdown_telemetry
+
+endpoint = {endpoint!r}
+headers = {headers_code}
+span_name = {span_name!r}
+
+if headers is None:
+    init_telemetry(endpoint)
+else:
+    init_telemetry_with_headers(endpoint, headers)
+
+record_span(span_name)
+shutdown_telemetry()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"Subprocess failed: {result.stderr}")
+
+
+class TestGenericOtlpInit:
+    """Test init_telemetry and init_telemetry_with_headers with mock collector."""
+
+    def test_init_telemetry_basic(self):
+        """Test basic init_telemetry with a mock OTLP collector."""
+        server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        endpoint = f"http://127.0.0.1:{port}/v1/traces"
+
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+
+        try:
+            with _capture._lock:
+                _capture.requests.clear()
+
+            _run_subprocess_test(endpoint, None, "test-basic-span")
+
+            assert _capture.count > 0, "Expected at least one OTLP export request"
+            req = _capture.requests[-1]
+            assert req["path"] == "/v1/traces"
+            assert b"test-basic-span" in req["body"]
+
+        finally:
+            server.shutdown()
+            server_thread.join()
+
+    def test_init_telemetry_with_headers_dict(self):
+        """Test init_telemetry_with_headers with dict headers (LangSmith-style)."""
+        server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        endpoint = f"http://127.0.0.1:{port}/otel/v1/traces"
+        headers = {"x-api-key": "ls-test-key", "Langsmith-Project": "hyperinfer-demo"}
+
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+
+        try:
+            with _capture._lock:
+                _capture.requests.clear()
+
+            _run_subprocess_test(endpoint, headers, "test-dict-headers")
+
+            assert _capture.count > 0, "Expected at least one OTLP export request"
+            req = _capture.requests[-1]
+            assert req["path"] == "/otel/v1/traces"
+            assert req["headers"].get("x-api-key") == "ls-test-key"
+            assert req["headers"].get("langsmith-project") == "hyperinfer-demo"
+            assert b"test-dict-headers" in req["body"]
+
+        finally:
+            server.shutdown()
+            server_thread.join()
+
+    def test_init_telemetry_with_headers_list(self):
+        """Test init_telemetry_with_headers with list-of-tuples headers."""
+        server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        endpoint = f"http://127.0.0.1:{port}/otel/v1/traces"
+        headers = [("x-api-key", "ls-tuple-key"), ("x-custom", "val")]
+
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+
+        try:
+            with _capture._lock:
+                _capture.requests.clear()
+
+            _run_subprocess_test(endpoint, headers, "test-list-headers")
+
+            assert _capture.count > 0, "Expected at least one OTLP export request"
+            req = _capture.requests[-1]
+            assert req["path"] == "/otel/v1/traces"
+            assert req["headers"].get("x-api-key") == "ls-tuple-key"
+            assert req["headers"].get("x-custom") == "val"
+            assert b"test-list-headers" in req["body"]
+
+        finally:
+            server.shutdown()
+            server_thread.join()
+
+    def test_init_telemetry_with_headers_invalid_type(self):
+        """Test that invalid header types raise TypeError."""
+        import pytest
+        from hyperinfer.telemetry import init_telemetry_with_headers
+
+        # Non-collection type
+        with pytest.raises(TypeError):
+            init_telemetry_with_headers("http://localhost:4318/v1/traces", 123)
+
+        # Dict with non-string values
+        with pytest.raises(TypeError):
+            init_telemetry_with_headers("http://localhost:4318/v1/traces", {"x-api-key": 123})
 
 
 # ---------------------------------------------------------------------------
