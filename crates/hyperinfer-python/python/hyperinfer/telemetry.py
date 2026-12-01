@@ -1,7 +1,19 @@
 def init_langfuse_telemetry(
     public_key: str, secret_key: str, langfuse_host: str | None = None
 ) -> None:
-    """Initialize OpenTelemetry pointing at a Langfuse instance."""
+    """Initialize OpenTelemetry pointing at a Langfuse instance.
+
+    Exports spans to ``{langfuse_host}/api/public/otel/v1/traces`` (trailing
+    slashes on ``langfuse_host`` are normalized). Authentication uses HTTP
+    Basic Auth with ``public_key:secret_key``. The request includes the header
+    ``x-langfuse-ingestion-version: 4`` for the Langfuse v4 OTLP observations
+    pipeline.
+
+    Args:
+        public_key: Langfuse public key.
+        secret_key: Langfuse secret key.
+        langfuse_host: Langfuse host URL (default: ``https://cloud.langfuse.com``).
+    """
     from hyperinfer._hyperinfer import init_langfuse_telemetry as _init
 
     _init(public_key, secret_key, langfuse_host)

@@ -9,6 +9,14 @@ pub mod router_engine;
 pub mod safe_resolver;
 pub mod telemetry;
 pub mod telemetry_otlp;
+
+pub use telemetry_otlp::{
+    init_langfuse_telemetry, init_langfuse_telemetry_with_fmt, init_telemetry,
+    init_telemetry_with_headers, normalize_langfuse_otlp_endpoint, record_span,
+    set_gen_ai_attributes, set_gen_ai_response, set_gen_ai_response_model, set_gen_ai_usage,
+    set_langfuse_observation_context, set_langfuse_redacted_io, shutdown_telemetry,
+    LangfuseObservationContext, LANGFUSE_INGESTION_VERSION, LANGFUSE_INGESTION_VERSION_HEADER,
+};
 mod util;
 
 pub use cache::ExactMatchCache;
@@ -16,10 +24,6 @@ pub use mirroring::{MirrorConfig, MirrorHandle};
 pub use router::Router;
 pub use router_engine::RouterEngine;
 pub use telemetry::Telemetry;
-pub use telemetry_otlp::{
-    init_langfuse_telemetry, init_telemetry, init_telemetry_with_headers, record_span,
-    set_gen_ai_attributes, set_gen_ai_response, set_gen_ai_usage, shutdown_telemetry,
-};
 
 use futures::{Stream, StreamExt};
 use hyperinfer_core::{
@@ -377,6 +381,20 @@ impl HyperInferClient {
 
         // 0. Exact-match cache lookup (before rate-limiting to avoid wasting quota).
         if let Some(cached) = self.cache.get(&request).await {
+            let span = tracing::info_span!(
+                "gen_ai.chat",
+                gen_ai.operation.name = "chat",
+                gen_ai.request.model = %request.model,
+            );
+            let _enter = span.enter();
+            crate::telemetry_otlp::set_langfuse_observation_context(
+                &tracing::Span::current(),
+                &crate::telemetry_otlp::LangfuseObservationContext {
+                    observation_type: Some("generation".into()),
+                    cache_hit: Some(true),
+                    ..Default::default()
+                },
+            );
             return Ok(cached);
         }
 
@@ -460,6 +478,16 @@ impl HyperInferClient {
                     &deployment.model,
                     "chat",
                 );
+                crate::telemetry_otlp::set_langfuse_observation_context(
+                    &tracing::Span::current(),
+                    &crate::telemetry_otlp::LangfuseObservationContext {
+                        observation_type: Some("generation".into()),
+                        deployment_id: Some(deployment.id.clone()),
+                        cache_hit: Some(false),
+                        is_fallback: Some(plugin_ctx.is_fallback),
+                        ..Default::default()
+                    },
+                );
 
                 let llm_provider = {
                     let registry = self.provider_registry.clone();
@@ -532,6 +560,15 @@ impl HyperInferClient {
                     &model,
                     "chat",
                 );
+                crate::telemetry_otlp::set_langfuse_observation_context(
+                    &tracing::Span::current(),
+                    &crate::telemetry_otlp::LangfuseObservationContext {
+                        observation_type: Some("generation".into()),
+                        cache_hit: Some(false),
+                        is_fallback: Some(true),
+                        ..Default::default()
+                    },
+                );
 
                 // Execute HTTP call via provider registry
                 let llm_provider = {
@@ -568,6 +605,10 @@ impl HyperInferClient {
             let input_tokens = response.usage.input_tokens;
             let output_tokens = response.usage.output_tokens;
 
+            crate::telemetry_otlp::set_gen_ai_response_model(
+                &tracing::Span::current(),
+                &response.model,
+            );
             crate::telemetry_otlp::set_gen_ai_usage(
                 &tracing::Span::current(),
                 input_tokens,
@@ -770,6 +811,14 @@ impl HyperInferClient {
             gen_ai.request.model = %request.model,
         );
         crate::telemetry_otlp::set_gen_ai_attributes(&span, &provider_name, &model, "chat_stream");
+        crate::telemetry_otlp::set_langfuse_observation_context(
+            &span,
+            &crate::telemetry_otlp::LangfuseObservationContext {
+                observation_type: Some("generation".into()),
+                cache_hit: Some(false),
+                ..Default::default()
+            },
+        );
 
         // 5. Wrap the provider stream so usage/telemetry are recorded on
         //    termination — the same accounting chat() performs, but deferred

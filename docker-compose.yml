@@ -57,6 +57,10 @@ services:
       # LLM servers (localhost, 127.0.0.1, [::1]). Do not enable in untrusted
       # multi-tenant production.
       ALLOW_LOCALHOST_UPSTREAMS: ${ALLOW_LOCALHOST_UPSTREAMS:-false}
+      # Optional Langfuse v4 OTLP trace export (enabled when both keys are set)
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-}
     ports:
       - "${SERVER_PORT:-3000}:3000"
     healthcheck:

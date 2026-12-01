@@ -116,7 +116,8 @@ fn otlp_export_from_plain_thread() {
     let stop = Arc::new(AtomicBool::new(false));
     let handle = run_mock_collector(listener, captured.clone(), stop.clone());
 
-    let endpoint = format!("http://127.0.0.1:{port}");
+    // Use a trailing slash to verify endpoint normalization.
+    let endpoint = format!("http://127.0.0.1:{port}/");
     hyperinfer_client::init_langfuse_telemetry("pk-lf-int-test", "sk-lf-int-test", Some(&endpoint))
         .expect("init_langfuse_telemetry");
 
@@ -130,6 +131,41 @@ fn otlp_export_from_plain_thread() {
     );
     hyperinfer_client::set_gen_ai_usage(&tracing::Span::current(), 42, 17);
     hyperinfer_client::set_gen_ai_response(&tracing::Span::current(), "resp-int-1", "stop");
+    hyperinfer_client::set_gen_ai_response_model(&tracing::Span::current(), "gpt-4o-mini");
+    hyperinfer_client::set_langfuse_observation_context(
+        &tracing::Span::current(),
+        &hyperinfer_client::LangfuseObservationContext {
+            observation_type: Some("generation".into()),
+            user_id: Some("user-123".into()),
+            session_id: Some("session-456".into()),
+            team_id: Some("team-789".into()),
+            api_key_id: Some("key-abc".into()),
+            deployment_id: Some("deploy-xyz".into()),
+            cache_hit: Some(false),
+            is_fallback: Some(false),
+            metadata: Default::default(),
+        },
+    );
+    hyperinfer_client::set_langfuse_redacted_io(
+        &tracing::Span::current(),
+        Some("Contact alice@example.com for details"),
+        Some("Done"),
+        None,
+    );
+
+    // Nested child span to verify context propagation
+    let child_span = tracing::info_span!("gen_ai.tool_call");
+    let _child_enter = child_span.enter();
+    hyperinfer_client::set_langfuse_observation_context(
+        &tracing::Span::current(),
+        &hyperinfer_client::LangfuseObservationContext {
+            observation_type: Some("tool_call".into()),
+            ..Default::default()
+        },
+    );
+    drop(_child_enter);
+    drop(child_span);
+
     drop(_enter);
     drop(span);
 
@@ -158,6 +194,18 @@ fn otlp_export_from_plain_thread() {
     };
     assert_eq!(auth.unwrap(), expected_auth);
 
+    // Verify the Langfuse ingestion version header is present.
+    let version_header = req
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-langfuse-ingestion-version"))
+        .map(|(_, v)| v.as_str());
+    assert!(
+        version_header.is_some(),
+        "missing x-langfuse-ingestion-version header"
+    );
+    assert_eq!(version_header.unwrap(), "4");
+
     let body = &req.body;
     let expected_strings = [
         "gen_ai.provider.name",
@@ -169,6 +217,15 @@ fn otlp_export_from_plain_thread() {
         "gen_ai.usage.output_tokens",
         "gen_ai.response.id",
         "resp-int-1",
+        "langfuse.observation.type",
+        "generation",
+        "gen_ai.response.model",
+        "user.id",
+        "session.id",
+        "langfuse.metadata.team_id",
+        "langfuse.metadata.deployment_id",
+        "langfuse.observation.input",
+        "langfuse.observation.output",
     ];
     for s in &expected_strings {
         assert!(
@@ -176,6 +233,14 @@ fn otlp_export_from_plain_thread() {
             "body missing expected string: {s}"
         );
     }
+
+    // Verify redaction: the email should not appear in the exported body.
+    assert!(
+        !body
+            .windows("alice@example.com".len())
+            .any(|w| w == "alice@example.com".as_bytes()),
+        "body should not contain unredacted email alice@example.com"
+    );
 
     drop(requests);
     stop.store(true, Ordering::SeqCst);
