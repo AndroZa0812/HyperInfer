@@ -501,6 +501,21 @@ impl Agent {
         self.config.compaction_model = model;
     }
 
+    /// Get the current approval mode.
+    pub fn approval_mode(&self) -> ApprovalMode {
+        self.config.approval_mode
+    }
+
+    /// Set the approval mode.
+    pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
+        self.config.approval_mode = mode;
+    }
+
+    /// Replace the chat backend.
+    pub fn set_backend(&mut self, backend: Arc<dyn ChatBackend>) {
+        self.backend = backend;
+    }
+
     /// Return the target path if `call` is a mutating file tool targeting a protected metadata path.
     fn protected_target_path(&self, call: &ToolCall) -> Option<String> {
         if call.name != "write_file" && call.name != "edit_file" {

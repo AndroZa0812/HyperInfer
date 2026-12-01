@@ -3,6 +3,14 @@
 pub mod a2a;
 pub mod agent;
 pub mod cli;
+pub mod config;
+
+pub use config::{
+    build_client_from_effective, mask_secret, resolve_effective_config, validate_approval_mode,
+    validate_endpoint_url, CliConfigOverrides, ConfigStore, EffectiveRuntimeConfig,
+    HyperCodeCredentials, HyperCodeSettings, PersistedConfig, ProviderSecretStatus,
+    RedactedConfigView, RedactedProviders,
+};
 pub mod context;
 pub mod output_filter;
 pub mod sandbox;
@@ -21,8 +29,8 @@ pub use agent::{
     ChatBackend, ChatStream, EventSink, NoopEventSink, RejectAllHandler, TurnOutcome,
 };
 pub use cli::{
-    build_client_and_model, format_tool_call_preview, run_cli, CliOptions, ReplCommand,
-    TerminalApprovalHandler, TerminalEventSink,
+    build_client_and_model, format_tool_call_preview, run_cli, CliOptions, ConfigCommand,
+    ReplCommand, TerminalApprovalHandler, TerminalEventSink,
 };
 pub use context::{
     compact_history_with_llm, compact_history_with_llm_usage, deduplicate_read_file_outputs,

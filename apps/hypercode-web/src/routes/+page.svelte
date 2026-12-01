@@ -15,6 +15,7 @@
 	import Card from '@hyperinfer/ui/Card.svelte';
 	import Input from '@hyperinfer/ui/Input.svelte';
 	import Badge from '@hyperinfer/ui/Badge.svelte';
+	import SettingsModal from '#lib/SettingsModal.svelte';
 
 	let theme = $state<'light' | 'dark'>('dark');
 	let authenticated = $state(false);
@@ -40,6 +41,7 @@
 
 	let rightTab = $state<'diffs' | 'output' | 'subagents'>('diffs');
 	let gitDiff = $state<GitDiffResponse>({ branch: null, files: [], diff: '' });
+	let settingsOpen = $state(false);
 
 	function applyTheme(next: 'light' | 'dark') {
 		theme = next;
@@ -362,6 +364,15 @@
 							{theme === 'dark' ? 'light_mode' : 'dark_mode'}
 						</span>
 					</button>
+					<button
+						type="button"
+						aria-label="Settings"
+						title="Settings"
+						class="p-1.5 rounded-lg text-[var(--on-surface-variant)] hover:bg-[var(--surface-container)] cursor-pointer"
+						onclick={() => { settingsOpen = true; }}
+					>
+						<span class="material-symbols-outlined" style="font-size: 18px">settings</span>
+					</button>
 				</div>
 
 				<Button size="sm" class="w-full" onclick={createNewSession}>
@@ -627,4 +638,11 @@
 			</div>
 		</aside>
 	</div>
+
+	<SettingsModal
+		bind:open={settingsOpen}
+		onSaved={async () => {
+			info = await webApi.getInfo();
+		}}
+	/>
 {/if}
