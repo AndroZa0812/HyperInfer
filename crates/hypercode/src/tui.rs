@@ -127,7 +127,42 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// Wrap text strictly by character count (no whitespace dropping).
+/// Estimate the terminal display width of a single character.
+/// Wide CJK/emoji characters take 2 columns; combining marks take 0.
+pub fn char_display_width(c: char) -> usize {
+    if c.is_control() {
+        return 0;
+    }
+    let code = c as u32;
+    // Combining diacritical marks
+    if (0x0300..=0x036F).contains(&code)
+        || (0x1AB0..=0x1AFF).contains(&code)
+        || (0x1DC0..=0x1DFF).contains(&code)
+        || (0x20D0..=0x20FF).contains(&code)
+        || (0xFE00..=0xFE0F).contains(&code)
+        || (0xFE20..=0xFE2F).contains(&code)
+    {
+        return 0;
+    }
+    // Wide East Asian / CJK / Hangul / Fullwidth / Emoji ranges
+    if (0x1100..=0x115F).contains(&code)
+        || (0x2329..=0x232A).contains(&code)
+        || (0x2E80..=0xA4CF).contains(&code)
+        || (0xAC00..=0xD7A3).contains(&code)
+        || (0xF900..=0xFAFF).contains(&code)
+        || (0xFE10..=0xFE19).contains(&code)
+        || (0xFE30..=0xFE6F).contains(&code)
+        || (0xFF00..=0xFF60).contains(&code)
+        || (0xFFE0..=0xFFE6).contains(&code)
+        || (0x1F300..=0x1FAFF).contains(&code)
+        || (0x20000..=0x3FFFD).contains(&code)
+    {
+        return 2;
+    }
+    1
+}
+
+/// Wrap text strictly by display width (no whitespace dropping).
 fn wrap_chars(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     if text.is_empty() {
@@ -135,12 +170,16 @@ fn wrap_chars(text: &str, width: usize) -> Vec<String> {
     }
     let mut lines = Vec::new();
     let mut current = String::new();
+    let mut col_width = 0usize;
     for ch in text.chars() {
-        if current.chars().count() >= width {
+        let ch_w = char_display_width(ch);
+        if col_width > 0 && col_width + ch_w > width {
             lines.push(current);
             current = String::new();
+            col_width = 0;
         }
         current.push(ch);
+        col_width += ch_w;
     }
     if !current.is_empty() {
         lines.push(current);
@@ -208,6 +247,15 @@ impl TuiViewport {
     fn sync_from_editor(&mut self) {
         self.input_buffer = self.editor.buffer().to_string();
         self.cursor_chars = self.editor.cursor_chars();
+    }
+
+    fn sync_to_editor(&mut self) {
+        if self.input_buffer != self.editor.buffer() {
+            self.editor.set_buffer(self.input_buffer.clone());
+        }
+        if self.cursor_chars != self.editor.cursor_chars() {
+            self.editor.set_cursor_chars(self.cursor_chars);
+        }
     }
 
     pub fn on_resize(&mut self, cols: u16, rows: u16) {
@@ -289,11 +337,25 @@ impl TuiViewport {
 
     /// Compute the wrapped (row, col) position of the cursor within the prompt line.
     pub fn cursor_row_col(&self) -> (u16, u16) {
-        let prompt_len = self.prompt_label.chars().count();
-        let target = prompt_len + self.cursor_chars.min(self.input_buffer.chars().count());
         let width = (self.size.cols as usize).max(1);
-        let row = target / width;
-        let col = target % width;
+        let mut row = 0usize;
+        let mut col = 0usize;
+        for ch in self
+            .prompt_label
+            .chars()
+            .chain(self.input_buffer.chars().take(self.cursor_chars))
+        {
+            let w = char_display_width(ch);
+            if col > 0 && col + w > width {
+                row += 1;
+                col = 0;
+            }
+            col += w;
+            if col >= width {
+                row += 1;
+                col = 0;
+            }
+        }
         (row as u16, col as u16)
     }
 
@@ -316,6 +378,7 @@ impl TuiViewport {
         if key.kind == KeyEventKind::Release {
             return EditorAction::Continue;
         }
+        self.sync_to_editor();
 
         // Transcript scrolling
         match key.code {
@@ -450,6 +513,7 @@ impl TuiViewport {
 /// Read an interactive line with resize detection and responsive rerendering.
 pub fn read_interactive_line(viewport: &mut TuiViewport) -> io::Result<Option<String>> {
     let _guard = RawModeGuard::enter()?;
+    viewport.sync_to_editor();
 
     let redraw = |vp: &TuiViewport| {
         let frame = vp.render_frame().replace('\n', "\r\n");
@@ -742,5 +806,43 @@ mod tests {
         // Ctrl+D on empty buffer returns Eof
         let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
         assert!(matches!(action, EditorAction::Eof));
+    }
+
+    #[test]
+    fn test_direct_input_buffer_mutation_syncs_to_editor() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        // Directly mutate the public fields (simulating caller behavior)
+        vp.input_buffer = "hello".to_string();
+        vp.cursor_chars = 2;
+        // Now handle a key event — should sync to editor first, not overwrite
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        assert_eq!(vp.input_buffer, "heXllo");
+        assert_eq!(vp.cursor_chars, 3);
+    }
+
+    #[test]
+    fn test_char_display_width_and_wide_cursor_position() {
+        // ASCII
+        assert_eq!(char_display_width('A'), 1);
+        assert_eq!(char_display_width(' '), 1);
+        // Combining mark
+        assert_eq!(char_display_width('\u{0301}'), 0);
+        // CJK
+        assert_eq!(char_display_width('世'), 2);
+        assert_eq!(char_display_width('界'), 2);
+        // Emoji
+        assert_eq!(char_display_width('🚀'), 2);
+        // Hangul
+        assert_eq!(char_display_width('한'), 2);
+
+        // Cursor position with wide characters
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.input_buffer = "héllo 🚀 世界".to_string();
+        // cursor_chars = 9 means after "héllo 🚀 世" (9 codepoints)
+        // Display width: "hypercode> " (11) + "héllo " (6) + "🚀" (2) + " " (1) + "世" (2) = 22
+        vp.cursor_chars = 9;
+        let (row, col) = vp.cursor_row_col();
+        assert_eq!(row, 0);
+        assert_eq!(col, 22);
     }
 }
