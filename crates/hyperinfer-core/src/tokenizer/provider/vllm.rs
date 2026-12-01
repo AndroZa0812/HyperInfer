@@ -17,21 +17,31 @@ pub async fn tokenize_vllm(
         &model,
     );
 
-    let text = match input {
-        TokenCountInput::Prompt { text, .. } => text.clone(),
+    let body = match input {
+        TokenCountInput::Prompt { text, .. } => serde_json::json!({
+            "model": model,
+            "prompt": text
+        }),
         TokenCountInput::Messages { messages, .. } => {
-            let mut parts = Vec::new();
+            let mut arr = Vec::new();
             for msg in messages {
-                parts.push(TokenCountInput::extract_message_text(msg));
+                let role = match msg.role {
+                    crate::types::MessageRole::System => "system",
+                    crate::types::MessageRole::User => "user",
+                    crate::types::MessageRole::Assistant => "assistant",
+                    crate::types::MessageRole::Tool => "tool",
+                };
+                arr.push(serde_json::json!({
+                    "role": role,
+                    "content": TokenCountInput::extract_message_text(msg)
+                }));
             }
-            parts.join("\n")
+            serde_json::json!({
+                "model": model,
+                "messages": arr
+            })
         }
     };
-
-    let body = serde_json::json!({
-        "model": model,
-        "text": text
-    });
 
     let body_str = serde_json::to_string(&body).map_err(|e| format!("serialize: {e}"))?;
     let mut req = client.post(&url).body(body_str);

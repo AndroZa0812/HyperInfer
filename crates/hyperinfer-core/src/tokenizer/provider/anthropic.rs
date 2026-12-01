@@ -17,39 +17,54 @@ pub async fn tokenize_anthropic(
         &model,
     );
 
-    let messages = match input {
-        TokenCountInput::Prompt { text, .. } => {
+    let (system, messages) = match input {
+        TokenCountInput::Prompt { text, .. } => (
+            None,
             serde_json::json!([{
                 "role": "user",
                 "content": text
-            }])
-        }
+            }]),
+        ),
         TokenCountInput::Messages { messages, .. } => {
+            let mut system_parts = Vec::new();
             let mut arr = Vec::new();
             for msg in messages {
-                let role = match msg.role {
-                    crate::types::MessageRole::System => "system",
-                    crate::types::MessageRole::User => "user",
-                    crate::types::MessageRole::Assistant => "assistant",
-                    crate::types::MessageRole::Tool => "tool",
-                };
-                arr.push(serde_json::json!({
-                    "role": role,
-                    "content": TokenCountInput::extract_message_text(msg)
-                }));
+                if msg.role == crate::types::MessageRole::System {
+                    system_parts.push(TokenCountInput::extract_message_text(msg));
+                } else {
+                    let role = match msg.role {
+                        crate::types::MessageRole::User => "user",
+                        crate::types::MessageRole::Assistant => "assistant",
+                        crate::types::MessageRole::Tool => "tool",
+                        crate::types::MessageRole::System => unreachable!(),
+                    };
+                    arr.push(serde_json::json!({
+                        "role": role,
+                        "content": TokenCountInput::extract_message_text(msg)
+                    }));
+                }
             }
-            serde_json::Value::Array(arr)
+            let system = if system_parts.is_empty() {
+                None
+            } else {
+                Some(system_parts.join("\n\n"))
+            };
+            (system, serde_json::Value::Array(arr))
         }
     };
 
-    let body = serde_json::json!({
+    let mut body_obj = serde_json::json!({
         "model": model,
         "messages": messages
     });
+    if let Some(sys) = system {
+        body_obj["system"] = serde_json::Value::String(sys);
+    }
 
-    let body_str = serde_json::to_string(&body).map_err(|e| format!("serialize: {e}"))?;
+    let body_str = serde_json::to_string(&body_obj).map_err(|e| format!("serialize: {e}"))?;
     let mut req = client.post(&url).body(body_str);
     req = req.header("Content-Type", "application/json");
+    req = req.header("anthropic-version", "2023-06-01");
     if let Some(key) = api_key {
         req = req.header("x-api-key", key);
     }

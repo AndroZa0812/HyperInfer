@@ -399,3 +399,73 @@ async fn test_fallback_provider_timeout_degrades_to_openai() {
     assert!(result.count > 0);
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn test_fallback_cache_key_no_collision_different_roles() {
+    let config = TokenizerConfig {
+        kind: TokenizerSource::Naive,
+        endpoint: None,
+        protocol: TokenizerProtocol::Auto,
+        timeout_ms: 1500,
+        enabled: false,
+    };
+
+    let fallback = FallbackTokenizer::new(config, None);
+
+    // Two inputs with identical concatenated text but different role assignments
+    let input1 = TokenCountInput::Messages {
+        model: "test".to_string(),
+        messages: vec![
+            ChatMessage {
+                role: MessageRole::User,
+                content: "Hello".to_string(),
+                content_parts: None,
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "World".to_string(),
+                content_parts: None,
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ],
+    };
+
+    let input2 = TokenCountInput::Messages {
+        model: "test".to_string(),
+        messages: vec![
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "Hello".to_string(),
+                content_parts: None,
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: MessageRole::User,
+                content: "World".to_string(),
+                content_parts: None,
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ],
+    };
+
+    // First call populates cache
+    let result1 = fallback.count_tokens(&input1).await;
+    assert!(!result1.cached);
+
+    // Second call with different roles should NOT hit cache
+    let result2 = fallback.count_tokens(&input2).await;
+    assert!(!result2.cached);
+
+    // Third call with same roles as first should hit cache
+    let result3 = fallback.count_tokens(&input1).await;
+    assert!(result3.cached);
+}

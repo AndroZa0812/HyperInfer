@@ -34,11 +34,23 @@ impl FallbackTokenizer {
                 format!("prompt:{}:{}", model, text)
             }
             TokenCountInput::Messages { model, messages } => {
-                let mut parts = vec![format!("messages:{}", model)];
-                for msg in messages {
-                    parts.push(TokenCountInput::extract_message_text(msg));
-                }
-                parts.join("\n")
+                let pairs: Vec<serde_json::Value> = messages
+                    .iter()
+                    .map(|msg| {
+                        let role = match msg.role {
+                            crate::types::MessageRole::System => "system",
+                            crate::types::MessageRole::User => "user",
+                            crate::types::MessageRole::Assistant => "assistant",
+                            crate::types::MessageRole::Tool => "tool",
+                        };
+                        serde_json::json!({
+                            "role": role,
+                            "content": TokenCountInput::extract_message_text(msg)
+                        })
+                    })
+                    .collect();
+                let serialized = serde_json::to_string(&pairs).unwrap_or_default();
+                format!("messages:{}:{}", model, serialized)
             }
         };
         crate::hash_key(&key_str)
