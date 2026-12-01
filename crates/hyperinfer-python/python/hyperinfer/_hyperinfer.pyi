@@ -30,6 +30,32 @@ def init_langfuse_telemetry(
     """
     ...
 
+def init_telemetry(endpoint: str) -> None:
+    """Initialize OpenTelemetry with a generic OTLP endpoint.
+
+    Args:
+        endpoint: The OTLP HTTP endpoint URL (e.g. ``http://localhost:4318/v1/traces``).
+
+    Raises:
+        RuntimeError: If telemetry fails to initialize.
+    """
+    ...
+
+def init_telemetry_with_headers(
+    endpoint: str,
+    headers: dict[str, str] | list[tuple[str, str]],
+) -> None:
+    """Initialize OpenTelemetry with a generic OTLP endpoint and custom headers.
+
+    Args:
+        endpoint: The OTLP HTTP endpoint URL.
+        headers: Custom HTTP headers as a dict or list of (name, value) tuples.
+
+    Raises:
+        RuntimeError: If telemetry fails to initialize.
+    """
+    ...
+
 def shutdown_telemetry() -> None:
     """Flush and shut down the global tracer provider.
 
