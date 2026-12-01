@@ -37,6 +37,7 @@ import type {
   GrantInput,
   DiscoverModelsRequest,
   EnrichedDiscoveredModel,
+  ProviderPresetsResponse,
 } from "./types";
 
 const API_BASE = "/v1";
@@ -298,6 +299,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(req),
     }),
+  getProviderPresets: () =>
+    fetchApi<ProviderPresetsResponse>("/admin/providers"),
   getTeamModels: (teamId: string) =>
     fetchApi<GatewayModel[]>(`/teams/${encodeURIComponent(teamId)}/models`),
 };

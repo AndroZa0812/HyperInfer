@@ -22,7 +22,7 @@ path = "src/main.rs"
 [dependencies]
 hyperinfer-core = { path = "../hyperinfer-core", version = "0.2.1" }
 hyperinfer-client = { path = "../hyperinfer-client", version = "0.3.1" }
-hyperinfer-providers = { path = "../hyperinfer-providers", version = "0.2.1" }
+hyperinfer-providers = { path = "../hyperinfer-providers", version = "0.2.1", features = ["anthropic", "gemini"] }
 hyperinfer-router = { path = "../hyperinfer-router", version = "0.2.1" }
 async-trait = "0.1"
 axum = "0.8"

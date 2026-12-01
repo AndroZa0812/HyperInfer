@@ -21,6 +21,7 @@ nav = [
     {"Providers" = [
       "guides/providers.md",
       "guides/custom-llm-providers.md",
+      "guides/local-providers.md",
     ]},
     "guides/monitoring.md",
     "guides/redaction.md",

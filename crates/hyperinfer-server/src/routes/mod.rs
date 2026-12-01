@@ -3,6 +3,8 @@
 pub mod agent_sessions;
 pub mod catalog;
 pub mod deployments;
+pub mod discovery;
+pub mod discovery_impl;
 pub mod gateway_models;
 pub mod gateway_settings;
 pub mod keys;
@@ -10,6 +12,7 @@ pub mod logs;
 pub mod mcp_admin;
 pub mod memories;
 pub mod multi_sdk;
+pub mod provider_presets;
 pub mod routing;
 pub mod teams;
 pub mod users;
@@ -367,6 +370,14 @@ where
         .route(
             "/v1/admin/catalog/discover",
             post(catalog::discover_provider_models),
+        )
+        .route(
+            "/v1/admin/providers",
+            get(provider_presets::list_provider_presets),
+        )
+        .route(
+            "/v1/admin/catalog/providers",
+            get(provider_presets::list_provider_presets),
         )
         .layer(middleware::from_fn_with_state(
             state.jwt_secret.clone(),

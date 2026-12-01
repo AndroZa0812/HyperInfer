@@ -8,6 +8,7 @@
         Deployment,
         ModelSpec,
         GrantInput,
+        ProviderPreset,
     } from '#lib/types';
     import Modal from '@hyperinfer/ui/Modal.svelte';
     import Button from '@hyperinfer/ui/Button.svelte';
@@ -23,11 +24,12 @@
         apiKeys: ApiKey[];
         deployments: Deployment[];
         catalogModels: ModelSpec[];
+        providers?: ProviderPreset[];
         onClose: () => void;
         onSaved: (saved: GatewayModelWithGrants) => void;
     }
 
-    let { open, editing, teams, users, apiKeys, deployments, catalogModels, onClose, onSaved }: Props = $props();
+    let { open, editing, teams, users, apiKeys, deployments, catalogModels, providers, onClose, onSaved }: Props = $props();
 
     let name = $state('');
     let targetModel = $state('');
@@ -44,13 +46,23 @@
     let saving = $state(false);
     let discovering = $state(false);
     let discoveredModels = $state<string[]>([]);
+    let baseUrl = $state('');
+    let apiKeyRef = $state('');
 
-    const providerOptions = [
-        { value: 'openai', label: 'OpenAI' },
-        { value: 'anthropic', label: 'Anthropic' },
-        { value: 'gemini', label: 'Gemini' },
-        { value: 'other', label: 'Other' },
-    ];
+    const providerOptions = $derived(
+        (providers ?? []).length > 0
+            ? providers!.map((p) => ({ value: p.id, label: p.label }))
+            : [
+                { value: 'openai', label: 'OpenAI' },
+                { value: 'anthropic', label: 'Anthropic' },
+                { value: 'gemini', label: 'Gemini' },
+                { value: 'other', label: 'Other' },
+            ]
+    );
+
+    const selectedPreset = $derived(
+        (providers ?? []).find((p) => p.id === provider) ?? null
+    );
 
     const visibilityOptions = [
         { value: 'public', label: 'Public (All Teams & Users)' },
@@ -65,6 +77,10 @@
 
     let allSuggestions = $derived(
         [...new Set([...catalogSuggestions, ...discoveredModels])]
+    );
+
+    let discoveredWithSource = $derived(
+        discoveredModels.map((id) => ({ id, source: `discovered:${provider}` }))
     );
 
     $effect(() => {
@@ -102,16 +118,29 @@
             }
             error = '';
             discoveredModels = [];
+            baseUrl = '';
+            apiKeyRef = '';
+        }
+    });
+
+    $effect(() => {
+        if (selectedPreset) {
+            baseUrl = selectedPreset.default_base_url;
         }
     });
 
     async function discoverModels() {
         discovering = true;
+        error = '';
         try {
-            const results = await api.discoverProviderModels({ provider });
+            const results = await api.discoverProviderModels({
+                provider,
+                base_url: baseUrl || undefined,
+                api_key_ref: apiKeyRef || undefined,
+            });
             discoveredModels = results.map((r) => r.id);
         } catch (e) {
-            error = 'Failed to discover models';
+            error = e instanceof Error ? e.message : 'Failed to discover models';
         } finally {
             discovering = false;
         }
@@ -200,6 +229,16 @@
                 onchange={(v) => { provider = v; discoveredModels = []; }}
             />
 
+            <Input
+                label="Base URL (optional)"
+                bind:value={baseUrl}
+                placeholder="https://api.openai.com/v1"
+            />
+            <Input
+                label={selectedPreset?.api_key_required ? "API Key Ref" : "API Key Ref (optional for local providers)"}
+                bind:value={apiKeyRef}
+                placeholder="env:OPENAI_API_KEY"
+            />
             <div class="flex gap-2">
                 <div class="flex-1">
                     <Input
@@ -222,12 +261,16 @@
             {#if allSuggestions.length > 0}
                 <div class="flex flex-wrap gap-1">
                     {#each allSuggestions as suggestion}
+                        {@const isDiscovered = discoveredWithSource.find((d) => d.id === suggestion)}
                         <button
                             type="button"
                             class="px-2 py-1 text-xs bg-[var(--surface-container)] text-[var(--on-surface-variant)] rounded-full hover:bg-[var(--primary)]/10 hover:text-[var(--primary)] transition-colors"
                             onclick={() => { targetModel = suggestion; }}
                         >
                             {suggestion}
+                            {#if isDiscovered}
+                                <span class="ml-1 text-[var(--primary)]">({isDiscovered.source})</span>
+                            {/if}
                         </button>
                     {/each}
                 </div>
