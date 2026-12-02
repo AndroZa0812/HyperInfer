@@ -1117,4 +1117,42 @@ mod tests {
         vp.update_command_palette("hel");
         assert_eq!(vp.command_palette_prefix, "hel");
     }
+
+    #[test]
+    fn test_command_palette_tab_autocomplete() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.enter_command_palette("he");
+        assert!(vp.command_palette_mode);
+        assert!(vp.command_palette_matches.iter().any(|c| c.name == "help"));
+
+        // Simulate Tab autocomplete
+        if let Some(cmd) = vp.command_palette_selected_command() {
+            let takes_args = cmd.usage.contains('[');
+            vp.input_buffer = if takes_args {
+                format!("/{} ", cmd.name)
+            } else {
+                format!("/{}", cmd.name)
+            };
+            vp.cursor_chars = vp.input_buffer.chars().count();
+            vp.exit_command_palette();
+        }
+
+        assert!(!vp.command_palette_mode);
+        assert_eq!(vp.input_buffer, "/help");
+    }
+
+    #[test]
+    fn test_command_palette_space_exit() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.enter_command_palette("mo");
+        assert!(vp.command_palette_mode);
+
+        // Simulate space to exit palette and continue typing
+        vp.exit_command_palette();
+        vp.input_buffer.push(' ');
+        vp.cursor_chars += 1;
+
+        assert!(!vp.command_palette_mode);
+        assert_eq!(vp.input_buffer, " ");
+    }
 }

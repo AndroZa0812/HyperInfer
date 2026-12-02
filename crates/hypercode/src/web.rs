@@ -186,7 +186,6 @@ pub struct SessionDetail {
     pub command_logs: Vec<WebToolExecution>,
     pub subagents: Vec<SubagentStatusEntry>,
     pub pending_approvals: Vec<PendingApprovalInfo>,
-    pub model: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -767,7 +766,6 @@ async fn get_session_handler(
         command_logs: s.command_logs.clone(),
         subagents: s.subagents.clone(),
         pending_approvals,
-        model: s.agent.model().to_string(),
     })
     .into_response()
 }

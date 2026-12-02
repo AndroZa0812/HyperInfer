@@ -52,7 +52,6 @@
 	let paletteSelectedIndex = $state(0);
 
 	// Live session settings (updated by /model, /approval, /compact commands)
-	let activeModel = $state<string | null>(null);
 	let activeApprovalMode = $state<string | null>(null);
 	let lastCompacted = $state<{ before: number; after: number } | null>(null);
 
@@ -539,7 +538,7 @@
 						{info.workspace}
 					</p>
 					<div class="flex flex-wrap gap-1">
-						<Badge variant="info" label={activeModel ?? info.model} />
+						<Badge variant="info" label={activeModel || info.model} />
 						{#if info.git_branch}
 							<Badge variant="neutral" label={info.git_branch} />
 						{/if}

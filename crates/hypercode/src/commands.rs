@@ -307,11 +307,7 @@ pub async fn execute_repl_command(
             ("Conversation history reset.".to_string(), false)
         }
         ReplCommand::Quit => ("Goodbye!".to_string(), true),
-        ReplCommand::Model {
-            role,
-            model,
-            index,
-        } => {
+        ReplCommand::Model { role, model, index } => {
             let msg = match (role.as_deref(), model, index) {
                 (None, None, None) => format!(
                     "Architect (primary): {}\nEditor:              {}\nCompaction:          {} (effective: {})",
