@@ -3,6 +3,7 @@
 pub mod a2a;
 pub mod agent;
 pub mod cli;
+pub mod commands;
 pub mod config;
 pub mod models;
 
@@ -37,7 +38,11 @@ pub use agent::{
 };
 pub use cli::{
     build_client_and_model, format_tool_call_preview, run_cli, CliOptions, ConfigCommand,
-    ReplCommand, TerminalApprovalHandler, TerminalEventSink,
+    TerminalApprovalHandler, TerminalEventSink,
+};
+pub use commands::{
+    execute_repl_command, filter_commands, find_command, generate_help, parse_repl_command,
+    ReplCommand, SlashCommandSpec, SLASH_COMMANDS,
 };
 pub use context::{
     compact_history_with_llm, compact_history_with_llm_usage, deduplicate_read_file_outputs,

@@ -21,6 +21,8 @@ export interface WebChatMessage {
 	content: string;
 	timestamp: string;
 	tool_events?: WebToolExecution[];
+	command?: string;
+	is_error?: boolean;
 }
 
 export interface SubagentStatusEntry {
@@ -58,6 +60,7 @@ export interface SessionDetail {
 	subagents: SubagentStatusEntry[];
 	pending_approvals: PendingApprovalInfo[];
 	model?: string;
+	approval_mode?: string;
 }
 
 export interface GitFileStatus {
@@ -136,6 +139,17 @@ export interface SwitchModelResponse {
 	model: string;
 }
 
+export interface SlashCommandInfo {
+	name: string;
+	aliases: string[];
+	description: string;
+	usage: string;
+}
+
+export interface CommandsResponse {
+	commands: SlashCommandInfo[];
+}
+
 export type WebStreamEvent =
 	| { type: 'turn_started'; session_id: string; prompt: string }
 	| { type: 'step_started'; step: number }
@@ -169,6 +183,17 @@ export type WebStreamEvent =
 			summary: string;
 	  }
 	| { type: 'context_compacted'; tokens_before: number; tokens_after: number }
+	| {
+			type: 'command_result';
+			command: string;
+			output: string;
+			is_error: boolean;
+			cleared: boolean;
+			model?: string;
+			approval_mode?: string;
+			tokens_before?: number;
+			tokens_after?: number;
+	  }
 	| {
 			type: 'turn_completed';
 			final_response: string;

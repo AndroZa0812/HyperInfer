@@ -10,6 +10,9 @@ use crate::agent::{
     RejectAllHandler,
 };
 use crate::cli::format_tool_call_preview;
+use crate::commands::{
+    execute_repl_command, filter_commands, parse_repl_command, ReplCommand, SLASH_COMMANDS,
+};
 use crate::config::{
     approval_mode_to_str, build_client_from_effective, resolve_effective_config,
     validate_approval_mode, validate_endpoint_url, CliConfigOverrides, ConfigStore,
@@ -177,11 +180,12 @@ pub struct SessionDetail {
     pub title: String,
     pub created_at: DateTime<Utc>,
     pub running: bool,
+    pub model: String,
+    pub approval_mode: String,
     pub messages: Vec<WebChatMessage>,
     pub command_logs: Vec<WebToolExecution>,
     pub subagents: Vec<SubagentStatusEntry>,
     pub pending_approvals: Vec<PendingApprovalInfo>,
-    pub model: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +242,20 @@ pub enum WebStreamEvent {
     ContextCompacted {
         tokens_before: usize,
         tokens_after: usize,
+    },
+    CommandResult {
+        command: String,
+        output: String,
+        is_error: bool,
+        cleared: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        approval_mode: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tokens_before: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tokens_after: Option<usize>,
     },
     TurnCompleted {
         final_response: String,
@@ -406,6 +424,8 @@ impl WebServer {
     pub fn router(&self) -> Router {
         let protected_api = Router::new()
             .route("/api/info", get(info_handler))
+            .route("/api/commands", get(list_commands_handler))
+            .route("/api/commands/complete", get(complete_command_handler))
             .route(
                 "/api/sessions",
                 get(list_sessions_handler).post(create_session_handler),
@@ -615,6 +635,39 @@ async fn switch_session_model_handler(
     .into_response()
 }
 
+async fn list_commands_handler() -> impl IntoResponse {
+    let commands: Vec<serde_json::Value> = SLASH_COMMANDS
+        .iter()
+        .map(|spec| {
+            serde_json::json!({
+                "name": spec.name,
+                "aliases": spec.aliases,
+                "description": spec.description,
+                "usage": spec.usage,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "commands": commands }))
+}
+
+async fn complete_command_handler(
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let prefix = params.get("prefix").cloned().unwrap_or_default();
+    let matches = filter_commands(&prefix);
+    let completions: Vec<serde_json::Value> = matches
+        .iter()
+        .map(|spec| {
+            serde_json::json!({
+                "name": spec.name,
+                "description": spec.description,
+                "usage": spec.usage,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "completions": completions }))
+}
+
 async fn list_sessions_handler(State(state): State<Arc<WebState>>) -> impl IntoResponse {
     let session_arcs: Vec<Arc<Mutex<WebSession>>> =
         state.sessions.read().await.values().cloned().collect();
@@ -707,11 +760,12 @@ async fn get_session_handler(
         title: s.title.clone(),
         created_at: s.created_at,
         running: s.running,
+        model: s.agent.model().to_string(),
+        approval_mode: format!("{:?}", s.agent.approval_mode()),
         messages: s.messages.clone(),
         command_logs: s.command_logs.clone(),
         subagents: s.subagents.clone(),
         pending_approvals,
-        model: s.agent.model().to_string(),
     })
     .into_response()
 }
@@ -876,6 +930,112 @@ async fn send_message_handler(
     let prompt = body.prompt.trim().to_string();
     if prompt.is_empty() {
         return (StatusCode::BAD_REQUEST, "Prompt must not be empty").into_response();
+    }
+
+    // Intercept slash commands before they reach the LLM
+    if let Some(cmd_res) = parse_repl_command(&prompt) {
+        let session_arc = match state.sessions.read().await.get(&id).cloned() {
+            Some(arc) => arc,
+            None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
+        };
+        let mut session = session_arc.lock().await;
+
+        let command = prompt
+            .split_whitespace()
+            .next()
+            .unwrap_or(&prompt)
+            .to_string();
+        let is_clear = matches!(
+            cmd_res.as_ref().ok(),
+            Some(ReplCommand::Reset | ReplCommand::Clear)
+        );
+        let is_quit = matches!(cmd_res.as_ref().ok(), Some(ReplCommand::Quit));
+
+        let (output, is_error, tokens_before, tokens_after) = match cmd_res {
+            Ok(ReplCommand::Compact) => {
+                let before = session.agent.estimated_tokens();
+                let (msg, _) = execute_repl_command(
+                    &mut session.agent,
+                    ReplCommand::Compact,
+                    &state.sandbox_label,
+                )
+                .await;
+                let after = session.agent.estimated_tokens();
+                (msg, false, Some(before), Some(after))
+            }
+            Ok(cmd) => {
+                let (msg, _) =
+                    execute_repl_command(&mut session.agent, cmd, &state.sandbox_label).await;
+                (msg, false, None, None)
+            }
+            Err(err_msg) => (err_msg, true, None, None),
+        };
+
+        // For web, /quit does not clear history; return a friendly message instead
+        let final_output = if is_quit {
+            "Web sessions stay active in the browser; start a New Session or close the tab to leave.".to_string()
+        } else {
+            output
+        };
+
+        if is_clear {
+            session.messages.clear();
+            session.command_logs.clear();
+        } else {
+            session.messages.push(WebChatMessage {
+                id: Uuid::new_v4().to_string(),
+                role: "user".to_string(),
+                content: prompt.clone(),
+                timestamp: Utc::now(),
+                tool_events: Vec::new(),
+            });
+            session.messages.push(WebChatMessage {
+                id: Uuid::new_v4().to_string(),
+                role: "command".to_string(),
+                content: final_output.clone(),
+                timestamp: Utc::now(),
+                tool_events: Vec::new(),
+            });
+        }
+        drop(session);
+
+        // Build SSE response with CommandResult event
+        let mut body = String::new();
+        let session_for_event = session_arc.lock().await;
+        let model_str = session_for_event.agent.model().to_string();
+        let approval_str = format!("{:?}", session_for_event.agent.approval_mode());
+        drop(session_for_event);
+        let event = WebStreamEvent::CommandResult {
+            command,
+            output: final_output,
+            is_error,
+            cleared: is_clear,
+            model: Some(model_str),
+            approval_mode: Some(approval_str),
+            tokens_before,
+            tokens_after,
+        };
+        let json = serde_json::to_string(&event).unwrap_or_default();
+        body.push_str(&format!("data: {}\n\n", json));
+
+        // If compaction occurred, also emit ContextCompacted
+        if let (Some(before), Some(after)) = (tokens_before, tokens_after) {
+            if before > after {
+                let compact_event = WebStreamEvent::ContextCompacted {
+                    tokens_before: before,
+                    tokens_after: after,
+                };
+                let json = serde_json::to_string(&compact_event).unwrap_or_default();
+                body.push_str(&format!("data: {}\n\n", json));
+            }
+        }
+
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            body,
+        )
+            .into_response();
     }
 
     let session_arc = match state.sessions.read().await.get(&id).cloned() {
@@ -1385,17 +1545,22 @@ mod tests {
         }
     }
 
-    fn test_web_server(root: &std::path::Path) -> (WebServer, TestServer, String) {
+    fn test_web_server(
+        root: &std::path::Path,
+    ) -> (WebServer, TestServer, String, Arc<MockWebBackend>) {
         test_web_server_with_overrides(root, None)
     }
 
     fn test_web_server_with_overrides(
         root: &std::path::Path,
         overrides: Option<CliConfigOverrides>,
-    ) -> (WebServer, TestServer, String) {
+    ) -> (WebServer, TestServer, String, Arc<MockWebBackend>) {
         let token = "test-secret-token-12345".to_string();
         let ws = WorkspaceContext::discover(root);
         let store = ConfigStore::new(root.join(".hypercode-config"));
+        let backend = Arc::new(MockWebBackend {
+            calls: AtomicUsize::new(0),
+        });
         let mut server = WebServer::new(
             WebServerConfig {
                 auth_token: token.clone(),
@@ -1406,9 +1571,7 @@ mod tests {
                 approval_mode: ApprovalMode::ApproveAll,
                 ..Default::default()
             },
-            Arc::new(MockWebBackend {
-                calls: AtomicUsize::new(0),
-            }),
+            backend.clone(),
             ToolRegistry::with_default_coding_tools(),
             ToolContext::new(root),
             ws,
@@ -1418,13 +1581,13 @@ mod tests {
             server = server.with_cli_overrides(ov);
         }
         let test_server = TestServer::new(server.router()).unwrap();
-        (server, test_server, token)
+        (server, test_server, token, backend)
     }
 
     #[tokio::test]
     async fn test_auth_origin_guard_and_cookie_exchange() {
         let dir = tempfile::tempdir().unwrap();
-        let (_web, server, token) = test_web_server(dir.path());
+        let (_web, server, token, _backend) = test_web_server(dir.path());
 
         // Unauthenticated API request rejected
         server
@@ -1496,7 +1659,7 @@ mod tests {
         ]);
         std::fs::write(dir.path().join("README.md"), "v2\n").unwrap();
 
-        let (_web, server, token) = test_web_server(dir.path());
+        let (_web, server, token, _backend) = test_web_server(dir.path());
 
         let created = server
             .post("/api/sessions")
@@ -1522,7 +1685,7 @@ mod tests {
     async fn test_config_endpoints_require_auth() {
         let dir = tempfile::tempdir().unwrap();
         let store = ConfigStore::new(dir.path().to_path_buf());
-        let (_web, server, _token) = test_web_server(dir.path());
+        let (_web, server, _token, _backend) = test_web_server(dir.path());
         let _ = store;
 
         // Unauthenticated GET /api/config returns 401
@@ -1543,7 +1706,7 @@ mod tests {
     async fn test_config_put_validation() {
         let dir = tempfile::tempdir().unwrap();
         let store = ConfigStore::new(dir.path().to_path_buf());
-        let (_web, server, token) = test_web_server(dir.path());
+        let (_web, server, token, _backend) = test_web_server(dir.path());
         let _ = store;
 
         // Invalid URL: ftp scheme
@@ -1574,7 +1737,7 @@ mod tests {
     #[tokio::test]
     async fn test_config_put_persists_redacts_and_hot_reloads() {
         let dir = tempfile::tempdir().unwrap();
-        let (_web, server, token) = test_web_server(dir.path());
+        let (_web, server, token, _backend) = test_web_server(dir.path());
 
         // PUT config with API key and model
         let resp = server
@@ -1663,7 +1826,8 @@ mod tests {
             local_url: Some(format!("http://127.0.0.1:{}", port)),
             ..Default::default()
         };
-        let (_web, server, token) = test_web_server_with_overrides(dir.path(), Some(overrides));
+        let (_web, server, token, _backend) =
+            test_web_server_with_overrides(dir.path(), Some(overrides));
 
         // 401 without auth
         server
@@ -1707,7 +1871,7 @@ mod tests {
     async fn test_web_switch_session_model_preserves_history() {
         let dir = tempfile::tempdir().unwrap();
         let store = ConfigStore::new(dir.path().to_path_buf());
-        let (_web, server, token) = test_web_server(dir.path());
+        let (_web, server, token, _backend) = test_web_server(dir.path());
         let _ = store;
 
         // Create session
@@ -1764,5 +1928,170 @@ mod tests {
             .json(&serde_json::json!({ "model": "gpt-4o" }))
             .await;
         unknown_resp.assert_status(StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn test_web_chat_message_serialization() {
+        let msg = WebChatMessage {
+            id: "msg-1".to_string(),
+            role: "user".to_string(),
+            content: "hello".to_string(),
+            timestamp: Utc::now(),
+            tool_events: vec![],
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"role\":\"user\""));
+        assert!(json.contains("\"content\":\"hello\""));
+    }
+
+    #[tokio::test]
+    async fn test_get_commands_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_web, server, token, _backend) = test_web_server(dir.path());
+
+        // Unauthenticated request rejected
+        server
+            .get("/api/commands")
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+
+        // Authenticated request succeeds
+        let res = server
+            .get("/api/commands")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        res.assert_status(StatusCode::OK);
+        let json: serde_json::Value = res.json();
+        let commands = json["commands"]
+            .as_array()
+            .expect("commands should be an array");
+        assert!(!commands.is_empty());
+
+        // Check that expected commands are present
+        let names: Vec<&str> = commands
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"help"));
+        assert!(names.contains(&"model"));
+        assert!(names.contains(&"approval"));
+        assert!(names.contains(&"compact"));
+        assert!(names.contains(&"tokens"));
+        assert!(names.contains(&"reset"));
+        assert!(names.contains(&"quit"));
+    }
+
+    #[tokio::test]
+    async fn test_slash_commands_stream_command_result_without_calling_llm() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_web, server, token, backend) = test_web_server(dir.path());
+
+        // Create a session
+        let created = server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "title": "Slash Command Test" }))
+            .await;
+        created.assert_status(StatusCode::CREATED);
+        let session_json: serde_json::Value = created.json();
+        let session_id = session_json["id"].as_str().unwrap();
+
+        // Helper to send a slash command and parse the SSE response
+        async fn send_command(
+            server: &TestServer,
+            token: &str,
+            session_id: &str,
+            prompt: &str,
+        ) -> serde_json::Value {
+            let res = server
+                .post(&format!("/api/sessions/{}/messages", session_id))
+                .add_header("Authorization", format!("Bearer {token}"))
+                .json(&serde_json::json!({ "prompt": prompt }))
+                .await;
+            res.assert_status(StatusCode::OK);
+            // Parse SSE data line
+            let body = res.text();
+            let data_line = body
+                .lines()
+                .find(|l| l.starts_with("data: "))
+                .expect("should have SSE data line");
+            let json_str = &data_line[6..];
+            serde_json::from_str(json_str).expect("should parse SSE JSON")
+        }
+
+        // Test /help
+        let help_event = send_command(&server, &token, session_id, "/help").await;
+        assert_eq!(help_event["type"], "command_result");
+        assert_eq!(help_event["command"], "/help");
+        assert!(!help_event["is_error"].as_bool().unwrap());
+        assert!(help_event["output"].as_str().unwrap().contains("help"));
+
+        // Test /model custom-model
+        let model_event = send_command(&server, &token, session_id, "/model custom-model").await;
+        assert_eq!(model_event["type"], "command_result");
+        assert_eq!(model_event["command"], "/model");
+        assert!(!model_event["is_error"].as_bool().unwrap());
+        assert_eq!(model_event["model"], "custom-model");
+
+        // Verify model was actually updated via GET /api/sessions/{id}
+        let session_detail = server
+            .get(&format!("/api/sessions/{}", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        session_detail.assert_status(StatusCode::OK);
+        let detail_json: serde_json::Value = session_detail.json();
+        assert_eq!(detail_json["model"], "custom-model");
+
+        // Test /approval auto
+        let approval_event = send_command(&server, &token, session_id, "/approval auto").await;
+        assert_eq!(approval_event["type"], "command_result");
+        assert_eq!(approval_event["command"], "/approval");
+        assert!(!approval_event["is_error"].as_bool().unwrap());
+        assert_eq!(approval_event["approval_mode"], "AutoApprove");
+
+        // Verify approval mode was actually updated
+        let session_detail2 = server
+            .get(&format!("/api/sessions/{}", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        session_detail2.assert_status(StatusCode::OK);
+        let detail_json2: serde_json::Value = session_detail2.json();
+        assert_eq!(detail_json2["approval_mode"], "AutoApprove");
+
+        // Test /status
+        let status_event = send_command(&server, &token, session_id, "/status").await;
+        assert_eq!(status_event["type"], "command_result");
+        assert_eq!(status_event["command"], "/status");
+        assert!(!status_event["is_error"].as_bool().unwrap());
+        assert!(status_event["output"].as_str().unwrap().contains("Model"));
+
+        // Test /unknown
+        let unknown_event = send_command(&server, &token, session_id, "/unknown").await;
+        assert_eq!(unknown_event["type"], "command_result");
+        assert_eq!(unknown_event["command"], "/unknown");
+        assert!(unknown_event["is_error"].as_bool().unwrap());
+        assert!(unknown_event["output"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown"));
+
+        // Test /clear
+        let clear_event = send_command(&server, &token, session_id, "/clear").await;
+        assert_eq!(clear_event["type"], "command_result");
+        assert_eq!(clear_event["command"], "/clear");
+        assert!(!clear_event["is_error"].as_bool().unwrap());
+        assert!(clear_event["cleared"].as_bool().unwrap());
+
+        // Verify messages were cleared
+        let session_detail3 = server
+            .get(&format!("/api/sessions/{}", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        session_detail3.assert_status(StatusCode::OK);
+        let detail_json3: serde_json::Value = session_detail3.json();
+        assert!(detail_json3["messages"].as_array().unwrap().is_empty());
+
+        // Verify MockWebBackend was NEVER called (LLM was not invoked)
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
     }
 }

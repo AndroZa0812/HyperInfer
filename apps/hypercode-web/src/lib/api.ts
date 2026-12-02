@@ -1,4 +1,5 @@
 import type {
+	CommandsResponse,
 	GitDiffResponse,
 	RedactedConfigView,
 	SessionDetail,
@@ -43,6 +44,8 @@ export const webApi = {
 		}),
 
 	getInfo: () => fetchJson<WebInfo>('/api/info'),
+
+	getCommands: () => fetchJson<CommandsResponse>('/api/commands'),
 
 	listSessions: () => fetchJson<SessionSummary[]>('/api/sessions'),
 

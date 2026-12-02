@@ -4,6 +4,7 @@ use crate::a2a::A2aServer;
 use crate::agent::{
     Agent, AgentConfig, AgentError, AgentEvent, ApprovalHandler, ApprovalMode, EventSink,
 };
+use crate::commands::{execute_repl_command, parse_repl_command, ReplCommand};
 use crate::config::{
     build_client_from_effective, resolve_effective_config, CliConfigOverrides, ConfigStore,
 };
@@ -339,110 +340,6 @@ REPL COMMANDS:
     }
 }
 
-/// Interactive REPL slash commands.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReplCommand {
-    Help,
-    Compact,
-    Tokens,
-    Reset,
-    Quit,
-    Model {
-        role: Option<String>,
-        model: Option<String>,
-        index: Option<usize>,
-    },
-    Config(ConfigCommand),
-}
-
-impl ReplCommand {
-    /// Parse a user input line if it starts with `/`.
-    pub fn parse(input: &str) -> Option<Result<Self, String>> {
-        let trimmed = input.trim();
-        if !trimmed.starts_with('/') {
-            return None;
-        }
-        let cmd = trimmed.split_whitespace().next().unwrap_or("");
-        match cmd {
-            "/help" | "/h" | "/?" => Some(Ok(Self::Help)),
-            "/compact" => Some(Ok(Self::Compact)),
-            "/tokens" | "/status" => Some(Ok(Self::Tokens)),
-            "/reset" | "/clear" => Some(Ok(Self::Reset)),
-            "/quit" | "/exit" | "/q" => Some(Ok(Self::Quit)),
-            "/model" => {
-                let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                if parts.len() == 1 {
-                    Some(Ok(Self::Model {
-                        role: None,
-                        model: None,
-                        index: None,
-                    }))
-                } else if parts.len() == 2 {
-                    let arg = parts[1];
-                    if let Ok(n) = arg.parse::<usize>() {
-                        Some(Ok(Self::Model {
-                            role: None,
-                            model: None,
-                            index: Some(n),
-                        }))
-                    } else {
-                        Some(Ok(Self::Model {
-                            role: None,
-                            model: Some(arg.to_string()),
-                            index: None,
-                        }))
-                    }
-                } else if parts.len() == 3 {
-                    Some(Ok(Self::Model {
-                        role: Some(parts[1].to_string()),
-                        model: Some(parts[2].to_string()),
-                        index: None,
-                    }))
-                } else {
-                    Some(Err("Usage: /model [role] [name]".to_string()))
-                }
-            }
-            "/config" => {
-                let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                match parts.get(1) {
-                    None | Some(&"list") => Some(Ok(Self::Config(ConfigCommand::List))),
-                    Some(&"set") => {
-                        let key = match parts.get(2) {
-                            Some(k) => k.to_string(),
-                            None => return Some(Err("Missing key for '/config set'".to_string())),
-                        };
-                        let value = match parts.get(3) {
-                            Some(v) => v.to_string(),
-                            None => {
-                                return Some(Err("Missing value for '/config set'".to_string()))
-                            }
-                        };
-                        Some(Ok(Self::Config(ConfigCommand::Set { key, value })))
-                    }
-                    Some(&"unset") => {
-                        let key = match parts.get(2) {
-                            Some(k) => k.to_string(),
-                            None => {
-                                return Some(Err("Missing key for '/config unset'".to_string()))
-                            }
-                        };
-                        Some(Ok(Self::Config(ConfigCommand::Unset { key })))
-                    }
-                    Some(&"path") => Some(Ok(Self::Config(ConfigCommand::Path))),
-                    Some(other) => Some(Err(format!(
-                        "Unknown config subcommand '{}'. Use: list, set, unset, path",
-                        other
-                    ))),
-                }
-            }
-            other => Some(Err(format!(
-                "Unknown slash command '{}'. Type /help for available commands.",
-                other
-            ))),
-        }
-    }
-}
-
 const MAX_DIFF_PREVIEW_LINES: usize = 30;
 
 /// Format a human-readable preview of a tool call (including a unified diff for `edit_file`).
@@ -772,21 +669,8 @@ async fn process_repl_input(
     model_cache: &crate::models::ModelDiscoveryCache,
     last_discovered: &mut Vec<crate::models::DiscoveredModelInfo>,
 ) -> bool {
-    if let Some(cmd_res) = ReplCommand::parse(trimmed) {
+    if let Some(cmd_res) = parse_repl_command(trimmed) {
         match cmd_res {
-            Ok(ReplCommand::Help) => {
-                let help = "Available commands:\n  \
-                     /model     Show or switch Architect, Editor, and Compaction models\n  \
-                     /compact   Summarize older conversation turns\n  \
-                     /tokens    Show message count, token/cost breakdown, and config\n  \
-                     /config    Manage configuration (list, set, unset, path)\n  \
-                     /reset     Clear conversation history\n  \
-                     /quit      Exit HyperCode";
-                println!("{}", help);
-                if let Some(vp) = viewport {
-                    vp.push_transcript(help);
-                }
-            }
             Ok(ReplCommand::Model {
                 role,
                 model: target,
@@ -915,100 +799,23 @@ async fn process_repl_input(
                     vp.push_transcript(msg);
                 }
             }
-            Ok(ReplCommand::Config(cmd)) => {
-                let store = ConfigStore::default_location()
-                    .unwrap_or_else(|_| ConfigStore::new(PathBuf::from(".")));
-                match run_config_command(&store, &cmd) {
-                    Ok(out) => {
-                        println!("{}", out);
-                        if let Some(vp) = viewport {
-                            vp.push_transcript(out);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("\x1b[31m{}\x1b[0m", e);
-                        if let Some(vp) = viewport {
-                            vp.push_transcript(e);
-                        }
-                    }
-                }
-            }
-            Ok(ReplCommand::Compact) => match agent.compact().await {
-                Ok(true) => {
-                    let msg = format!(
-                        "Compaction complete (~{} tokens remaining).",
-                        agent.estimated_tokens()
-                    );
-                    println!("{}", msg);
-                    if let Some(vp) = viewport {
-                        vp.push_transcript(msg);
-                    }
-                }
-                Ok(false) => {
-                    let msg = "History is already compact; nothing to summarize.";
-                    println!("{}", msg);
-                    if let Some(vp) = viewport {
-                        vp.push_transcript(msg);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("\x1b[31mCompaction failed:\x1b[0m {}", e);
-                    if let Some(vp) = viewport {
-                        vp.push_transcript(format!("Compaction failed: {}", e));
-                    }
-                }
-            },
-            Ok(ReplCommand::Tokens) => {
-                let active_model = agent.model().to_string();
-                let ta = agent.token_accounting();
-                let fs = agent.filter_stats();
-                let ctx_pct = ta.context_utilization_pct(&active_model, agent.history());
-                let cost = ta.total_cost_usd(&active_model);
-                let mut summary = format!(
-                    "Messages: {} | Estimated tokens: ~{} | Model: {} | Sandbox: {}\n\
-                     Input: {} | Output: {} | Cache read: {} | Cache write: {}\n\
-                     Context: {:.1}% used | Est. cost: ${:.4}",
-                    agent.history().len(),
-                    agent.estimated_tokens(),
-                    active_model,
-                    sandbox_label,
-                    ta.input_tokens,
-                    ta.output_tokens,
-                    ta.cache_read_tokens,
-                    ta.cache_creation_tokens,
-                    ctx_pct,
-                    cost,
-                );
-                if ta.per_model.len() > 1 {
-                    summary.push_str("\nPer-model breakdown:");
-                    for (m, u) in &ta.per_model {
-                        let m_cost = crate::context::TokenAccounting::model_cost_usd(m, u);
-                        summary.push_str(&format!(
-                            "\n  - {}: {} req(s), {} in / {} out (${:.4})",
-                            m, u.requests, u.input_tokens, u.output_tokens, m_cost
-                        ));
-                    }
-                }
-                summary.push_str(&format!(
-                    "\n| Filter savings: ~{} tokens ({} cmds)",
-                    fs.total_tokens_saved, fs.commands_filtered
-                ));
-                println!("{}", summary);
-                if let Some(vp) = viewport {
-                    vp.push_transcript(summary);
-                }
-            }
-            Ok(ReplCommand::Reset) => {
-                agent.reset_history();
-                let msg = "Conversation history reset.";
+            Ok(cmd @ (ReplCommand::Reset | ReplCommand::Clear)) => {
+                let (msg, _) = execute_repl_command(agent, cmd, sandbox_label).await;
                 println!("{}", msg);
                 if let Some(vp) = viewport {
                     vp.clear_transcript();
                     vp.push_transcript(msg);
                 }
             }
-            Ok(ReplCommand::Quit) => {
-                return false;
+            Ok(cmd) => {
+                let (msg, should_exit) = execute_repl_command(agent, cmd, sandbox_label).await;
+                if should_exit {
+                    return false;
+                }
+                println!("{}", msg);
+                if let Some(vp) = viewport {
+                    vp.push_transcript(msg);
+                }
             }
             Err(msg) => {
                 eprintln!("\x1b[31m{}\x1b[0m", msg);

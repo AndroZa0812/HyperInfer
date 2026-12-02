@@ -56,6 +56,31 @@ pub enum ApprovalMode {
     ChatOnly,
 }
 
+impl ApprovalMode {
+    /// Parse an approval mode from a string (case-insensitive).
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" | "autoapprove" | "autonomous" => Some(Self::AutoApprove),
+            "smart" | "smartsandbox" | "sandbox" => Some(Self::SmartSandbox),
+            "mutations" | "approvemutations" => Some(Self::ApproveMutations),
+            "all" | "approveall" => Some(Self::ApproveAll),
+            "chat" | "chatonly" => Some(Self::ChatOnly),
+            _ => None,
+        }
+    }
+
+    /// Return the canonical string representation of this approval mode.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AutoApprove => "auto",
+            Self::SmartSandbox => "smart",
+            Self::ApproveMutations => "mutations",
+            Self::ApproveAll => "all",
+            Self::ChatOnly => "chat",
+        }
+    }
+}
+
 /// Pluggable human-in-the-loop approval gate.
 #[async_trait]
 pub trait ApprovalHandler: Send + Sync {
@@ -515,7 +540,6 @@ impl Agent {
     pub fn set_backend(&mut self, backend: Arc<dyn ChatBackend>) {
         self.backend = backend;
     }
-
     /// Return the target path if `call` is a mutating file tool targeting a protected metadata path.
     fn protected_target_path(&self, call: &ToolCall) -> Option<String> {
         if call.name != "write_file" && call.name != "edit_file" {

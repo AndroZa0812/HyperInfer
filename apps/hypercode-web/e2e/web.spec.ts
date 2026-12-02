@@ -362,4 +362,59 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		await page.getByRole('button', { name: 'Refresh models' }).click();
 		await expect(page.getByText('Interactive Agent')).toBeVisible();
 	});
+
+	test('supports interactive slash command palette and executes /help, /model, /approval, /status, and /clear', async ({
+		page
+	}) => {
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 15000 });
+
+		const composer = page.getByPlaceholder('Describe a task for HyperCode...');
+
+		// Open palette by typing /
+		await composer.click();
+		await composer.type('/', { delay: 50 });
+		await expect(page.getByTestId('slash-command-palette')).toBeVisible({ timeout: 5000 });
+		await expect(page.getByText('/help')).toBeVisible();
+		await expect(page.getByText('/model')).toBeVisible();
+		await expect(page.getByText('/approval')).toBeVisible();
+		await expect(page.getByText('/clear')).toBeVisible();
+
+		// Filter palette by typing /mo
+		await composer.press('Backspace');
+		await composer.type('mo', { delay: 50 });
+		await expect(page.getByTestId('slash-command-palette')).toBeVisible();
+		await expect(page.getByText('/model')).toBeVisible();
+
+		// Tab to select /model
+		await composer.press('Tab');
+		await expect(composer).toHaveValue('/model ');
+
+		// Execute /model mock-coder-v2
+		await composer.fill('/model mock-coder-v2');
+		await composer.press('Enter');
+		await expect(page.getByText('Primary (Architect) model switched to mock-coder-v2')).toBeVisible({ timeout: 10000 });
+		await expect(page.getByText('mock-coder-v2')).toBeVisible();
+
+		// Execute /approval auto
+		await composer.fill('/approval auto');
+		await composer.press('Enter');
+		await expect(page.getByText('Approval mode set to auto (all tools auto-approved)')).toBeVisible({ timeout: 10000 });
+		await expect(page.getByText('AutoApprove')).toBeVisible();
+
+		// Execute /status
+		await composer.fill('/status');
+		await composer.press('Enter');
+		await expect(page.getByText('mock-coder-v2')).toBeVisible({ timeout: 10000 });
+
+		// Execute /help
+		await composer.fill('/help');
+		await composer.press('Enter');
+		await expect(page.getByText('Available slash commands')).toBeVisible({ timeout: 10000 });
+
+		// Execute /clear
+		await composer.fill('/clear');
+		await composer.press('Enter');
+		await expect(page.getByText('Session history cleared')).toBeVisible({ timeout: 10000 });
+	});
 });

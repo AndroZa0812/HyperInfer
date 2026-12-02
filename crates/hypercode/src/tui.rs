@@ -6,6 +6,8 @@ use std::io::{self, IsTerminal, Write};
 use crate::line_editor::{EditorAction, LineEditor};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::commands::filter_commands;
+
 /// Terminal dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalSize {
@@ -225,6 +227,14 @@ pub struct TuiViewport {
     pub editor: LineEditor,
     pub popup_selected: Option<usize>,
     pub scroll_offset: usize,
+    /// Whether the viewport is currently in command palette mode.
+    pub command_palette_mode: bool,
+    /// Command palette prefix (what the user has typed after /).
+    pub command_palette_prefix: String,
+    /// Command palette selected index.
+    pub command_palette_selected: usize,
+    /// Command palette matches.
+    pub command_palette_matches: Vec<&'static crate::commands::SlashCommandSpec>,
 }
 
 impl TuiViewport {
@@ -241,6 +251,10 @@ impl TuiViewport {
             editor: LineEditor::new(),
             popup_selected: None,
             scroll_offset: 0,
+            command_palette_mode: false,
+            command_palette_prefix: String::new(),
+            command_palette_selected: 0,
+            command_palette_matches: Vec::new(),
         }
     }
 
@@ -305,9 +319,20 @@ impl TuiViewport {
         )
     }
 
+    fn palette_line_count(&self) -> usize {
+        if self.command_palette_mode {
+            self.command_palette_matches.len()
+        } else {
+            0
+        }
+    }
+
     fn available_transcript_rows(&self) -> usize {
         (self.size.rows as usize).saturating_sub(
-            3 + self.prompt_lines().len() + self.popup_items.len() + self.status_lines().len(),
+            3 + self.prompt_lines().len()
+                + self.popup_items.len()
+                + self.palette_line_count()
+                + self.status_lines().len(),
         )
     }
 
@@ -333,6 +358,63 @@ impl TuiViewport {
 
     pub fn scroll_down(&mut self, lines: usize) {
         self.scroll_offset = self.scroll_offset.saturating_sub(lines);
+    }
+
+    /// Enter command palette mode with the given prefix.
+    pub fn enter_command_palette(&mut self, prefix: &str) {
+        self.command_palette_mode = true;
+        self.command_palette_prefix = prefix.to_string();
+        self.command_palette_selected = 0;
+        self.command_palette_matches = filter_commands(prefix);
+    }
+
+    /// Exit command palette mode.
+    pub fn exit_command_palette(&mut self) {
+        self.command_palette_mode = false;
+        self.command_palette_prefix.clear();
+        self.command_palette_selected = 0;
+        self.command_palette_matches.clear();
+    }
+
+    /// Update command palette matches based on prefix.
+    pub fn update_command_palette(&mut self, prefix: &str) {
+        self.command_palette_prefix = prefix.to_string();
+        self.command_palette_selected = 0;
+        self.command_palette_matches = filter_commands(prefix);
+    }
+
+    /// Move command palette selection up.
+    pub fn command_palette_up(&mut self) {
+        if self.command_palette_matches.is_empty() {
+            return;
+        }
+        if self.command_palette_selected == 0 {
+            self.command_palette_selected = self.command_palette_matches.len() - 1;
+        } else {
+            self.command_palette_selected -= 1;
+        }
+    }
+
+    /// Move command palette selection down.
+    pub fn command_palette_down(&mut self) {
+        if self.command_palette_matches.is_empty() {
+            return;
+        }
+        if self.command_palette_selected == self.command_palette_matches.len() - 1 {
+            self.command_palette_selected = 0;
+        } else {
+            self.command_palette_selected += 1;
+        }
+    }
+
+    /// Get the currently selected command from the palette.
+    pub fn command_palette_selected_command(
+        &self,
+    ) -> Option<&'static crate::commands::SlashCommandSpec> {
+        if self.command_palette_matches.is_empty() {
+            return None;
+        }
+        Some(self.command_palette_matches[self.command_palette_selected])
     }
 
     /// Compute the wrapped (row, col) position of the cursor within the prompt line.
@@ -364,8 +446,11 @@ impl TuiViewport {
         let available = self.available_transcript_rows();
         let total = self.wrapped_transcript().len();
         let visible_transcript_count = total.min(available);
-        let base_row =
-            3 + visible_transcript_count + self.popup_items.len() + self.status_lines().len();
+        let base_row = 3
+            + visible_transcript_count
+            + self.popup_items.len()
+            + self.palette_line_count()
+            + self.status_lines().len();
         let (prompt_row, prompt_col) = self.cursor_row_col();
         let row =
             (base_row + prompt_row as usize).min(self.size.rows.saturating_sub(1) as usize) as u16;
@@ -401,6 +486,58 @@ impl TuiViewport {
                 return EditorAction::Redraw;
             }
             _ => {}
+        }
+
+        // Command palette navigation & selection
+        if self.command_palette_mode {
+            match key.code {
+                KeyCode::Up => {
+                    self.command_palette_up();
+                    return EditorAction::Redraw;
+                }
+                KeyCode::Down => {
+                    self.command_palette_down();
+                    return EditorAction::Redraw;
+                }
+                KeyCode::Esc => {
+                    self.exit_command_palette();
+                    return EditorAction::Redraw;
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.exit_command_palette();
+                    return EditorAction::Redraw;
+                }
+                KeyCode::Enter => {
+                    if let Some(cmd) = self.command_palette_selected_command() {
+                        let line = format!("/{}", cmd.name);
+                        self.exit_command_palette();
+                        self.editor.push_history(line.clone());
+                        self.editor.set_buffer(String::new());
+                        self.sync_from_editor();
+                        self.clear_popup();
+                        self.scroll_offset = 0;
+                        return EditorAction::Submit(line);
+                    }
+                }
+                KeyCode::Tab => {
+                    if let Some(cmd) = self.command_palette_selected_command() {
+                        let takes_args = cmd.usage.contains('[');
+                        let completed = if takes_args {
+                            format!("/{} ", cmd.name)
+                        } else {
+                            format!("/{}", cmd.name)
+                        };
+                        self.editor.set_buffer(completed);
+                        self.sync_from_editor();
+                        self.exit_command_palette();
+                        return EditorAction::Redraw;
+                    }
+                }
+                KeyCode::Char(' ') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.exit_command_palette();
+                }
+                _ => {}
+            }
         }
 
         // Popup navigation
@@ -447,8 +584,23 @@ impl TuiViewport {
         let action = self.editor.handle_key(key);
         self.sync_from_editor();
 
+        if self.command_palette_mode {
+            if !self.input_buffer.starts_with('/') || self.input_buffer.contains(' ') {
+                self.exit_command_palette();
+            } else {
+                let prefix = self.input_buffer[1..].to_string();
+                self.update_command_palette(&prefix);
+            }
+        } else if key.code == KeyCode::Char('/')
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && self.input_buffer == "/"
+        {
+            self.enter_command_palette("");
+        }
+
         match &action {
             EditorAction::Submit(_) => {
+                self.exit_command_palette();
                 self.clear_popup();
                 self.scroll_offset = 0;
             }
@@ -456,6 +608,7 @@ impl TuiViewport {
                 if key.code == KeyCode::Char('c')
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
+                self.exit_command_palette();
                 self.clear_popup();
             }
             _ => {}
@@ -491,6 +644,27 @@ impl TuiViewport {
                 out.push_str(&format!("  {}", item));
             }
             out.push('\n');
+        }
+
+        // Render command palette if active
+        if self.command_palette_mode {
+            let palette_lines: Vec<String> = self
+                .command_palette_matches
+                .iter()
+                .enumerate()
+                .map(|(i, spec)| {
+                    let marker = if i == self.command_palette_selected {
+                        "▸ "
+                    } else {
+                        "  "
+                    };
+                    format!("{}{} - {}", marker, spec.usage, spec.description)
+                })
+                .collect();
+            for line in &palette_lines {
+                out.push_str(line);
+                out.push('\n');
+            }
         }
 
         for line in &self.status_lines() {
@@ -844,5 +1018,141 @@ mod tests {
         let (row, col) = vp.cursor_row_col();
         assert_eq!(row, 0);
         assert_eq!(col, 22);
+    }
+
+    #[test]
+    fn test_command_palette_open_close() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+
+        // Open palette
+        vp.enter_command_palette("");
+        assert!(vp.command_palette_mode);
+        assert_eq!(vp.command_palette_prefix, "");
+
+        // Close palette
+        vp.exit_command_palette();
+        assert!(!vp.command_palette_mode);
+        assert_eq!(vp.command_palette_prefix, "");
+    }
+
+    #[test]
+    fn test_command_palette_filtering() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+
+        // Open and filter
+        vp.enter_command_palette("");
+        vp.update_command_palette("help");
+
+        assert_eq!(vp.command_palette_prefix, "help");
+        assert_eq!(vp.command_palette_matches.len(), 1);
+        assert_eq!(vp.command_palette_matches[0].name, "help");
+    }
+
+    #[test]
+    fn test_command_palette_navigation() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+
+        // Open palette
+        vp.enter_command_palette("");
+
+        // Navigate down
+        vp.command_palette_down();
+        assert_eq!(vp.command_palette_selected, 1);
+
+        // Navigate up
+        vp.command_palette_up();
+        assert_eq!(vp.command_palette_selected, 0);
+
+        // Wrap around at bottom
+        let max = vp.command_palette_matches.len() - 1;
+        for _ in 0..max + 1 {
+            vp.command_palette_down();
+        }
+        assert_eq!(vp.command_palette_selected, 0);
+
+        // Wrap around at top
+        vp.command_palette_up();
+        assert_eq!(vp.command_palette_selected, max);
+    }
+
+    #[test]
+    fn test_command_palette_selected_command() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+
+        // Open and filter to a single command
+        vp.enter_command_palette("");
+        vp.update_command_palette("help");
+
+        let selected = vp.command_palette_selected_command();
+        assert!(selected.is_some());
+        assert_eq!(selected.unwrap().name, "help");
+    }
+
+    #[test]
+    fn test_command_palette_exit_clears_state() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+
+        // Open, filter, then exit
+        vp.enter_command_palette("");
+        vp.update_command_palette("help");
+        vp.exit_command_palette();
+
+        assert!(!vp.command_palette_mode);
+        assert_eq!(vp.command_palette_prefix, "");
+        assert_eq!(vp.command_palette_selected, 0);
+        assert!(vp.command_palette_matches.is_empty());
+    }
+
+    #[test]
+    fn test_command_palette_prefix_update() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+
+        vp.enter_command_palette("");
+        vp.update_command_palette("h");
+        assert_eq!(vp.command_palette_prefix, "h");
+
+        vp.update_command_palette("he");
+        assert_eq!(vp.command_palette_prefix, "he");
+
+        vp.update_command_palette("hel");
+        assert_eq!(vp.command_palette_prefix, "hel");
+    }
+
+    #[test]
+    fn test_command_palette_tab_autocomplete() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.enter_command_palette("he");
+        assert!(vp.command_palette_mode);
+        assert!(vp.command_palette_matches.iter().any(|c| c.name == "help"));
+
+        // Simulate Tab autocomplete
+        if let Some(cmd) = vp.command_palette_selected_command() {
+            let takes_args = cmd.usage.contains('[');
+            vp.input_buffer = if takes_args {
+                format!("/{} ", cmd.name)
+            } else {
+                format!("/{}", cmd.name)
+            };
+            vp.cursor_chars = vp.input_buffer.chars().count();
+            vp.exit_command_palette();
+        }
+
+        assert!(!vp.command_palette_mode);
+        assert_eq!(vp.input_buffer, "/help");
+    }
+
+    #[test]
+    fn test_command_palette_space_exit() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.enter_command_palette("mo");
+        assert!(vp.command_palette_mode);
+
+        // Simulate space to exit palette and continue typing
+        vp.exit_command_palette();
+        vp.input_buffer.push(' ');
+        vp.cursor_chars += 1;
+
+        assert!(!vp.command_palette_mode);
+        assert_eq!(vp.input_buffer, " ");
     }
 }
