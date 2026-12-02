@@ -45,6 +45,7 @@ export interface SessionSummary {
 	created_at: string;
 	message_count: number;
 	running: boolean;
+	model?: string;
 }
 
 export interface SessionDetail {
@@ -56,6 +57,7 @@ export interface SessionDetail {
 	command_logs: WebToolExecution[];
 	subagents: SubagentStatusEntry[];
 	pending_approvals: PendingApprovalInfo[];
+	model?: string;
 }
 
 export interface GitFileStatus {
@@ -111,6 +113,27 @@ export interface UpdateConfigRequest {
 	local_api_key?: string;
 	gateway_api_key?: string;
 	custom_api_key?: string;
+}
+
+export interface DiscoveredModelInfo {
+	id: string;
+	provider: string;
+	display_name?: string | null;
+	context_window?: number | null;
+	max_output_tokens?: number | null;
+	source: string;
+}
+
+export interface WebModelsResponse {
+	models: DiscoveredModelInfo[];
+	warnings: string[];
+	cached: boolean;
+	active_model: string;
+}
+
+export interface SwitchModelResponse {
+	session_id: string;
+	model: string;
 }
 
 export type WebStreamEvent =

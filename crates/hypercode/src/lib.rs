@@ -4,12 +4,13 @@ pub mod a2a;
 pub mod agent;
 pub mod cli;
 pub mod config;
+pub mod models;
 
 pub use config::{
-    build_client_from_effective, mask_secret, resolve_effective_config, validate_approval_mode,
-    validate_endpoint_url, CliConfigOverrides, ConfigStore, EffectiveRuntimeConfig,
-    HyperCodeCredentials, HyperCodeSettings, PersistedConfig, ProviderSecretStatus,
-    RedactedConfigView, RedactedProviders,
+    build_client_from_effective, mask_secret, normalize_endpoint_url, resolve_effective_config,
+    validate_approval_mode, validate_endpoint_url, CliConfigOverrides, ConfigStore,
+    EffectiveRuntimeConfig, HyperCodeCredentials, HyperCodeSettings, PersistedConfig,
+    ProviderSecretStatus, RedactedConfigView, RedactedProviders,
 };
 pub mod context;
 pub mod output_filter;
@@ -38,6 +39,11 @@ pub use context::{
     model_context_profile_from_catalog, prune_old_tool_outputs, refresh_model_catalog,
     set_model_catalog, CompactionConfig, ModelContextProfile, ModelUsage, TokenAccounting,
     WorkspaceContext, INSTRUCTION_FILES,
+};
+pub use models::{
+    discover_models, discover_models_detailed, discover_models_from_config, filter_models,
+    format_discovered_models_numbered, format_model_list, handle_models_command,
+    DiscoveredModelInfo, ModelDiscoveryCache, ModelDiscoveryResponse,
 };
 pub use output_filter::{
     FilterOutcome, FilterStats, OutputFilter, OutputFilterConfig, SessionFilterSnapshot,
@@ -1976,6 +1982,7 @@ mod tests {
             ReplCommand::Model {
                 role: None,
                 model: None,
+                index: None,
             }
         );
         assert_eq!(
@@ -1983,6 +1990,7 @@ mod tests {
             ReplCommand::Model {
                 role: None,
                 model: Some("gpt-4o".to_string()),
+                index: None,
             }
         );
         assert_eq!(
@@ -1992,6 +2000,7 @@ mod tests {
             ReplCommand::Model {
                 role: Some("editor".to_string()),
                 model: Some("qwen2.5-coder".to_string()),
+                index: None,
             }
         );
         assert_eq!(
@@ -2001,6 +2010,50 @@ mod tests {
             ReplCommand::Model {
                 role: Some("compaction".to_string()),
                 model: Some("claude-haiku".to_string()),
+                index: None,
+            }
+        );
+    }
+
+    #[test]
+    fn test_cli_models_discovery_flag() {
+        let opts = CliOptions::parse_from(["models", "--provider", "local"]).unwrap();
+        assert!(opts.models);
+        assert_eq!(opts.models_provider.as_deref(), Some("local"));
+    }
+
+    #[test]
+    fn test_repl_model_list_refresh_index_commands() {
+        assert_eq!(
+            ReplCommand::parse("/model list").unwrap().unwrap(),
+            ReplCommand::Model {
+                role: None,
+                model: Some("list".to_string()),
+                index: None,
+            }
+        );
+        assert_eq!(
+            ReplCommand::parse("/model refresh").unwrap().unwrap(),
+            ReplCommand::Model {
+                role: None,
+                model: Some("refresh".to_string()),
+                index: None,
+            }
+        );
+        assert_eq!(
+            ReplCommand::parse("/model 1").unwrap().unwrap(),
+            ReplCommand::Model {
+                role: None,
+                model: None,
+                index: Some(1),
+            }
+        );
+        assert_eq!(
+            ReplCommand::parse("/model 42").unwrap().unwrap(),
+            ReplCommand::Model {
+                role: None,
+                model: None,
+                index: Some(42),
             }
         );
     }

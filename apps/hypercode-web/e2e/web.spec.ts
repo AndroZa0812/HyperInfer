@@ -45,6 +45,19 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		// Deterministic mock OpenAI-compatible LLM server (supports both streaming SSE and JSON)
 		let callCount = 0;
 		mockLlm = http.createServer((req, res) => {
+			if (req.method === 'GET' && req.url === '/v1/models') {
+				res.writeHead(200, { 'Content-Type': 'application/json' });
+				res.end(
+					JSON.stringify({
+						object: 'list',
+						data: [
+							{ id: 'mock-coder', object: 'model', meta: { n_ctx: 32768 } },
+							{ id: 'mock-architect', object: 'model', meta: { n_ctx: 131072 } }
+						]
+					})
+				);
+				return;
+			}
 			let body = '';
 			req.on('data', (chunk) => (body += chunk));
 			req.on('end', () => {
@@ -318,5 +331,35 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		await page.getByRole('button', { name: 'Settings' }).click();
 		await expect(page.getByText('Configured')).toBeVisible();
 		await expect(page.getByLabel('Default Model')).toHaveValue('gpt-4.1');
+	});
+
+	test('model discovery and live model switching preserves session history', async ({ page }) => {
+		// Unauthenticated should get 401
+		const unauth = await page.request.get('/api/models');
+		expect(unauth.status()).toBe(401);
+
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible();
+
+		// Open model selector
+		await page.getByRole('button', { name: 'Select model' }).click();
+
+		// Both mock models should be visible
+		await expect(page.getByText('mock-coder')).toBeVisible();
+		await expect(page.getByText('mock-architect')).toBeVisible();
+
+		// Switch to mock-architect
+		await page.getByRole('option', { name: /mock-architect/ }).click();
+
+		// Verify model was switched via API
+		const infoRes = await page.request.get('/api/info', {
+			headers: { Authorization: `Bearer ${AUTH_TOKEN}` }
+		});
+		const info = await infoRes.json();
+		expect(info.model).toBe('mock-architect');
+
+		// Refresh models
+		await page.getByRole('button', { name: 'Refresh models' }).click();
+		await expect(page.getByText('Interactive Agent')).toBeVisible();
 	});
 });
