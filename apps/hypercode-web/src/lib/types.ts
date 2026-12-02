@@ -69,6 +69,50 @@ export interface GitDiffResponse {
 	diff: string;
 }
 
+export interface ProviderSecretStatus {
+	configured: boolean;
+	source: 'env' | 'file' | 'none' | string;
+	masked_key: string | null;
+}
+
+export interface RedactedProviders {
+	openai: ProviderSecretStatus;
+	anthropic: ProviderSecretStatus;
+	gemini: ProviderSecretStatus;
+	antigravity: ProviderSecretStatus;
+	local: ProviderSecretStatus;
+	gateway: ProviderSecretStatus;
+	custom: ProviderSecretStatus;
+}
+
+export interface RedactedConfigView {
+	default_model: string | null;
+	editor_model: string | null;
+	compaction_model: string | null;
+	approval_mode: string;
+	local_url: string | null;
+	gateway_url: string | null;
+	custom_base_url: string | null;
+	providers: RedactedProviders;
+}
+
+export interface UpdateConfigRequest {
+	default_model?: string;
+	editor_model?: string;
+	compaction_model?: string;
+	approval_mode?: string;
+	local_url?: string;
+	gateway_url?: string;
+	custom_base_url?: string;
+	openai_api_key?: string;
+	anthropic_api_key?: string;
+	gemini_api_key?: string;
+	antigravity_api_key?: string;
+	local_api_key?: string;
+	gateway_api_key?: string;
+	custom_api_key?: string;
+}
+
 export type WebStreamEvent =
 	| { type: 'turn_started'; session_id: string; prompt: string }
 	| { type: 'step_started'; step: number }

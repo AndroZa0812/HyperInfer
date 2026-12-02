@@ -4,19 +4,29 @@ use crate::a2a::A2aServer;
 use crate::agent::{
     Agent, AgentConfig, AgentError, AgentEvent, ApprovalHandler, ApprovalMode, EventSink,
 };
+use crate::config::{
+    build_client_from_effective, resolve_effective_config, CliConfigOverrides, ConfigStore,
+};
 use crate::context::WorkspaceContext;
 use crate::output_filter::OutputFilterConfig;
 use crate::sandbox::{HostRunner, OpenShellRunner};
 use crate::tool::{ToolContext, ToolRegistry};
 use async_trait::async_trait;
 use hyperinfer_client::HyperInferClient;
-use hyperinfer_core::{Config, Provider, ToolCall};
-use hyperinfer_providers::openai::OpenAiProvider;
-use std::collections::HashMap;
+use hyperinfer_core::ToolCall;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+/// Configuration subcommand variants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigCommand {
+    List,
+    Set { key: String, value: String },
+    Unset { key: String },
+    Path,
+}
 
 /// Parsed command-line options for the `hypercode` binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +37,7 @@ pub struct CliOptions {
     pub prompt: Option<String>,
     pub workspace: PathBuf,
     pub approval_mode: ApprovalMode,
+    pub approval_mode_explicit: bool,
     pub openshell_sandbox: Option<String>,
     pub local_url: Option<String>,
     pub max_steps: usize,
@@ -37,6 +48,7 @@ pub struct CliOptions {
     pub web_no_open: bool,
     pub show_help: bool,
     pub use_rtk: bool,
+    pub config_command: Option<ConfigCommand>,
 }
 
 impl Default for CliOptions {
@@ -51,6 +63,7 @@ impl Default for CliOptions {
             prompt: None,
             workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             approval_mode: ApprovalMode::SmartSandbox,
+            approval_mode_explicit: false,
             openshell_sandbox: std::env::var("HYPERCODE_OPENSHELL_SANDBOX").ok(),
             local_url: std::env::var("HYPERCODE_LOCAL_URL").ok(),
             max_steps: 50,
@@ -61,6 +74,7 @@ impl Default for CliOptions {
             web_no_open: false,
             show_help: false,
             use_rtk,
+            config_command: None,
         }
     }
 }
@@ -125,6 +139,7 @@ impl CliOptions {
                             return Err(msg);
                         }
                     };
+                    opts.approval_mode_explicit = true;
                 }
                 "--openshell" => {
                     opts.openshell_sandbox = Some(
@@ -185,6 +200,39 @@ impl CliOptions {
                 other if other.starts_with('-') => {
                     return Err(format!("Unknown flag: '{}'. Use --help for usage.", other));
                 }
+                "config" if opts.prompt.is_none() && opts.config_command.is_none() => {
+                    // Parse config subcommand
+                    let sub = iter.next();
+                    match sub.as_deref() {
+                        None | Some("list") => {
+                            opts.config_command = Some(ConfigCommand::List);
+                        }
+                        Some("set") => {
+                            let key = iter
+                                .next()
+                                .ok_or_else(|| "Missing key for 'config set'".to_string())?;
+                            let value = iter
+                                .next()
+                                .ok_or_else(|| "Missing value for 'config set'".to_string())?;
+                            opts.config_command = Some(ConfigCommand::Set { key, value });
+                        }
+                        Some("unset") => {
+                            let key = iter
+                                .next()
+                                .ok_or_else(|| "Missing key for 'config unset'".to_string())?;
+                            opts.config_command = Some(ConfigCommand::Unset { key });
+                        }
+                        Some("path") => {
+                            opts.config_command = Some(ConfigCommand::Path);
+                        }
+                        Some(other) => {
+                            return Err(format!(
+                                "Unknown config subcommand '{}'. Use: list, set, unset, path",
+                                other
+                            ));
+                        }
+                    }
+                }
                 positional => {
                     // Treat trailing positional argument as single-shot prompt if `-p` wasn't set
                     if opts.prompt.is_none() {
@@ -206,6 +254,7 @@ HyperCode — Provider-agnostic coding agent harness built on HyperInfer
 
 USAGE:
     hypercode [OPTIONS] [PROMPT]
+    hypercode config list|set|unset|path
 
 OPTIONS:
     -m, --model <MODEL>          Architect model name (e.g., gpt-4o, claude-3-5-sonnet-20241022,
@@ -220,6 +269,12 @@ OPTIONS:
         --a2a-stdio              Start an A2A JSON-RPC 2.0 server over stdin/stdout
         --use-rtk                Wrap bash commands with rtk (requires rtk on PATH)
     -h, --help                   Show this help message
+
+CONFIG SUBCOMMANDS:
+    hypercode config list        List all settings and provider keys (redacted)
+    hypercode config set <key> <value>   Set a config value
+    hypercode config unset <key>         Remove a config value
+    hypercode config path          Show config file paths
 
 ENVIRONMENT VARIABLES:
     OPENAI_API_KEY               API key for OpenAI models (gpt-*)
@@ -239,6 +294,7 @@ REPL COMMANDS:
     /model <name>                Set the architect model
     /model editor <name>         Set the editor model
     /model compaction <name>     Set the compaction model
+    /config list|set|unset|path  Manage configuration
     /reset                       Clear conversation history (keeps system prompt)
     /help                        Show available REPL slash commands
     /quit, /exit                 Exit HyperCode"
@@ -257,6 +313,7 @@ pub enum ReplCommand {
         role: Option<String>,
         model: Option<String>,
     },
+    Config(ConfigCommand),
 }
 
 impl ReplCommand {
@@ -292,6 +349,39 @@ impl ReplCommand {
                     }))
                 } else {
                     Some(Err("Usage: /model [role] [name]".to_string()))
+                }
+            }
+            "/config" => {
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                match parts.get(1) {
+                    None | Some(&"list") => Some(Ok(Self::Config(ConfigCommand::List))),
+                    Some(&"set") => {
+                        let key = match parts.get(2) {
+                            Some(k) => k.to_string(),
+                            None => return Some(Err("Missing key for '/config set'".to_string())),
+                        };
+                        let value = match parts.get(3) {
+                            Some(v) => v.to_string(),
+                            None => {
+                                return Some(Err("Missing value for '/config set'".to_string()))
+                            }
+                        };
+                        Some(Ok(Self::Config(ConfigCommand::Set { key, value })))
+                    }
+                    Some(&"unset") => {
+                        let key = match parts.get(2) {
+                            Some(k) => k.to_string(),
+                            None => {
+                                return Some(Err("Missing key for '/config unset'".to_string()))
+                            }
+                        };
+                        Some(Ok(Self::Config(ConfigCommand::Unset { key })))
+                    }
+                    Some(&"path") => Some(Ok(Self::Config(ConfigCommand::Path))),
+                    Some(other) => Some(Err(format!(
+                        "Unknown config subcommand '{}'. Use: list, set, unset, path",
+                        other
+                    ))),
                 }
             }
             other => Some(Err(format!(
@@ -523,85 +613,99 @@ impl ApprovalHandler for TerminalApprovalHandler {
     }
 }
 
+/// Format a redacted config view for display (never shows raw secrets).
+pub fn format_redacted_config(view: &crate::config::RedactedConfigView) -> String {
+    let mut out = String::new();
+    out.push_str("Settings:\n");
+    out.push_str(&format!("  default_model = {:?}\n", view.default_model));
+    out.push_str(&format!("  editor_model = {:?}\n", view.editor_model));
+    out.push_str(&format!(
+        "  compaction_model = {:?}\n",
+        view.compaction_model
+    ));
+    out.push_str(&format!("  approval_mode = {}\n", view.approval_mode));
+    out.push_str(&format!("  local_url = {:?}\n", view.local_url));
+    out.push_str(&format!("  gateway_url = {:?}\n", view.gateway_url));
+    out.push_str(&format!("  custom_base_url = {:?}\n", view.custom_base_url));
+    out.push_str("\nProviders:\n");
+    let providers = [
+        ("openai", &view.providers.openai),
+        ("anthropic", &view.providers.anthropic),
+        ("gemini", &view.providers.gemini),
+        ("antigravity", &view.providers.antigravity),
+        ("local", &view.providers.local),
+        ("gateway", &view.providers.gateway),
+        ("custom", &view.providers.custom),
+    ];
+    for (name, info) in &providers {
+        if info.configured {
+            let key_display = if info.masked_key.is_some() {
+                "[redacted]"
+            } else {
+                "(none)"
+            };
+            out.push_str(&format!(
+                "  {} = configured (source: {}, key: {})\n",
+                name, info.source, key_display
+            ));
+        } else {
+            out.push_str(&format!("  {} = not configured\n", name));
+        }
+    }
+    out
+}
+
+/// Execute a config subcommand and return the output string.
+pub fn run_config_command(store: &ConfigStore, cmd: &ConfigCommand) -> Result<String, String> {
+    match cmd {
+        ConfigCommand::List => {
+            let view = store.redacted_view()?;
+            Ok(format_redacted_config(&view))
+        }
+        ConfigCommand::Set { key, value } => {
+            store.set_key(key, value)?;
+            if ConfigStore::is_secret_key(key) {
+                Ok(format!("Set {} = [redacted]", key))
+            } else {
+                Ok(format!("Set {} = {}", key, value))
+            }
+        }
+        ConfigCommand::Unset { key } => {
+            store.unset_key(key)?;
+            Ok(format!("Unset {}", key))
+        }
+        ConfigCommand::Path => Ok(format!(
+            "Settings: {}\nCredentials: {}",
+            store.config_path().display(),
+            store.credentials_path().display()
+        )),
+    }
+}
+
 /// Build a standalone `HyperInferClient` and select the default model from environment variables
 /// and `CliOptions`.
 pub async fn build_client_and_model(
     opts: &CliOptions,
 ) -> Result<(Arc<HyperInferClient>, String), String> {
-    let mut api_keys = HashMap::new();
-    let mut detected_model: Option<String> = None;
-    let mut default_provider: Option<Provider> = None;
+    let store =
+        ConfigStore::default_location().unwrap_or_else(|_| ConfigStore::new(PathBuf::from(".")));
+    let persisted = store.load().unwrap_or_default();
 
-    if let Ok(key) = std::env::var("ANTIGRAVITY_API_KEY") {
-        if !key.is_empty() {
-            api_keys.insert("antigravity".to_string(), key);
-            detected_model.get_or_insert_with(|| "antigravity/gemini-2.5-pro".to_string());
-            default_provider.get_or_insert(Provider::Antigravity);
-        }
-    }
-    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-        if !key.is_empty() {
-            api_keys.insert("anthropic".to_string(), key);
-            detected_model.get_or_insert_with(|| "claude-3-5-sonnet-20241022".to_string());
-            default_provider.get_or_insert(Provider::Anthropic);
-        }
-    }
-    if let Ok(key) = std::env::var("OPENAI_API_KEY") {
-        if !key.is_empty() {
-            api_keys.insert("openai".to_string(), key);
-            detected_model.get_or_insert_with(|| "gpt-4o".to_string());
-            default_provider.get_or_insert(Provider::OpenAI);
-        }
-    }
-    if let Ok(key) = std::env::var("GEMINI_API_KEY") {
-        if !key.is_empty() {
-            api_keys.insert("gemini".to_string(), key);
-            detected_model.get_or_insert_with(|| "gemini-2.5-pro".to_string());
-            default_provider.get_or_insert(Provider::Gemini);
-        }
-    }
-
-    if opts.local_url.is_some() {
-        let local_key =
-            std::env::var("HYPERCODE_LOCAL_API_KEY").unwrap_or_else(|_| "local".to_string());
-        api_keys.insert("other".to_string(), local_key);
-        detected_model = Some("qwen2.5-coder:latest".to_string());
-        default_provider = Some(Provider::Other);
-    }
-
-    if api_keys.is_empty() {
-        return Err(
-            "No LLM provider configured. Set one of OPENAI_API_KEY, ANTHROPIC_API_KEY, \
-             GEMINI_API_KEY, ANTIGRAVITY_API_KEY, or pass --local-url <URL>."
-                .to_string(),
-        );
-    }
-
-    let model = opts
-        .model
-        .clone()
-        .or(detected_model)
-        .unwrap_or_else(|| "gpt-4o".to_string());
-
-    let config = Config {
-        api_keys,
-        routing_rules: Vec::new(),
-        quotas: HashMap::new(),
-        model_aliases: HashMap::new(),
-        default_provider,
+    let cli_overrides = CliConfigOverrides {
+        model: opts.model.clone(),
+        editor_model: opts.editor_model.clone(),
+        compaction_model: opts.compaction_model.clone(),
+        approval_mode: if opts.approval_mode_explicit {
+            Some(opts.approval_mode)
+        } else {
+            None
+        },
+        local_url: opts.local_url.clone(),
     };
 
-    let client = HyperInferClient::new_local(config)
-        .await
-        .map_err(|e| format!("Failed to initialize HyperInferClient: {}", e))?;
+    let eff = resolve_effective_config(&persisted, &cli_overrides, |key| std::env::var(key).ok())?;
 
-    if let Some(ref local_url) = opts.local_url {
-        let local_provider = OpenAiProvider::with_name_and_base_url("other", local_url)
-            .map_err(|e| format!("Failed to configure local provider '{}': {}", local_url, e))?;
-        client.register_provider(local_provider).await;
-    }
-
-    Ok((Arc::new(client), model))
+    build_client_from_effective(&eff).await
 }
 
 /// Process a single REPL input line (slash commands or agent turn).
@@ -620,6 +724,7 @@ async fn process_repl_input(
                      /model     Show or switch Architect, Editor, and Compaction models\n  \
                      /compact   Summarize older conversation turns\n  \
                      /tokens    Show message count, token/cost breakdown, and config\n  \
+                     /config    Manage configuration (list, set, unset, path)\n  \
                      /reset     Clear conversation history\n  \
                      /quit      Exit HyperCode";
                 println!("{}", help);
@@ -686,6 +791,24 @@ async fn process_repl_input(
                 println!("{}", msg);
                 if let Some(vp) = viewport {
                     vp.push_transcript(msg);
+                }
+            }
+            Ok(ReplCommand::Config(cmd)) => {
+                let store = ConfigStore::default_location()
+                    .unwrap_or_else(|_| ConfigStore::new(PathBuf::from(".")));
+                match run_config_command(&store, &cmd) {
+                    Ok(out) => {
+                        println!("{}", out);
+                        if let Some(vp) = viewport {
+                            vp.push_transcript(out);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("\x1b[31m{}\x1b[0m", e);
+                        if let Some(vp) = viewport {
+                            vp.push_transcript(e);
+                        }
+                    }
                 }
             }
             Ok(ReplCommand::Compact) => match agent.compact().await {
@@ -827,6 +950,33 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         return Ok(());
     }
 
+    // Handle config subcommand before building any LLM client
+    if let Some(ref cmd) = opts.config_command {
+        let store = ConfigStore::default_location()?;
+        let out = run_config_command(&store, cmd)?;
+        println!("{}", out);
+        return Ok(());
+    }
+
+    // Load persisted config and resolve effective runtime config
+    let store =
+        ConfigStore::default_location().unwrap_or_else(|_| ConfigStore::new(PathBuf::from(".")));
+    let persisted = store.load().unwrap_or_default();
+
+    let cli_overrides = CliConfigOverrides {
+        model: opts.model.clone(),
+        editor_model: opts.editor_model.clone(),
+        compaction_model: opts.compaction_model.clone(),
+        approval_mode: if opts.approval_mode_explicit {
+            Some(opts.approval_mode)
+        } else {
+            None
+        },
+        local_url: opts.local_url.clone(),
+    };
+
+    let eff = resolve_effective_config(&persisted, &cli_overrides, |key| std::env::var(key).ok())?;
+
     let (client, model) = build_client_and_model(&opts).await?;
     let ws_context = WorkspaceContext::discover(&opts.workspace);
 
@@ -845,10 +995,10 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
 
     let agent_config = AgentConfig {
         model: model.clone(),
-        editor_model: opts.editor_model.clone(),
-        compaction_model: opts.compaction_model.clone(),
+        editor_model: eff.editor_model.clone(),
+        compaction_model: eff.compaction_model.clone(),
         max_steps: opts.max_steps,
-        approval_mode: opts.approval_mode,
+        approval_mode: eff.approval_mode,
         ..Default::default()
     };
 
@@ -1025,4 +1175,141 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ProviderSecretStatus, RedactedProviders};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn make_test_store() -> (ConfigStore, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "hypercode_cli_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        (ConfigStore::new(dir.clone()), dir)
+    }
+
+    fn make_redacted_view(masked: Option<String>) -> crate::config::RedactedConfigView {
+        crate::config::RedactedConfigView {
+            default_model: "gpt-4".to_string(),
+            editor_model: None,
+            compaction_model: None,
+            approval_mode: "auto".to_string(),
+            local_url: "http://localhost:8080".to_string(),
+            gateway_url: "https://gateway.example.com".to_string(),
+            custom_base_url: None,
+            providers: RedactedProviders {
+                openai: ProviderSecretStatus {
+                    configured: true,
+                    source: "file".to_string(),
+                    masked_key: masked,
+                },
+                anthropic: ProviderSecretStatus {
+                    configured: false,
+                    source: "none".to_string(),
+                    masked_key: None,
+                },
+                gemini: ProviderSecretStatus {
+                    configured: false,
+                    source: "none".to_string(),
+                    masked_key: None,
+                },
+                antigravity: ProviderSecretStatus {
+                    configured: false,
+                    source: "none".to_string(),
+                    masked_key: None,
+                },
+                local: ProviderSecretStatus {
+                    configured: false,
+                    source: "none".to_string(),
+                    masked_key: None,
+                },
+                gateway: ProviderSecretStatus {
+                    configured: false,
+                    source: "none".to_string(),
+                    masked_key: None,
+                },
+                custom: ProviderSecretStatus {
+                    configured: false,
+                    source: "none".to_string(),
+                    masked_key: None,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn test_format_redacted_config_with_masked_key() {
+        let view = make_redacted_view(Some("sk-abc...defg".to_string()));
+        let output = format_redacted_config(&view);
+        assert!(output.contains("[redacted]"));
+        assert!(!output.contains("sk-abc"));
+        assert!(!output.contains("defg"));
+        assert!(!output.contains("sk-abc...defg"));
+    }
+
+    #[test]
+    fn test_format_redacted_config_without_masked_key() {
+        let view = make_redacted_view(None);
+        let output = format_redacted_config(&view);
+        assert!(output.contains("(none)"));
+    }
+
+    #[test]
+    fn test_run_config_command_set_secret_key() {
+        let (store, dir) = make_test_store();
+        let result = run_config_command(
+            &store,
+            &ConfigCommand::Set {
+                key: "openai_api_key".to_string(),
+                value: "sk-secret-12345".to_string(),
+            },
+        );
+        fs::remove_dir_all(&dir).ok();
+        let output = result.unwrap();
+        assert_eq!(output, "Set openai_api_key = [redacted]");
+        assert!(!output.contains("sk-secret"));
+        assert!(!output.contains("12345"));
+    }
+
+    #[test]
+    fn test_run_config_command_set_non_secret_key() {
+        let (store, dir) = make_test_store();
+        let result = run_config_command(
+            &store,
+            &ConfigCommand::Set {
+                key: "default_model".to_string(),
+                value: "gpt-4-turbo".to_string(),
+            },
+        );
+        fs::remove_dir_all(&dir).ok();
+        let output = result.unwrap();
+        assert_eq!(output, "Set default_model = gpt-4-turbo");
+    }
+
+    #[test]
+    fn test_run_config_command_list_after_set_secret() {
+        let (store, dir) = make_test_store();
+        run_config_command(
+            &store,
+            &ConfigCommand::Set {
+                key: "openai_api_key".to_string(),
+                value: "sk-list-test-999".to_string(),
+            },
+        )
+        .unwrap();
+        let result = run_config_command(&store, &ConfigCommand::List);
+        fs::remove_dir_all(&dir).ok();
+        let output = result.unwrap();
+        assert!(output.contains("[redacted]"));
+        assert!(!output.contains("sk-list-test"));
+        assert!(!output.contains("999"));
+    }
 }

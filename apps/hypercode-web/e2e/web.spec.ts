@@ -4,6 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 
 const WEB_PORT = 3219;
 const MOCK_LLM_PORT = 3229;
@@ -27,11 +28,14 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 	let mockLlm: http.Server;
 	let daemon: ChildProcess;
 	let tmpDir: string;
+	let configDir: string;
 
 	test.beforeAll(async () => {
 		test.setTimeout(120_000);
 		// Create temporary git workspace for live diff verification
 		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hypercode-web-e2e-'));
+		configDir = path.join(tmpDir, 'config');
+		fs.mkdirSync(configDir, { recursive: true });
 		fs.writeFileSync(path.join(tmpDir, 'notes.txt'), 'initial line\n');
 		execSync('git init && git add notes.txt && git -c user.name=E2E -c user.email=e2e@test commit -m init', {
 			cwd: tmpDir,
@@ -206,7 +210,8 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 			],
 			{
 				cwd: tmpDir,
-				stdio: 'pipe'
+				stdio: 'pipe',
+				env: { ...process.env, HYPERCODE_CONFIG_DIR: configDir }
 			}
 		);
 		daemon.stderr?.on('data', (d) => process.stderr.write(d));
@@ -217,6 +222,9 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 	test.afterAll(async () => {
 		daemon?.kill('SIGTERM');
 		await new Promise<void>((resolve) => mockLlm?.close(() => resolve()));
+		if (configDir) {
+			fs.rmSync(configDir, { recursive: true, force: true });
+		}
 		if (tmpDir) {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
@@ -259,5 +267,56 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		// Subagents tab renders cleanly
 		await page.getByRole('button', { name: /Subagents \(/ }).click();
 		await expect(page.getByText('No subagents spawned in this session.')).toBeVisible();
+	});
+
+	test('settings modal: update config, verify persistence and redaction', async ({ page }) => {
+		// Unauthenticated config access is rejected
+		const unauth = await page.request.get('/api/config');
+		expect(unauth.status()).toBe(401);
+
+		// Open UI with token
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible();
+
+		// Open Settings modal
+		await page.getByRole('button', { name: 'Settings' }).click();
+		await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
+		await page.waitForTimeout(500); // Wait for modal to fully render
+
+		// Set OpenAI API key
+		const testKey = 'sk-test-' + crypto.randomBytes(16).toString('hex');
+		const openaiInput = page.locator('input[type="password"]').first();
+		await openaiInput.click();
+		await openaiInput.fill(testKey);
+		await page.waitForTimeout(200); // Wait for binding to update
+
+		// Set Default Model
+		await page.getByLabel('Default Model').fill('gpt-4.1');
+
+		// Set Approval Mode to Auto (custom combobox)
+		await page.getByLabel('Approval Mode').click();
+		await page.getByRole('option', { name: 'Auto-approve' }).click();
+
+		// Save
+		await page.getByRole('button', { name: 'Save' }).click();
+		await expect(page.getByText('Settings saved successfully.')).toBeVisible();
+
+		// Verify config was persisted and key is redacted
+		const configRes = await page.request.get('/api/config', {
+			headers: { Authorization: `Bearer ${AUTH_TOKEN}` }
+		});
+		expect(configRes.status()).toBe(200);
+		const config = await configRes.json();
+		expect(config.providers.openai.configured).toBe(true);
+		expect(config.default_model).toBe('gpt-4.1');
+		expect(config.approval_mode).toBe('auto');
+		// Raw key should not appear in response
+		expect(JSON.stringify(config)).not.toContain(testKey);
+
+		// Close and reopen Settings to verify persistence
+		await page.getByRole('button', { name: 'Cancel' }).click();
+		await page.getByRole('button', { name: 'Settings' }).click();
+		await expect(page.getByText('Configured')).toBeVisible();
+		await expect(page.getByLabel('Default Model')).toHaveValue('gpt-4.1');
 	});
 });

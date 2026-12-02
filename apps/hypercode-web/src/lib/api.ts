@@ -1,7 +1,9 @@
 import type {
 	GitDiffResponse,
+	RedactedConfigView,
 	SessionDetail,
 	SessionSummary,
+	UpdateConfigRequest,
 	WebInfo,
 	WebStreamEvent
 } from './types';
@@ -57,6 +59,12 @@ export const webApi = {
 		),
 
 	getGitDiff: () => fetchJson<GitDiffResponse>('/api/git/diff'),
+	getConfig: () => fetchJson<RedactedConfigView>('/api/config'),
+	updateConfig: (payload: UpdateConfigRequest) =>
+		fetchJson<RedactedConfigView>('/api/config', {
+			method: 'PUT',
+			body: JSON.stringify(payload)
+		}),
 
 	async streamMessage(
 		sessionId: string,

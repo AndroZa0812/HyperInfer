@@ -1,10 +1,12 @@
-<script lang="ts" generics="T extends string = string">
+<script module lang="ts">
 	export interface SelectOption<V extends string = string> {
 		value: V;
 		label: string;
 		disabled?: boolean;
 	}
+</script>
 
+<script lang="ts" generics="T extends string = string">
 	interface Props {
 		options: SelectOption<T>[];
 		value?: T;

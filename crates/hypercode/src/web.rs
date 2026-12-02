@@ -10,6 +10,11 @@ use crate::agent::{
     RejectAllHandler,
 };
 use crate::cli::format_tool_call_preview;
+use crate::config::{
+    approval_mode_to_str, build_client_from_effective, resolve_effective_config,
+    validate_approval_mode, validate_endpoint_url, CliConfigOverrides, ConfigStore,
+    PersistedConfig,
+};
 use crate::context::WorkspaceContext;
 use crate::tool::{ToolContext, ToolRegistry};
 use async_trait::async_trait;
@@ -22,7 +27,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use futures::stream::Stream;
-use hyperinfer_core::ToolCall;
+use hyperinfer_core::{ChatRequest, ChatResponse, HyperInferError, ToolCall};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -33,6 +38,24 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const AUTH_COOKIE_NAME: &str = "hypercode_web_token";
+
+/// Backend that returns an error when no provider is configured.
+struct UnconfiguredBackend {
+    message: String,
+}
+
+#[async_trait]
+impl ChatBackend for UnconfiguredBackend {
+    async fn chat(
+        &self,
+        _key: &str,
+        _request: ChatRequest,
+    ) -> Result<ChatResponse, HyperInferError> {
+        Err(HyperInferError::Config(std::io::Error::other(
+            self.message.clone(),
+        )))
+    }
+}
 
 /// Configuration for [`WebServer`].
 #[derive(Debug, Clone)]
@@ -246,6 +269,24 @@ struct ResolveApprovalRequest {
     approved: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateConfigRequest {
+    pub default_model: Option<String>,
+    pub editor_model: Option<String>,
+    pub compaction_model: Option<String>,
+    pub approval_mode: Option<String>,
+    pub local_url: Option<String>,
+    pub gateway_url: Option<String>,
+    pub custom_base_url: Option<String>,
+    pub openai_api_key: Option<String>,
+    pub anthropic_api_key: Option<String>,
+    pub gemini_api_key: Option<String>,
+    pub antigravity_api_key: Option<String>,
+    pub local_api_key: Option<String>,
+    pub gateway_api_key: Option<String>,
+    pub custom_api_key: Option<String>,
+}
+
 // ── Internal Session & Approval State ────────────────────────────────────────
 
 struct WebSession {
@@ -268,13 +309,14 @@ struct PendingApproval {
 struct WebState {
     auth_token: String,
     sandbox_label: String,
-    agent_config: AgentConfig,
-    backend: Arc<dyn ChatBackend>,
+    agent_config: RwLock<AgentConfig>,
+    backend: RwLock<Arc<dyn ChatBackend>>,
     tools: ToolRegistry,
     tool_ctx: ToolContext,
     workspace_ctx: WorkspaceContext,
     sessions: RwLock<HashMap<String, Arc<Mutex<WebSession>>>>,
     approvals: RwLock<HashMap<String, PendingApproval>>,
+    config_store: ConfigStore,
 }
 
 /// Interactive `hypercode web` local HTTP + SSE server.
@@ -296,19 +338,30 @@ impl WebServer {
         } else {
             config.auth_token
         };
+        let config_store = ConfigStore::default_location()
+            .unwrap_or_else(|_| ConfigStore::new(workspace_ctx.workspace_root.join(".hypercode")));
         Self {
             state: Arc::new(WebState {
                 auth_token,
                 sandbox_label: config.sandbox_label,
-                agent_config,
-                backend,
+                agent_config: RwLock::new(agent_config),
+                backend: RwLock::new(backend),
                 tools,
                 tool_ctx,
                 workspace_ctx,
                 sessions: RwLock::new(HashMap::new()),
                 approvals: RwLock::new(HashMap::new()),
+                config_store,
             }),
         }
+    }
+
+    /// Override the config store location (useful for tests).
+    pub fn with_config_store(mut self, store: ConfigStore) -> Self {
+        if let Some(state) = Arc::get_mut(&mut self.state) {
+            state.config_store = store;
+        }
+        self
     }
 
     /// Return the active authentication token for this server instance.
@@ -332,6 +385,10 @@ impl WebServer {
                 post(resolve_approval_handler),
             )
             .route("/api/git/diff", get(git_diff_handler))
+            .route(
+                "/api/config",
+                get(get_config_handler).put(put_config_handler),
+            )
             .layer(middleware::from_fn_with_state(
                 self.state.clone(),
                 web_auth_middleware,
@@ -443,11 +500,12 @@ async fn auth_handler(
 
 async fn info_handler(State(state): State<Arc<WebState>>) -> impl IntoResponse {
     let branch = read_git_branch(&state.workspace_ctx.workspace_root).await;
+    let ac = state.agent_config.read().await;
     Json(WebInfoResponse {
         workspace: state.workspace_ctx.workspace_root.display().to_string(),
         git_branch: branch,
-        model: state.agent_config.model.clone(),
-        approval_mode: format!("{:?}", state.agent_config.approval_mode),
+        model: ac.model.clone(),
+        approval_mode: format!("{:?}", ac.approval_mode),
         sandbox: state.sandbox_label.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
     })
@@ -483,8 +541,8 @@ async fn create_session_handler(
     let created_at = Utc::now();
 
     let agent = Agent::new(
-        state.agent_config.clone(),
-        state.backend.clone(),
+        state.agent_config.read().await.clone(),
+        state.backend.read().await.clone(),
         state.tools.clone(),
         state.tool_ctx.clone(),
     )
@@ -866,6 +924,222 @@ async fn git_diff_handler(State(state): State<Arc<WebState>>) -> impl IntoRespon
     })
 }
 
+async fn get_config_handler(
+    State(state): State<Arc<WebState>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    match state.config_store.redacted_view() {
+        Ok(view) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(view).unwrap_or(serde_json::json!({}))),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        ),
+    }
+}
+
+async fn put_config_handler(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<UpdateConfigRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mut cfg: PersistedConfig = state.config_store.load().unwrap_or_default();
+
+    // Apply model settings
+    if let Some(v) = req.default_model {
+        cfg.settings.default_model = if v.trim().is_empty() {
+            String::new()
+        } else {
+            v
+        };
+    }
+    if let Some(v) = req.editor_model {
+        cfg.settings.editor_model = if v.trim().is_empty() { None } else { Some(v) };
+    }
+    if let Some(v) = req.compaction_model {
+        cfg.settings.compaction_model = if v.trim().is_empty() { None } else { Some(v) };
+    }
+
+    // Apply approval mode
+    if let Some(v) = req.approval_mode {
+        if v.trim().is_empty() {
+            cfg.settings.approval_mode = String::new();
+        } else {
+            match validate_approval_mode(&v) {
+                Ok(mode) => cfg.settings.approval_mode = approval_mode_to_str(mode).to_string(),
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(
+                            serde_json::json!({ "error": format!("Invalid approval_mode: {}", e) }),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // Apply URLs with validation
+    if let Some(v) = req.local_url {
+        if v.trim().is_empty() {
+            cfg.settings.local_url = String::new();
+        } else {
+            match validate_endpoint_url(&v) {
+                Ok(url) => cfg.settings.local_url = url,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": format!("Invalid local_url: {}", e) })),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(v) = req.gateway_url {
+        if v.trim().is_empty() {
+            cfg.settings.gateway_url = String::new();
+        } else {
+            match validate_endpoint_url(&v) {
+                Ok(url) => cfg.settings.gateway_url = url,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": format!("Invalid gateway_url: {}", e) })),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(v) = req.custom_base_url {
+        if v.trim().is_empty() {
+            cfg.settings.custom_base_url = None;
+        } else {
+            match validate_endpoint_url(&v) {
+                Ok(url) => cfg.settings.custom_base_url = Some(url),
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(
+                            serde_json::json!({ "error": format!("Invalid custom_base_url: {}", e) }),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // Apply credentials
+    if let Some(v) = req.openai_api_key {
+        cfg.credentials.openai_api_key = if v.trim().is_empty() { None } else { Some(v) };
+    }
+    if let Some(v) = req.anthropic_api_key {
+        cfg.credentials.anthropic_api_key = if v.trim().is_empty() { None } else { Some(v) };
+    }
+    if let Some(v) = req.gemini_api_key {
+        cfg.credentials.gemini_api_key = if v.trim().is_empty() { None } else { Some(v) };
+    }
+    if let Some(v) = req.antigravity_api_key {
+        cfg.credentials.antigravity_api_key = if v.trim().is_empty() { None } else { Some(v) };
+    }
+    if let Some(v) = req.local_api_key {
+        cfg.credentials.local_api_key = if v.trim().is_empty() { None } else { Some(v) };
+    }
+    if let Some(v) = req.gateway_api_key {
+        cfg.credentials.gateway_api_key = if v.trim().is_empty() { None } else { Some(v) };
+    }
+    if let Some(v) = req.custom_api_key {
+        cfg.credentials.custom_api_key = if v.trim().is_empty() { None } else { Some(v) };
+    }
+
+    // Save
+    if let Err(e) = state.config_store.save(&cfg) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Failed to save config: {}", e) })),
+        );
+    }
+
+    // Hot-reload runtime state
+    let eff = match resolve_effective_config(&cfg, &CliConfigOverrides::default(), |k| {
+        std::env::var(k).ok()
+    }) {
+        Ok(e) => e,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Failed to resolve config: {}", e) })),
+            );
+        }
+    };
+
+    // Update agent config
+    {
+        let mut ac = state.agent_config.write().await;
+        if let Some(m) = &eff.model {
+            ac.model = m.clone();
+        }
+        ac.editor_model = eff.editor_model.clone();
+        ac.compaction_model = eff.compaction_model.clone();
+        ac.approval_mode = eff.approval_mode;
+    }
+
+    // Try to build new client
+    let new_client: Option<Arc<dyn ChatBackend>> = match build_client_from_effective(&eff).await {
+        Ok((client, resolved_model)) => {
+            // Swap backend
+            {
+                let mut backend = state.backend.write().await;
+                *backend = client.clone();
+            }
+            // If no explicit model, use resolved
+            if eff.model.is_none() {
+                let mut ac = state.agent_config.write().await;
+                ac.model = resolved_model;
+            }
+            Some(client as Arc<dyn ChatBackend>)
+        }
+        Err(msg) => {
+            // Swap to unconfigured backend so stale credentials are never retained
+            let unconfigured =
+                Arc::new(UnconfiguredBackend { message: msg }) as Arc<dyn ChatBackend>;
+            {
+                let mut backend = state.backend.write().await;
+                *backend = unconfigured.clone();
+            }
+            Some(unconfigured)
+        }
+    };
+
+    // Update existing sessions
+    {
+        let sessions = state.sessions.read().await;
+        for session in sessions.values() {
+            let mut s = session.lock().await;
+            s.agent
+                .set_model(state.agent_config.read().await.model.clone());
+            s.agent.set_editor_model(eff.editor_model.clone());
+            s.agent.set_compaction_model(eff.compaction_model.clone());
+            s.agent
+                .set_approval_mode(state.agent_config.read().await.approval_mode);
+            if let Some(client) = &new_client {
+                s.agent.set_backend(client.clone());
+            }
+        }
+    }
+
+    // Return redacted view
+    match state.config_store.redacted_view() {
+        Ok(view) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(view).unwrap_or(serde_json::json!({}))),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        ),
+    }
+}
+
 async fn read_git_branch(root: &std::path::Path) -> Option<String> {
     let out = tokio::time::timeout(
         Duration::from_secs(3),
@@ -1004,6 +1278,7 @@ mod tests {
     fn test_web_server(root: &std::path::Path) -> (WebServer, TestServer, String) {
         let token = "test-secret-token-12345".to_string();
         let ws = WorkspaceContext::discover(root);
+        let store = ConfigStore::new(root.join(".hypercode-config"));
         let server = WebServer::new(
             WebServerConfig {
                 auth_token: token.clone(),
@@ -1020,7 +1295,8 @@ mod tests {
             ToolRegistry::with_default_coding_tools(),
             ToolContext::new(root),
             ws,
-        );
+        )
+        .with_config_store(store);
         let test_server = TestServer::new(server.router()).unwrap();
         (server, test_server, token)
     }
@@ -1120,5 +1396,124 @@ mod tests {
         assert_eq!(diff.files.len(), 1);
         assert_eq!(diff.files[0].path, "README.md");
         assert!(diff.diff.contains("+v2"));
+    }
+
+    #[tokio::test]
+    async fn test_config_endpoints_require_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path().to_path_buf());
+        let (_web, server, _token) = test_web_server(dir.path());
+        let _ = store;
+
+        // Unauthenticated GET /api/config returns 401
+        server
+            .get("/api/config")
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+
+        // Unauthenticated PUT /api/config returns 401
+        server
+            .put("/api/config")
+            .json(&serde_json::json!({ "default_model": "gpt-4o" }))
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_config_put_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path().to_path_buf());
+        let (_web, server, token) = test_web_server(dir.path());
+        let _ = store;
+
+        // Invalid URL: ftp scheme
+        let resp = server
+            .put("/api/config")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "local_url": "ftp://evil.com" }))
+            .await;
+        resp.assert_status(StatusCode::BAD_REQUEST);
+
+        // Invalid URL: userinfo in URL
+        let resp = server
+            .put("/api/config")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "local_url": "http://user:pass@localhost:8080" }))
+            .await;
+        resp.assert_status(StatusCode::BAD_REQUEST);
+
+        // Invalid approval_mode
+        let resp = server
+            .put("/api/config")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "approval_mode": "bogus" }))
+            .await;
+        resp.assert_status(StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_config_put_persists_redacts_and_hot_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_web, server, token) = test_web_server(dir.path());
+
+        // PUT config with API key and model
+        let resp = server
+            .put("/api/config")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({
+                "openai_api_key": "sk-live-supersecret-987654321",
+                "default_model": "gpt-4.1",
+                "approval_mode": "auto"
+            }))
+            .await;
+        resp.assert_status_ok();
+
+        // Raw key must NOT appear in PUT response
+        let put_body = resp.text();
+        assert!(!put_body.contains("sk-live-supersecret-987654321"));
+
+        // GET /api/config must also not contain raw key
+        let get_resp = server
+            .get("/api/config")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        get_resp.assert_status_ok();
+        let get_body = get_resp.text();
+        assert!(!get_body.contains("sk-live-supersecret-987654321"));
+
+        // providers.openai.configured must be true
+        let get_json: serde_json::Value = get_resp.json();
+        assert!(get_json["providers"]["openai"]["configured"]
+            .as_bool()
+            .unwrap());
+
+        // GET /api/info must reflect hot-reloaded model and approval mode
+        let info_resp = server
+            .get("/api/info")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        info_resp.assert_status_ok();
+        let info_json: serde_json::Value = info_resp.json();
+        assert_eq!(info_json["model"].as_str().unwrap(), "gpt-4.1");
+        assert_eq!(info_json["approval_mode"].as_str().unwrap(), "AutoApprove");
+
+        // Clear the API key by sending empty string
+        let clear_resp = server
+            .put("/api/config")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "openai_api_key": "" }))
+            .await;
+        clear_resp.assert_status_ok();
+
+        // Verify key is cleared
+        let get_resp2 = server
+            .get("/api/config")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        get_resp2.assert_status_ok();
+        let get_json2: serde_json::Value = get_resp2.json();
+        assert!(!get_json2["providers"]["openai"]["configured"]
+            .as_bool()
+            .unwrap());
     }
 }
