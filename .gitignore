@@ -21,7 +21,6 @@ target
 #.idea/
 .plan
 .scannerwork
-.opencode
 .env
 
 # Python bytecode and caches
