@@ -5,8 +5,7 @@ use crate::agent::{
     Agent, AgentConfig, AgentError, AgentEvent, ApprovalHandler, ApprovalMode, EventSink,
 };
 use crate::config::{
-    build_client_from_effective, mask_secret, resolve_effective_config, CliConfigOverrides,
-    ConfigStore,
+    build_client_from_effective, resolve_effective_config, CliConfigOverrides, ConfigStore,
 };
 use crate::context::WorkspaceContext;
 use crate::output_filter::OutputFilterConfig;
@@ -640,11 +639,14 @@ pub fn format_redacted_config(view: &crate::config::RedactedConfigView) -> Strin
     ];
     for (name, info) in &providers {
         if info.configured {
+            let key_display = if info.masked_key.is_some() {
+                "[redacted]"
+            } else {
+                "(none)"
+            };
             out.push_str(&format!(
                 "  {} = configured (source: {}, key: {})\n",
-                name,
-                info.source,
-                info.masked_key.as_deref().unwrap_or("(none)")
+                name, info.source, key_display
             ));
         } else {
             out.push_str(&format!("  {} = not configured\n", name));
@@ -663,7 +665,7 @@ pub fn run_config_command(store: &ConfigStore, cmd: &ConfigCommand) -> Result<St
         ConfigCommand::Set { key, value } => {
             store.set_key(key, value)?;
             if ConfigStore::is_secret_key(key) {
-                Ok(format!("Set {} = {}", key, mask_secret(value)))
+                Ok(format!("Set {} = [redacted]", key))
             } else {
                 Ok(format!("Set {} = {}", key, value))
             }
@@ -1173,4 +1175,141 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ProviderSecretStatus, RedactedProviders};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn make_test_store() -> (ConfigStore, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "hypercode_cli_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        (ConfigStore::new(dir.clone()), dir)
+    }
+
+    fn make_redacted_view(masked: Option<String>) -> crate::config::RedactedConfigView {
+        crate::config::RedactedConfigView {
+            default_model: "gpt-4".to_string(),
+            editor_model: None,
+            compaction_model: None,
+            approval_mode: "auto".to_string(),
+            local_url: "http://localhost:8080".to_string(),
+            gateway_url: "https://gateway.example.com".to_string(),
+            custom_base_url: None,
+            providers: RedactedProviders {
+                openai: ProviderSecretStatus {
+                    configured: true,
+                    source: "file".to_string(),
+                    masked_key: masked,
+                },
+                anthropic: ProviderSecretStatus {
+                    configured: false,
+                    source: "none".to_string(),
+                    masked_key: None,
+                },
+                gemini: ProviderSecretStatus {
+                    configured: false,
+                    source: "none".to_string(),
+                    masked_key: None,
+                },
+                antigravity: ProviderSecretStatus {
+                    configured: false,
+                    source: "none".to_string(),
+                    masked_key: None,
+                },
+                local: ProviderSecretStatus {
+                    configured: false,
+                    source: "none".to_string(),
+                    masked_key: None,
+                },
+                gateway: ProviderSecretStatus {
+                    configured: false,
+                    source: "none".to_string(),
+                    masked_key: None,
+                },
+                custom: ProviderSecretStatus {
+                    configured: false,
+                    source: "none".to_string(),
+                    masked_key: None,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn test_format_redacted_config_with_masked_key() {
+        let view = make_redacted_view(Some("sk-abc...defg".to_string()));
+        let output = format_redacted_config(&view);
+        assert!(output.contains("[redacted]"));
+        assert!(!output.contains("sk-abc"));
+        assert!(!output.contains("defg"));
+        assert!(!output.contains("sk-abc...defg"));
+    }
+
+    #[test]
+    fn test_format_redacted_config_without_masked_key() {
+        let view = make_redacted_view(None);
+        let output = format_redacted_config(&view);
+        assert!(output.contains("(none)"));
+    }
+
+    #[test]
+    fn test_run_config_command_set_secret_key() {
+        let (store, dir) = make_test_store();
+        let result = run_config_command(
+            &store,
+            &ConfigCommand::Set {
+                key: "openai_api_key".to_string(),
+                value: "sk-secret-12345".to_string(),
+            },
+        );
+        fs::remove_dir_all(&dir).ok();
+        let output = result.unwrap();
+        assert_eq!(output, "Set openai_api_key = [redacted]");
+        assert!(!output.contains("sk-secret"));
+        assert!(!output.contains("12345"));
+    }
+
+    #[test]
+    fn test_run_config_command_set_non_secret_key() {
+        let (store, dir) = make_test_store();
+        let result = run_config_command(
+            &store,
+            &ConfigCommand::Set {
+                key: "default_model".to_string(),
+                value: "gpt-4-turbo".to_string(),
+            },
+        );
+        fs::remove_dir_all(&dir).ok();
+        let output = result.unwrap();
+        assert_eq!(output, "Set default_model = gpt-4-turbo");
+    }
+
+    #[test]
+    fn test_run_config_command_list_after_set_secret() {
+        let (store, dir) = make_test_store();
+        run_config_command(
+            &store,
+            &ConfigCommand::Set {
+                key: "openai_api_key".to_string(),
+                value: "sk-list-test-999".to_string(),
+            },
+        )
+        .unwrap();
+        let result = run_config_command(&store, &ConfigCommand::List);
+        fs::remove_dir_all(&dir).ok();
+        let output = result.unwrap();
+        assert!(output.contains("[redacted]"));
+        assert!(!output.contains("sk-list-test"));
+        assert!(!output.contains("999"));
+    }
 }
