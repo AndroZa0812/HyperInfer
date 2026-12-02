@@ -207,8 +207,9 @@ fn test_validate_and_load_attachments_images() {
     assert!(result.is_err());
     assert!(result.unwrap_err().contains("must start with"));
 
-    // Oversized payload (> 5 MiB)
-    let large_payload = "A".repeat(5 * 1024 * 1024 + 1);
+    // Oversized payload (> 5 MiB decoded)
+    // 7 MiB of base64 'A' chars decodes to ~5.25 MiB, exceeding the 5 MiB limit
+    let large_payload = "A".repeat(7 * 1024 * 1024);
     let large_images = vec![ImageAttachmentInput {
         name: "large.png".to_string(),
         mime_type: "image/png".to_string(),
@@ -217,6 +218,16 @@ fn test_validate_and_load_attachments_images() {
     let result = validate_and_load_attachments(&ctx, &[], &large_images);
     assert!(result.is_err());
     assert!(result.unwrap_err().contains("exceeds 5MB"));
+
+    // 4 MiB decoded payload should be accepted (base64 length ~5.33 MiB)
+    let ok_payload = "A".repeat(5 * 1024 * 1024);
+    let ok_images = vec![ImageAttachmentInput {
+        name: "ok.png".to_string(),
+        mime_type: "image/png".to_string(),
+        data_url: format!("data:image/png;base64,{}", ok_payload),
+    }];
+    let result = validate_and_load_attachments(&ctx, &[], &ok_images);
+    assert!(result.is_ok());
 }
 
 #[tokio::test]

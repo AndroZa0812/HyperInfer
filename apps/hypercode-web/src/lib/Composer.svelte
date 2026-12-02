@@ -372,7 +372,7 @@
 	}
 
 	function submit() {
-		if (!canSend) return;
+		if (!canSend || streaming) return;
 		onSend?.({
 			prompt: promptText,
 			files: attachedFiles,

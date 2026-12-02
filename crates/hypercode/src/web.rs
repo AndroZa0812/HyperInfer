@@ -685,7 +685,11 @@ impl WebServer {
                 get(list_sessions_handler).post(create_session_handler),
             )
             .route("/api/sessions/{id}", get(get_session_handler))
-            .route("/api/sessions/{id}/messages", post(send_message_handler))
+            .route(
+                "/api/sessions/{id}/messages",
+                post(send_message_handler)
+                    .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+            )
             .route("/api/sessions/{id}/cancel", post(cancel_session_handler))
             .route(
                 "/api/approvals/{approval_id}",
@@ -836,61 +840,96 @@ async fn list_files_handler(
     State(state): State<Arc<WebState>>,
     Query(query): Query<FilesQuery>,
 ) -> impl IntoResponse {
-    let root = &state.workspace_ctx.workspace_root;
-    let mut files = Vec::new();
-    let skip_dirs = [
-        ".git",
-        "node_modules",
-        "target",
-        ".svelte-kit",
-        "dist",
-        ".hypercode",
-        "build",
-        "__pycache__",
-    ];
+    let root = state.workspace_ctx.workspace_root.clone();
+    let q = query.q.clone();
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
 
-    fn walk_dir(
-        path: &std::path::Path,
-        root: &std::path::Path,
-        depth: usize,
-        skip_dirs: &[&str],
-        results: &mut Vec<String>,
-    ) {
-        if depth > 6 {
-            return;
-        }
-        if let Ok(entries) = std::fs::read_dir(path) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if skip_dirs.contains(&name.as_str()) {
-                    continue;
-                }
-                let rel = entry
-                    .path()
-                    .strip_prefix(root)
-                    .unwrap_or(&entry.path())
-                    .to_string_lossy()
-                    .to_string();
-                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    walk_dir(&entry.path(), root, depth + 1, skip_dirs, results);
-                } else {
-                    results.push(rel);
+    let files = tokio::task::spawn_blocking(move || {
+        let mut files = Vec::new();
+        let skip_dirs = [
+            ".git",
+            "node_modules",
+            "target",
+            ".svelte-kit",
+            "dist",
+            ".hypercode",
+            "build",
+            "__pycache__",
+        ];
+        let max_walk_entries = 5_000usize;
+        let collect_limit = limit.saturating_mul(4).max(200);
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk_dir(
+            path: &std::path::Path,
+            root: &std::path::Path,
+            depth: usize,
+            skip_dirs: &[&str],
+            results: &mut Vec<String>,
+            visited: &mut usize,
+            max_walk_entries: usize,
+            collect_limit: usize,
+        ) {
+            if depth > 6 || *visited > max_walk_entries || results.len() >= collect_limit {
+                return;
+            }
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    *visited += 1;
+                    if *visited > max_walk_entries || results.len() >= collect_limit {
+                        return;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if skip_dirs.contains(&name.as_str()) {
+                        continue;
+                    }
+                    let rel = entry
+                        .path()
+                        .strip_prefix(root)
+                        .unwrap_or(&entry.path())
+                        .to_string_lossy()
+                        .to_string();
+                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        walk_dir(
+                            &entry.path(),
+                            root,
+                            depth + 1,
+                            skip_dirs,
+                            results,
+                            visited,
+                            max_walk_entries,
+                            collect_limit,
+                        );
+                    } else {
+                        results.push(rel);
+                    }
                 }
             }
         }
-    }
 
-    walk_dir(root, root, 0, &skip_dirs, &mut files);
+        let mut visited = 0usize;
+        walk_dir(
+            &root,
+            &root,
+            0,
+            &skip_dirs,
+            &mut files,
+            &mut visited,
+            max_walk_entries,
+            collect_limit,
+        );
 
-    if let Some(q) = &query.q {
-        let q_lower = q.to_lowercase();
-        files.retain(|f| f.to_lowercase().contains(&q_lower));
-    }
+        if let Some(q) = &q {
+            let q_lower = q.to_lowercase();
+            files.retain(|f| f.to_lowercase().contains(&q_lower));
+        }
 
-    files.sort();
-
-    let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    files.truncate(limit);
+        files.sort();
+        files.truncate(limit);
+        files
+    })
+    .await
+    .unwrap_or_default();
 
     Json(serde_json::json!({ "files": files }))
 }
@@ -1963,12 +2002,27 @@ pub fn validate_and_load_attachments(
             return Err(format!("Image {} has empty base64 payload", i + 1));
         }
 
-        // Check size (max 5MB)
-        if payload.len() > 5 * 1024 * 1024 {
+        // Fast pre-check on raw payload size (base64 is ~4/3 of decoded)
+        if payload.len() > 7 * 1024 * 1024 {
             return Err(format!(
                 "Image {} exceeds 5MB limit ({} bytes)",
                 i + 1,
                 payload.len()
+            ));
+        }
+
+        // Compute decoded size: strip whitespace, then (non_ws_len / 4) * 3 - padding
+        let non_ws_len = payload.chars().filter(|c| !c.is_whitespace()).count();
+        if non_ws_len == 0 {
+            return Err(format!("Image {} has empty base64 payload", i + 1));
+        }
+        let padding = payload.chars().rev().take_while(|c| *c == '=').count();
+        let decoded_size = ((non_ws_len / 4) * 3) - padding;
+        if decoded_size > 5 * 1024 * 1024 {
+            return Err(format!(
+                "Image {} exceeds 5MB limit ({} decoded bytes)",
+                i + 1,
+                decoded_size
             ));
         }
 
