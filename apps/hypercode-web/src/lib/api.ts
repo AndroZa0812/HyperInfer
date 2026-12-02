@@ -3,8 +3,10 @@ import type {
 	RedactedConfigView,
 	SessionDetail,
 	SessionSummary,
+	SwitchModelResponse,
 	UpdateConfigRequest,
 	WebInfo,
+	WebModelsResponse,
 	WebStreamEvent
 } from './types';
 
@@ -29,6 +31,15 @@ export const webApi = {
 		fetchJson<{ authenticated: boolean }>('/api/auth', {
 			method: 'POST',
 			body: JSON.stringify({ token })
+		}),
+
+	listModels: (refresh = false) =>
+		fetchJson<WebModelsResponse>(refresh ? '/api/models?refresh=true' : '/api/models'),
+
+	switchSessionModel: (sessionId: string, model: string) =>
+		fetchJson<SwitchModelResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/model`, {
+			method: 'PUT',
+			body: JSON.stringify({ model })
 		}),
 
 	getInfo: () => fetchJson<WebInfo>('/api/info'),

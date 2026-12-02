@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { webApi } from '#lib/api';
 	import type {
+		DiscoveredModelInfo,
 		GitDiffResponse,
 		PendingApprovalInfo,
 		SessionDetail,
@@ -16,6 +17,7 @@
 	import Input from '@hyperinfer/ui/Input.svelte';
 	import Badge from '@hyperinfer/ui/Badge.svelte';
 	import SettingsModal from '#lib/SettingsModal.svelte';
+	import ModelSelector from '#lib/ModelSelector.svelte';
 
 	let theme = $state<'light' | 'dark'>('dark');
 	let authenticated = $state(false);
@@ -27,6 +29,10 @@
 	let info = $state<WebInfo | null>(null);
 	let sessions = $state<SessionSummary[]>([]);
 	let activeSessionId = $state<string | null>(null);
+	let models = $state<DiscoveredModelInfo[]>([]);
+	let activeModel = $state('');
+	let modelsLoading = $state(false);
+	let modelSwitching = $state(false);
 	let messages = $state<WebChatMessage[]>([]);
 	let commandLogs = $state<WebToolExecution[]>([]);
 	let subagents = $state<SubagentStatusEntry[]>([]);
@@ -131,6 +137,14 @@
 			sessions = listRes;
 			gitDiff = diffRes;
 
+			try {
+				const infoRes = await webApi.listModels();
+				models = infoRes.models;
+				activeModel = infoRes.active_model;
+			} catch (e) {
+				console.warn('Failed to load models', e);
+			}
+
 			if (sessions.length === 0) {
 				await createNewSession();
 			} else {
@@ -156,6 +170,7 @@
 			commandLogs = detail.command_logs;
 			subagents = detail.subagents;
 			pendingApprovals = detail.pending_approvals;
+			if (detail.model) activeModel = detail.model;
 		} catch (e) {
 			console.error('Failed to load session', e);
 		}
@@ -166,6 +181,35 @@
 			gitDiff = await webApi.getGitDiff();
 		} catch {
 			// ignore diff errors on non-git dirs
+		}
+	}
+
+	async function handleModelSelect(modelId: string) {
+		if (!activeSessionId) return;
+		modelSwitching = true;
+		try {
+			const res = await webApi.switchSessionModel(activeSessionId, modelId);
+			activeModel = res.model;
+			if (info) info = { ...info, model: res.model };
+			sessions = sessions.map((s) =>
+				s.id === activeSessionId ? { ...s, model: res.model } : s
+			);
+		} catch (e) {
+			console.error('Failed to switch model', e);
+		} finally {
+			modelSwitching = false;
+		}
+	}
+
+	async function handleRefreshModels() {
+		modelsLoading = true;
+		try {
+			const res = await webApi.listModels(true);
+			models = res.models;
+		} catch (e) {
+			console.warn('Failed to refresh models', e);
+		} finally {
+			modelsLoading = false;
 		}
 	}
 
@@ -424,9 +468,20 @@
 						</span>
 					{/if}
 				</div>
-				{#if info}
-					<span class="text-xs text-[var(--on-surface-variant)]">{info.sandbox}</span>
-				{/if}
+				<div class="flex items-center gap-2">
+					<ModelSelector
+						{models}
+						{activeModel}
+						loading={modelsLoading}
+						switching={modelSwitching}
+						disabled={streaming}
+						onSelect={handleModelSelect}
+						onRefresh={handleRefreshModels}
+					/>
+					{#if info}
+						<span class="text-xs text-[var(--on-surface-variant)]">{info.sandbox}</span>
+					{/if}
+				</div>
 			</header>
 
 			<div class="flex-1 overflow-y-auto p-6 space-y-4">
@@ -643,6 +698,7 @@
 		bind:open={settingsOpen}
 		onSaved={async () => {
 			info = await webApi.getInfo();
+			await handleRefreshModels();
 		}}
 	/>
 {/if}

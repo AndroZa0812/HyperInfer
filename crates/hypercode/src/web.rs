@@ -18,12 +18,12 @@ use crate::config::{
 use crate::context::WorkspaceContext;
 use crate::tool::{ToolContext, ToolRegistry};
 use async_trait::async_trait;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Request, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use futures::stream::Stream;
@@ -168,6 +168,7 @@ pub struct SessionSummary {
     pub created_at: DateTime<Utc>,
     pub message_count: usize,
     pub running: bool,
+    pub model: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +181,7 @@ pub struct SessionDetail {
     pub command_logs: Vec<WebToolExecution>,
     pub subagents: Vec<SubagentStatusEntry>,
     pub pending_approvals: Vec<PendingApprovalInfo>,
+    pub model: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,6 +271,25 @@ struct ResolveApprovalRequest {
     approved: bool,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct ModelsQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebModelsResponse {
+    pub models: Vec<crate::models::DiscoveredModelInfo>,
+    pub warnings: Vec<String>,
+    pub cached: bool,
+    pub active_model: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SwitchModelRequest {
+    model: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateConfigRequest {
     pub default_model: Option<String>,
@@ -317,6 +338,8 @@ struct WebState {
     sessions: RwLock<HashMap<String, Arc<Mutex<WebSession>>>>,
     approvals: RwLock<HashMap<String, PendingApproval>>,
     config_store: ConfigStore,
+    model_cache: crate::models::ModelDiscoveryCache,
+    cli_overrides: CliConfigOverrides,
 }
 
 /// Interactive `hypercode web` local HTTP + SSE server.
@@ -352,6 +375,8 @@ impl WebServer {
                 sessions: RwLock::new(HashMap::new()),
                 approvals: RwLock::new(HashMap::new()),
                 config_store,
+                model_cache: crate::models::ModelDiscoveryCache::default(),
+                cli_overrides: CliConfigOverrides::default(),
             }),
         }
     }
@@ -360,6 +385,14 @@ impl WebServer {
     pub fn with_config_store(mut self, store: ConfigStore) -> Self {
         if let Some(state) = Arc::get_mut(&mut self.state) {
             state.config_store = store;
+        }
+        self
+    }
+
+    /// Override CLI config overrides (useful for tests).
+    pub fn with_cli_overrides(mut self, overrides: CliConfigOverrides) -> Self {
+        if let Some(state) = Arc::get_mut(&mut self.state) {
+            state.cli_overrides = overrides;
         }
         self
     }
@@ -388,6 +421,11 @@ impl WebServer {
             .route(
                 "/api/config",
                 get(get_config_handler).put(put_config_handler),
+            )
+            .route("/api/models", get(list_models_handler))
+            .route(
+                "/api/sessions/{id}/model",
+                put(switch_session_model_handler),
             )
             .layer(middleware::from_fn_with_state(
                 self.state.clone(),
@@ -511,6 +549,72 @@ async fn info_handler(State(state): State<Arc<WebState>>) -> impl IntoResponse {
     })
 }
 
+async fn list_models_handler(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<ModelsQuery>,
+) -> Response {
+    let persisted = state.config_store.load().unwrap_or_default();
+    let eff =
+        match resolve_effective_config(&persisted, &state.cli_overrides, |k| std::env::var(k).ok())
+        {
+            Ok(e) => e,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(
+                        serde_json::json!({ "error": format!("Failed to resolve config: {}", e) }),
+                    ),
+                )
+                    .into_response();
+            }
+        };
+
+    let resp = state
+        .model_cache
+        .get_or_discover(&eff, None, query.refresh)
+        .await;
+    let active_model = state.agent_config.read().await.model.clone();
+
+    Json(WebModelsResponse {
+        models: resp.models,
+        warnings: resp.warnings,
+        cached: resp.cached,
+        active_model,
+    })
+    .into_response()
+}
+
+async fn switch_session_model_handler(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    Json(body): Json<SwitchModelRequest>,
+) -> Response {
+    let new_model = body.model.trim().to_string();
+    if new_model.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "model must not be empty" })),
+        )
+            .into_response();
+    }
+
+    let session_arc = match state.sessions.read().await.get(&id).cloned() {
+        Some(arc) => arc,
+        None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
+    };
+
+    let mut s = session_arc.lock().await;
+    s.agent.set_model(new_model.clone());
+
+    state.agent_config.write().await.model = new_model.clone();
+
+    Json(serde_json::json!({
+        "session_id": id,
+        "model": new_model
+    }))
+    .into_response()
+}
+
 async fn list_sessions_handler(State(state): State<Arc<WebState>>) -> impl IntoResponse {
     let session_arcs: Vec<Arc<Mutex<WebSession>>> =
         state.sessions.read().await.values().cloned().collect();
@@ -523,6 +627,7 @@ async fn list_sessions_handler(State(state): State<Arc<WebState>>) -> impl IntoR
             created_at: s.created_at,
             message_count: s.messages.len(),
             running: s.running,
+            model: s.agent.model().to_string(),
         });
     }
     summaries.sort_by_key(|s| std::cmp::Reverse(s.created_at));
@@ -574,6 +679,7 @@ async fn create_session_handler(
             created_at,
             message_count: 0,
             running: false,
+            model: state.agent_config.read().await.model.clone(),
         }),
     )
 }
@@ -605,6 +711,7 @@ async fn get_session_handler(
         command_logs: s.command_logs.clone(),
         subagents: s.subagents.clone(),
         pending_approvals,
+        model: s.agent.model().to_string(),
     })
     .into_response()
 }
@@ -1059,10 +1166,12 @@ async fn put_config_handler(
         );
     }
 
+    // Invalidate model cache so next discovery picks up new credentials
+    state.model_cache.clear().await;
+
     // Hot-reload runtime state
-    let eff = match resolve_effective_config(&cfg, &CliConfigOverrides::default(), |k| {
-        std::env::var(k).ok()
-    }) {
+    let eff = match resolve_effective_config(&cfg, &state.cli_overrides, |k| std::env::var(k).ok())
+    {
         Ok(e) => e,
         Err(e) => {
             return (
@@ -1207,6 +1316,7 @@ mod tests {
         ChatMessage, ChatRequest, ChatResponse, Choice, HyperInferError, MessageRole, Usage,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     struct MockWebBackend {
         calls: AtomicUsize,
@@ -1276,10 +1386,17 @@ mod tests {
     }
 
     fn test_web_server(root: &std::path::Path) -> (WebServer, TestServer, String) {
+        test_web_server_with_overrides(root, None)
+    }
+
+    fn test_web_server_with_overrides(
+        root: &std::path::Path,
+        overrides: Option<CliConfigOverrides>,
+    ) -> (WebServer, TestServer, String) {
         let token = "test-secret-token-12345".to_string();
         let ws = WorkspaceContext::discover(root);
         let store = ConfigStore::new(root.join(".hypercode-config"));
-        let server = WebServer::new(
+        let mut server = WebServer::new(
             WebServerConfig {
                 auth_token: token.clone(),
                 sandbox_label: "Test".to_string(),
@@ -1297,6 +1414,9 @@ mod tests {
             ws,
         )
         .with_config_store(store);
+        if let Some(ov) = overrides {
+            server = server.with_cli_overrides(ov);
+        }
         let test_server = TestServer::new(server.router()).unwrap();
         (server, test_server, token)
     }
@@ -1515,5 +1635,134 @@ mod tests {
         assert!(!get_json2["providers"]["openai"]["configured"]
             .as_bool()
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_web_models_discovery_and_refresh() {
+        // Spin up a mock OpenAI-compatible /v1/models server
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+
+        let mock_handle = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = tokio::io::BufReader::new(stream);
+                let mut buf = [0u8; 4096];
+                let _ = reader.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                    r#"{"data":[{"id":"mock-model-1","object":"model"},{"id":"mock-model-2","object":"model"}]}"#
+                );
+                let _ = reader.get_mut().write(response.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let overrides = CliConfigOverrides {
+            local_url: Some(format!("http://127.0.0.1:{}", port)),
+            ..Default::default()
+        };
+        let (_web, server, token) = test_web_server_with_overrides(dir.path(), Some(overrides));
+
+        // 401 without auth
+        server
+            .get("/api/models")
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+
+        // 200 with auth, returns discovered models
+        let resp = server
+            .get("/api/models")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        assert_eq!(body["models"].as_array().unwrap().len(), 2);
+        assert_eq!(body["models"][0]["id"].as_str().unwrap(), "mock-model-1");
+        assert_eq!(body["active_model"].as_str().unwrap(), "mock-model");
+
+        // Second call returns cached=true
+        let resp2 = server
+            .get("/api/models")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp2.assert_status_ok();
+        let body2: serde_json::Value = resp2.json();
+        assert!(body2["cached"].as_bool().unwrap());
+
+        // ?refresh=true forces re-discovery (cached=false)
+        let resp3 = server
+            .get("/api/models?refresh=true")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp3.assert_status_ok();
+        let body3: serde_json::Value = resp3.json();
+        assert!(!body3["cached"].as_bool().unwrap());
+
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_web_switch_session_model_preserves_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path().to_path_buf());
+        let (_web, server, token) = test_web_server(dir.path());
+        let _ = store;
+
+        // Create session
+        let create_resp = server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({}))
+            .await;
+        create_resp.assert_status(StatusCode::CREATED);
+        let create_body: serde_json::Value = create_resp.json();
+        let session_id = create_body["id"].as_str().unwrap().to_string();
+
+        // Switch model
+        let switch_resp = server
+            .put(&format!("/api/sessions/{}/model", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "model": "gpt-4.1" }))
+            .await;
+        switch_resp.assert_status_ok();
+        let switch_body: serde_json::Value = switch_resp.json();
+        assert_eq!(switch_body["model"].as_str().unwrap(), "gpt-4.1");
+        assert_eq!(switch_body["session_id"].as_str().unwrap(), session_id);
+
+        // GET /api/sessions/{id} reflects new model
+        let get_resp = server
+            .get(&format!("/api/sessions/{}", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        get_resp.assert_status_ok();
+        let get_body: serde_json::Value = get_resp.json();
+        assert_eq!(get_body["model"].as_str().unwrap(), "gpt-4.1");
+
+        // GET /api/info reflects new model
+        let info_resp = server
+            .get("/api/info")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        info_resp.assert_status_ok();
+        let info_body: serde_json::Value = info_resp.json();
+        assert_eq!(info_body["model"].as_str().unwrap(), "gpt-4.1");
+
+        // Empty model -> 400
+        let empty_resp = server
+            .put(&format!("/api/sessions/{}/model", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "model": "  " }))
+            .await;
+        empty_resp.assert_status(StatusCode::BAD_REQUEST);
+
+        // Unknown session -> 404
+        let unknown_resp = server
+            .put("/api/sessions/nonexistent/model")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "model": "gpt-4o" }))
+            .await;
+        unknown_resp.assert_status(StatusCode::NOT_FOUND);
     }
 }

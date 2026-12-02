@@ -104,6 +104,23 @@ pub struct RedactedConfigView {
     pub providers: RedactedProviders,
 }
 
+/// Normalize an endpoint URL by trimming whitespace, trailing slashes, and optional `/v1` suffix.
+///
+/// `http://127.0.0.1:9931`, `http://127.0.0.1:9931/`, `http://127.0.0.1:9931/v1`, and
+/// `http://127.0.0.1:9931/v1/` all normalize to `http://127.0.0.1:9931`.
+pub fn normalize_endpoint_url(raw: &str) -> String {
+    let mut url = raw.trim().to_string();
+    // Trim trailing slashes
+    while url.ends_with('/') {
+        url.pop();
+    }
+    // Strip trailing /v1 (case-insensitive)
+    if url.to_lowercase().ends_with("/v1") {
+        url = url[..url.len() - 3].to_string();
+    }
+    url
+}
+
 /// Validate an endpoint URL string.
 pub fn validate_endpoint_url(raw: &str) -> Result<String, String> {
     let url = Url::parse(raw).map_err(|e| format!("Invalid URL: {}", e))?;
@@ -119,7 +136,7 @@ pub fn validate_endpoint_url(raw: &str) -> Result<String, String> {
     if url.username() != "" || url.password().is_some() {
         return Err("URL must not contain username or password".to_string());
     }
-    Ok(url.to_string())
+    Ok(normalize_endpoint_url(url.as_ref()))
 }
 
 /// Validate an approval mode string.
@@ -665,6 +682,7 @@ pub async fn build_client_from_effective(
     let mut default_provider: Option<Provider> = None;
     let mut endpoint_url: Option<String> = None;
     let mut endpoint_key: Option<String> = None;
+    let mut endpoint_label: Option<String> = None;
 
     if let Some(url) = &eff.local_url {
         endpoint_url = Some(url.clone());
@@ -673,6 +691,7 @@ pub async fn build_client_from_effective(
             .local_api_key
             .clone()
             .or(Some("local".to_string()));
+        endpoint_label = Some("local".to_string());
     } else if let Some(url) = &eff.gateway_url {
         endpoint_url = Some(url.clone());
         endpoint_key = eff
@@ -680,6 +699,7 @@ pub async fn build_client_from_effective(
             .gateway_api_key
             .clone()
             .or(Some("gateway".to_string()));
+        endpoint_label = Some("gateway".to_string());
     } else if let Some(url) = &eff.custom_base_url {
         endpoint_url = Some(url.clone());
         endpoint_key = eff
@@ -687,12 +707,30 @@ pub async fn build_client_from_effective(
             .custom_api_key
             .clone()
             .or(Some("custom".to_string()));
+        endpoint_label = Some("custom".to_string());
     }
 
-    if let Some(ref _url) = endpoint_url {
-        api_keys.insert("other".to_string(), endpoint_key.unwrap_or_default());
-        detected_model = Some("qwen2.5-coder:latest".to_string());
+    if let Some(ref url) = endpoint_url {
+        api_keys.insert(
+            "other".to_string(),
+            endpoint_key.clone().unwrap_or_default(),
+        );
         default_provider = Some(Provider::Other);
+
+        // Auto-discover model if not explicitly set
+        if eff.model.is_none() {
+            let label = endpoint_label.as_deref().unwrap_or("local");
+            let key = endpoint_key.as_deref();
+            let timeout = std::time::Duration::from_secs(3);
+            match crate::models::discover_endpoint_models(url, key, label, timeout).await {
+                Ok(models) if !models.is_empty() => {
+                    detected_model = Some(models[0].id.clone());
+                }
+                _ => {
+                    detected_model = Some("qwen2.5-coder:latest".to_string());
+                }
+            }
+        }
     }
 
     // Detect cloud providers and set appropriate default models
@@ -736,7 +774,8 @@ pub async fn build_client_from_effective(
 
     // Register OpenAI-compatible provider if endpoint is configured
     if let Some(url) = endpoint_url {
-        let provider = OpenAiProvider::with_name_and_base_url("other", &url)
+        let normalized = normalize_endpoint_url(&url);
+        let provider = OpenAiProvider::with_name_and_base_url("other", &normalized)
             .map_err(|e| format!("Failed to create OpenAI provider for {}: {}", url, e))?;
         client.register_provider(provider).await;
     }
@@ -907,5 +946,81 @@ mod tests {
         assert!(!ConfigStore::is_secret_key("DEFAULT_MODEL"));
         assert!(!ConfigStore::is_secret_key("approval-mode"));
         assert!(!ConfigStore::is_secret_key("APPROVAL_MODE"));
+    }
+
+    #[test]
+    fn test_normalize_endpoint_url() {
+        // Strips trailing /v1
+        assert_eq!(
+            normalize_endpoint_url("http://127.0.0.1:11434/v1"),
+            "http://127.0.0.1:11434"
+        );
+        // Strips trailing /v1/
+        assert_eq!(
+            normalize_endpoint_url("http://127.0.0.1:11434/v1/"),
+            "http://127.0.0.1:11434"
+        );
+        // No /v1, just trailing slash
+        assert_eq!(
+            normalize_endpoint_url("http://127.0.0.1:11434/"),
+            "http://127.0.0.1:11434"
+        );
+        // No /v1, no trailing slash
+        assert_eq!(
+            normalize_endpoint_url("http://127.0.0.1:11434"),
+            "http://127.0.0.1:11434"
+        );
+        // HTTPS
+        assert_eq!(
+            normalize_endpoint_url("https://api.example.com"),
+            "https://api.example.com"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_build_client_auto_selects_first_model() {
+        // Mock server that serves /v1/models
+        let app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "data": [
+                        { "id": "first-model" },
+                        { "id": "second-model" }
+                    ]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let url = format!("http://{}:{}", addr.ip(), addr.port());
+
+        let effective = EffectiveRuntimeConfig {
+            model: None,
+            editor_model: None,
+            compaction_model: None,
+            approval_mode: ApprovalMode::AutoApprove,
+            local_url: Some(url),
+            gateway_url: None,
+            custom_base_url: None,
+            credentials: HyperCodeCredentials {
+                openai_api_key: None,
+                anthropic_api_key: None,
+                gemini_api_key: None,
+                antigravity_api_key: None,
+                local_api_key: None,
+                gateway_api_key: None,
+                custom_api_key: None,
+            },
+        };
+
+        let (client, model) = build_client_from_effective(&effective).await.unwrap();
+        assert_eq!(model, "first-model");
+        // Client should be built successfully
+        let _ = client;
     }
 }

@@ -77,7 +77,7 @@ impl Router {
         }
 
         // SECOND: explicit provider prefix (e.g., "llama/my-model" or "custom/org/model")
-        if model.contains('/') {
+        if model.contains('/') && !model.starts_with('/') {
             let (target_model, explicit_provider) = Self::parse_target_model(model).ok()?;
             let explicit_provider = explicit_provider?;
             match &explicit_provider {
@@ -524,5 +524,22 @@ mod tests {
         let router = Router::new(vec![]);
         let result = router.resolve("/model", &config);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_resolve_leading_slash_model_path() {
+        let config = Config {
+            api_keys: HashMap::new(),
+            routing_rules: vec![],
+            quotas: HashMap::new(),
+            model_aliases: HashMap::new(),
+            default_provider: Some(Provider::Other),
+        };
+        let router = Router::new(vec![]).with_default_provider(Some(Provider::Other));
+        let result = router.resolve("/mnt/models/qwen.gguf", &config);
+        assert!(result.is_some());
+        let (model, provider) = result.unwrap();
+        assert_eq!(model, "/mnt/models/qwen.gguf");
+        assert_eq!(provider, Provider::Other);
     }
 }

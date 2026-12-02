@@ -49,6 +49,9 @@ pub struct CliOptions {
     pub show_help: bool,
     pub use_rtk: bool,
     pub config_command: Option<ConfigCommand>,
+    pub models: bool,
+    pub models_provider: Option<String>,
+    pub models_search: Option<String>,
 }
 
 impl Default for CliOptions {
@@ -75,6 +78,9 @@ impl Default for CliOptions {
             show_help: false,
             use_rtk,
             config_command: None,
+            models: false,
+            models_provider: None,
+            models_search: None,
         }
     }
 }
@@ -233,6 +239,32 @@ impl CliOptions {
                         }
                     }
                 }
+                "models" if opts.prompt.is_none() => {
+                    opts.models = true;
+                    // Parse optional --provider and --search flags
+                    while let Some(flag) = iter.next() {
+                        match flag.as_str() {
+                            "--provider" => {
+                                opts.models_provider =
+                                    Some(iter.next().ok_or_else(|| {
+                                        "Missing value for --provider".to_string()
+                                    })?);
+                            }
+                            "--search" => {
+                                opts.models_search = Some(
+                                    iter.next()
+                                        .ok_or_else(|| "Missing value for --search".to_string())?,
+                                );
+                            }
+                            other => {
+                                return Err(format!(
+                                    "Unknown flag for 'models' subcommand: '{}'",
+                                    other
+                                ));
+                            }
+                        }
+                    }
+                }
                 positional => {
                     // Treat trailing positional argument as single-shot prompt if `-p` wasn't set
                     if opts.prompt.is_none() {
@@ -255,6 +287,7 @@ HyperCode — Provider-agnostic coding agent harness built on HyperInfer
 USAGE:
     hypercode [OPTIONS] [PROMPT]
     hypercode config list|set|unset|path
+    hypercode models [--provider <NAME>] [--search <TERM>]
 
 OPTIONS:
     -m, --model <MODEL>          Architect model name (e.g., gpt-4o, claude-3-5-sonnet-20241022,
@@ -275,6 +308,11 @@ CONFIG SUBCOMMANDS:
     hypercode config set <key> <value>   Set a config value
     hypercode config unset <key>         Remove a config value
     hypercode config path          Show config file paths
+
+MODELS SUBCOMMAND:
+    hypercode models             Discover and list all available models
+    hypercode models --provider <NAME>  Filter by provider (openai, anthropic, gemini)
+    hypercode models --search <TERM>    Search models by name or ID
 
 ENVIRONMENT VARIABLES:
     OPENAI_API_KEY               API key for OpenAI models (gpt-*)
@@ -312,6 +350,7 @@ pub enum ReplCommand {
     Model {
         role: Option<String>,
         model: Option<String>,
+        index: Option<usize>,
     },
     Config(ConfigCommand),
 }
@@ -336,16 +375,28 @@ impl ReplCommand {
                     Some(Ok(Self::Model {
                         role: None,
                         model: None,
+                        index: None,
                     }))
                 } else if parts.len() == 2 {
-                    Some(Ok(Self::Model {
-                        role: None,
-                        model: Some(parts[1].to_string()),
-                    }))
+                    let arg = parts[1];
+                    if let Ok(n) = arg.parse::<usize>() {
+                        Some(Ok(Self::Model {
+                            role: None,
+                            model: None,
+                            index: Some(n),
+                        }))
+                    } else {
+                        Some(Ok(Self::Model {
+                            role: None,
+                            model: Some(arg.to_string()),
+                            index: None,
+                        }))
+                    }
                 } else if parts.len() == 3 {
                     Some(Ok(Self::Model {
                         role: Some(parts[1].to_string()),
                         model: Some(parts[2].to_string()),
+                        index: None,
                     }))
                 } else {
                     Some(Err("Usage: /model [role] [name]".to_string()))
@@ -710,12 +761,16 @@ pub async fn build_client_and_model(
 
 /// Process a single REPL input line (slash commands or agent turn).
 /// Returns `false` when the user requests to exit (`/quit`).
+#[allow(clippy::too_many_arguments)]
 async fn process_repl_input(
     agent: &mut Agent,
     event_sink: &TerminalEventSink,
     sandbox_label: &str,
     trimmed: &str,
     viewport: Option<&mut crate::tui::TuiViewport>,
+    eff: &crate::config::EffectiveRuntimeConfig,
+    model_cache: &crate::models::ModelDiscoveryCache,
+    last_discovered: &mut Vec<crate::models::DiscoveredModelInfo>,
 ) -> bool {
     if let Some(cmd_res) = ReplCommand::parse(trimmed) {
         match cmd_res {
@@ -735,23 +790,79 @@ async fn process_repl_input(
             Ok(ReplCommand::Model {
                 role,
                 model: target,
+                index,
             }) => {
-                let msg = match (role.as_deref(), target) {
-                    (None, None) => format!(
-                        "Architect (primary): {}\nEditor:              {}\nCompaction:          {} (effective: {})",
-                        agent.model(),
-                        agent.editor_model().unwrap_or("<same as primary>"),
-                        agent.compaction_model().unwrap_or("<auto>"),
-                        agent
-                            .compaction_model()
-                            .or(agent.editor_model())
-                            .unwrap_or(agent.model()),
-                    ),
-                    (None, Some(new_model)) => {
+                let msg = match (role.as_deref(), target, index) {
+                    (None, None, None) => {
+                        // /model — show current + discover and list
+                        let resp = model_cache.get_or_discover(eff, None, false).await;
+                        *last_discovered = resp.models.clone();
+                        let current = format!(
+                            "Architect (primary): {}\nEditor:              {}\nCompaction:          {} (effective: {})\n\n",
+                            agent.model(),
+                            agent.editor_model().unwrap_or("<same as primary>"),
+                            agent.compaction_model().unwrap_or("<auto>"),
+                            agent
+                                .compaction_model()
+                                .or(agent.editor_model())
+                                .unwrap_or(agent.model()),
+                        );
+                        let listed = crate::models::format_discovered_models_numbered(
+                            &resp.models,
+                            Some(agent.model()),
+                        );
+                        format!("{}\n{}", current, listed)
+                    }
+                    (None, Some(ref name), None) if name == "list" => {
+                        // /model list — discover (cached) and list
+                        let resp = model_cache.get_or_discover(eff, None, false).await;
+                        *last_discovered = resp.models.clone();
+                        crate::models::format_discovered_models_numbered(
+                            &resp.models,
+                            Some(agent.model()),
+                        )
+                    }
+                    (None, Some(ref name), None) if name == "refresh" => {
+                        // /model refresh — force refresh and list
+                        let resp = model_cache.get_or_discover(eff, None, true).await;
+                        *last_discovered = resp.models.clone();
+                        crate::models::format_discovered_models_numbered(
+                            &resp.models,
+                            Some(agent.model()),
+                        )
+                    }
+                    (None, None, Some(n)) => {
+                        // /model <N> — select by index
+                        if last_discovered.is_empty() {
+                            let resp = model_cache.get_or_discover(eff, None, false).await;
+                            *last_discovered = resp.models;
+                        }
+                        if n >= 1 && n <= last_discovered.len() {
+                            let selected = &last_discovered[n - 1];
+                            agent.set_model(selected.id.clone());
+                            format!(
+                                "Primary (Architect) model switched to '{}' ({}).",
+                                selected.id, selected.provider
+                            )
+                        } else {
+                            let err = format!(
+                                "Invalid model index {}. Available: 1-{}",
+                                n,
+                                last_discovered.len()
+                            );
+                            eprintln!("\x1b[31m{}\x1b[0m", err);
+                            if let Some(vp) = viewport {
+                                vp.push_transcript(err);
+                            }
+                            return true;
+                        }
+                    }
+                    (None, Some(new_model), None) => {
+                        // /model <name> — switch by name
                         agent.set_model(new_model.clone());
                         format!("Primary (Architect) model switched to '{}'.", new_model)
                     }
-                    (Some("editor"), Some(new_model)) => {
+                    (Some("editor"), Some(new_model), None) => {
                         if matches!(
                             new_model.to_ascii_lowercase().as_str(),
                             "none" | "off" | "clear"
@@ -763,7 +874,7 @@ async fn process_repl_input(
                             format!("Editor model set to '{}'.", new_model)
                         }
                     }
-                    (Some("compaction"), Some(new_model)) => {
+                    (Some("compaction"), Some(new_model), None) => {
                         if matches!(
                             new_model.to_ascii_lowercase().as_str(),
                             "none" | "off" | "clear"
@@ -776,11 +887,22 @@ async fn process_repl_input(
                             format!("Compaction model set to '{}'.", new_model)
                         }
                     }
-                    (Some(other), _) => {
+                    (Some(other), _, _) => {
                         let err = format!(
                             "Unknown /model role '{}'. Use /model [editor|compaction] <name>.",
                             other
                         );
+                        eprintln!("\x1b[31m{}\x1b[0m", err);
+                        if let Some(vp) = viewport {
+                            vp.push_transcript(err);
+                        }
+                        return true;
+                    }
+                    (None, Some(_), Some(_)) => {
+                        // Should not happen given parser, but handle gracefully
+                        let err =
+                            "Invalid /model syntax. Use /model [name|N] or /model [role] <name>."
+                                .to_string();
                         eprintln!("\x1b[31m{}\x1b[0m", err);
                         if let Some(vp) = viewport {
                             vp.push_transcript(err);
@@ -975,6 +1097,18 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         local_url: opts.local_url.clone(),
     };
 
+    // Handle models discovery subcommand
+    if opts.models {
+        let output = crate::models::handle_models_command(
+            opts.models_provider,
+            opts.models_search,
+            Some(&cli_overrides),
+        )
+        .await?;
+        println!("{}", output);
+        return Ok(());
+    }
+
     let eff = resolve_effective_config(&persisted, &cli_overrides, |key| std::env::var(key).ok())?;
 
     let (client, model) = build_client_and_model(&opts).await?;
@@ -1032,7 +1166,8 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             ToolRegistry::with_default_coding_tools(),
             tool_ctx,
             ws_context,
-        );
+        )
+        .with_cli_overrides(cli_overrides);
         return server.serve_localhost(port).await;
     }
 
@@ -1055,6 +1190,8 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
     }
 
     let event_sink = TerminalEventSink::new();
+    let model_cache = crate::models::ModelDiscoveryCache::default();
+    let mut last_discovered = Vec::new();
     let mut agent = Agent::new(
         agent_config,
         client,
@@ -1130,6 +1267,9 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
                         &sandbox_label,
                         trimmed,
                         Some(&mut viewport),
+                        &eff,
+                        &model_cache,
+                        &mut last_discovered,
                     )
                     .await
                     {
@@ -1168,7 +1308,18 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             if trimmed.is_empty() {
                 continue;
             }
-            if !process_repl_input(&mut agent, &event_sink, &sandbox_label, trimmed, None).await {
+            if !process_repl_input(
+                &mut agent,
+                &event_sink,
+                &sandbox_label,
+                trimmed,
+                None,
+                &eff,
+                &model_cache,
+                &mut last_discovered,
+            )
+            .await
+            {
                 break;
             }
         }
