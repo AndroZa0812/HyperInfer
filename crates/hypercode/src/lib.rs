@@ -12,6 +12,11 @@ pub use config::{
     EffectiveRuntimeConfig, HyperCodeCredentials, HyperCodeSettings, PersistedConfig,
     ProviderSecretStatus, RedactedConfigView, RedactedProviders,
 };
+pub use models::{
+    discover_models, discover_models_detailed, discover_models_from_config, filter_models,
+    format_discovered_models_numbered, format_model_list, handle_models_command,
+    DiscoveredModelInfo, ModelDiscoveryCache, ModelDiscoveryResponse,
+};
 pub mod context;
 pub mod output_filter;
 pub mod sandbox;
@@ -39,11 +44,6 @@ pub use context::{
     model_context_profile_from_catalog, prune_old_tool_outputs, refresh_model_catalog,
     set_model_catalog, CompactionConfig, ModelContextProfile, ModelUsage, TokenAccounting,
     WorkspaceContext, INSTRUCTION_FILES,
-};
-pub use models::{
-    discover_models, discover_models_detailed, discover_models_from_config, filter_models,
-    format_discovered_models_numbered, format_model_list, handle_models_command,
-    DiscoveredModelInfo, ModelDiscoveryCache, ModelDiscoveryResponse,
 };
 pub use output_filter::{
     FilterOutcome, FilterStats, OutputFilter, OutputFilterConfig, SessionFilterSnapshot,
