@@ -20,7 +20,9 @@ pub async fn discover_models(
     let persisted = store.load()?;
     let default_overrides = crate::config::CliConfigOverrides::default();
     let cli_overrides = overrides.unwrap_or(&default_overrides);
-    let effective = crate::config::resolve_effective_config(&persisted, cli_overrides, |_| None)?;
+    let effective = crate::config::resolve_effective_config(&persisted, cli_overrides, |key| {
+        std::env::var(key).ok()
+    })?;
     discover_models_from_config(&effective).await
 }
 
@@ -91,6 +93,36 @@ pub async fn discover_models_from_config(
         {
             Ok(models) => all_models.extend(models),
             Err(e) => eprintln!("Warning: failed to discover local models: {}", e),
+        }
+    }
+
+    // Discover from gateway endpoint
+    if let Some(url) = &effective.gateway_url {
+        match discover_endpoint_models(
+            url,
+            effective.credentials.gateway_api_key.as_deref(),
+            "gateway",
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok(models) => all_models.extend(models),
+            Err(e) => eprintln!("Warning: failed to discover gateway models: {}", e),
+        }
+    }
+
+    // Discover from custom endpoint
+    if let Some(url) = &effective.custom_base_url {
+        match discover_endpoint_models(
+            url,
+            effective.credentials.custom_api_key.as_deref(),
+            "custom",
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok(models) => all_models.extend(models),
+            Err(e) => eprintln!("Warning: failed to discover custom models: {}", e),
         }
     }
 
@@ -834,5 +866,88 @@ mod tests {
         assert_eq!(response.models[0].provider, "local");
         assert_eq!(response.models[0].context_window, Some(8192));
         assert_eq!(response.models[0].source, "live");
+    }
+
+    #[tokio::test]
+    async fn test_discover_models_from_config_gateway_and_custom() {
+        // Mock gateway endpoint
+        let gateway_app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "data": [
+                        { "id": "gateway-model-1" },
+                        { "id": "gateway-model-2" }
+                    ]
+                }))
+            }),
+        );
+        let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_addr = gateway_listener.local_addr().unwrap();
+        let gateway_handle = tokio::spawn(async move {
+            axum::serve(gateway_listener, gateway_app).await.unwrap();
+        });
+
+        // Mock custom endpoint
+        let custom_app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "data": [
+                        { "id": "custom-model-1" }
+                    ]
+                }))
+            }),
+        );
+        let custom_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let custom_addr = custom_listener.local_addr().unwrap();
+        let custom_handle = tokio::spawn(async move {
+            axum::serve(custom_listener, custom_app).await.unwrap();
+        });
+
+        let gateway_url = format!("http://{}:{}", gateway_addr.ip(), gateway_addr.port());
+        let custom_url = format!("http://{}:{}", custom_addr.ip(), custom_addr.port());
+
+        let effective = EffectiveRuntimeConfig {
+            model: None,
+            editor_model: None,
+            compaction_model: None,
+            approval_mode: crate::agent::ApprovalMode::AutoApprove,
+            local_url: None,
+            gateway_url: Some(gateway_url),
+            custom_base_url: Some(custom_url),
+            credentials: crate::config::HyperCodeCredentials {
+                openai_api_key: None,
+                anthropic_api_key: None,
+                gemini_api_key: None,
+                antigravity_api_key: None,
+                local_api_key: None,
+                gateway_api_key: Some("test-gateway-key".to_string()),
+                custom_api_key: Some("test-custom-key".to_string()),
+            },
+        };
+
+        let models = discover_models_from_config(&effective).await.unwrap();
+
+        // Should discover 3 models: 2 from gateway, 1 from custom
+        assert_eq!(models.len(), 3);
+
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&"gateway-model-1"));
+        assert!(ids.contains(&"gateway-model-2"));
+        assert!(ids.contains(&"custom-model-1"));
+
+        // Verify providers are labeled correctly
+        for model in &models {
+            if model.id == "gateway-model-1" || model.id == "gateway-model-2" {
+                assert_eq!(model.provider, "gateway");
+            } else if model.id == "custom-model-1" {
+                assert_eq!(model.provider, "custom");
+            }
+        }
+
+        // Abort mock servers to prevent test hang
+        gateway_handle.abort();
+        custom_handle.abort();
     }
 }
