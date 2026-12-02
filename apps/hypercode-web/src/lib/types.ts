@@ -150,6 +150,49 @@ export interface CommandsResponse {
 	commands: SlashCommandInfo[];
 }
 
+export interface GatewayModelEntry {
+	id: string;
+	provider?: string;
+	context_window?: number;
+	input_cost_per_1m?: number;
+	output_cost_per_1m?: number;
+}
+
+export interface RolePreset {
+	id: string;
+	name: string;
+	description: string;
+	architect_model: string;
+	editor_model: string;
+	compaction_model: string;
+}
+
+export interface GatewayStatus {
+	connected: boolean;
+	configured: boolean;
+	gateway_url?: string;
+	masked_key?: string;
+	mode?: string;
+	pii_redaction_active: boolean;
+	budget_remaining_cents?: number;
+	budget_limit_cents?: number;
+	total_cost_cents?: number;
+	rpm_remaining?: number;
+	tpm_remaining?: number;
+	fleet_dashboard_url?: string;
+	models: GatewayModelEntry[];
+	presets: RolePreset[];
+	error?: string;
+}
+
+export interface ConnectGatewayRequest {
+	gateway_url: string;
+	api_key: string;
+	default_model?: string;
+	editor_model?: string;
+	compaction_model?: string;
+}
+
 export type WebStreamEvent =
 	| { type: 'turn_started'; session_id: string; prompt: string }
 	| { type: 'step_started'; step: number }

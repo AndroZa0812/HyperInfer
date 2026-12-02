@@ -1,5 +1,7 @@
 import type {
 	CommandsResponse,
+	ConnectGatewayRequest,
+	GatewayStatus,
 	GitDiffResponse,
 	McpServerActionResponse,
 	McpServerConfigInput,
@@ -83,6 +85,12 @@ export const webApi = {
 	updateConfig: (payload: UpdateConfigRequest) =>
 		fetchJson<RedactedConfigView>('/api/config', {
 			method: 'PUT',
+			body: JSON.stringify(payload)
+		}),
+	getGatewayStatus: () => fetchJson<GatewayStatus>('/api/gateway/status'),
+	connectGateway: (payload: ConnectGatewayRequest) =>
+		fetchJson<GatewayStatus>('/api/gateway/connect', {
+			method: 'POST',
 			body: JSON.stringify(payload)
 		}),
 

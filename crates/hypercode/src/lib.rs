@@ -5,6 +5,7 @@ pub mod agent;
 pub mod cli;
 pub mod commands;
 pub mod config;
+pub mod gateway;
 pub mod models;
 
 pub use config::{
@@ -12,6 +13,10 @@ pub use config::{
     validate_approval_mode, validate_endpoint_url, CliConfigOverrides, ConfigStore,
     EffectiveRuntimeConfig, HyperCodeCredentials, HyperCodeSettings, PersistedConfig,
     ProviderSecretStatus, RedactedConfigView, RedactedProviders,
+};
+pub use gateway::{
+    default_role_presets, redact_sensitive_text, redact_trajectory_payload, GatewayClient,
+    GatewayModelEntry, GatewayStatus, RolePreset, TrajectorySyncEvent, TrajectorySyncPayload,
 };
 pub use models::{
     discover_models, discover_models_detailed, discover_models_from_config, filter_models,
@@ -39,8 +44,8 @@ pub use agent::{
     ChatBackend, ChatStream, EventSink, NoopEventSink, RejectAllHandler, TurnOutcome,
 };
 pub use cli::{
-    build_client_and_model, format_tool_call_preview, run_cli, CliOptions, ConfigCommand,
-    TerminalApprovalHandler, TerminalEventSink,
+    build_client_and_model, format_tool_call_preview, run_cli, run_login_command, CliOptions,
+    ConfigCommand, LoginCommand, TerminalApprovalHandler, TerminalEventSink,
 };
 pub use commands::{
     execute_repl_command, filter_commands, find_command, generate_help, parse_repl_command,

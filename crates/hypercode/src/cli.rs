@@ -6,7 +6,8 @@ use crate::agent::{
 };
 use crate::commands::{execute_repl_command, parse_repl_command, ReplCommand};
 use crate::config::{
-    build_client_from_effective, resolve_effective_config, CliConfigOverrides, ConfigStore,
+    build_client_from_effective, resolve_effective_config, validate_endpoint_url,
+    CliConfigOverrides, ConfigStore,
 };
 use crate::context::WorkspaceContext;
 use crate::output_filter::OutputFilterConfig;
@@ -27,6 +28,13 @@ pub enum ConfigCommand {
     Set { key: String, value: String },
     Unset { key: String },
     Path,
+}
+
+/// Gateway login command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginCommand {
+    pub gateway_url: String,
+    pub api_key: String,
 }
 
 /// Parsed command-line options for the `hypercode` binary.
@@ -53,6 +61,7 @@ pub struct CliOptions {
     pub models: bool,
     pub models_provider: Option<String>,
     pub models_search: Option<String>,
+    pub login_command: Option<LoginCommand>,
 }
 
 impl Default for CliOptions {
@@ -82,6 +91,7 @@ impl Default for CliOptions {
             models: false,
             models_provider: None,
             models_search: None,
+            login_command: None,
         }
     }
 }
@@ -266,6 +276,44 @@ impl CliOptions {
                         }
                     }
                 }
+                "login" if opts.prompt.is_none() && opts.login_command.is_none() => {
+                    // Parse login subcommand: login --gateway <url> --key <vkey>
+                    let mut gateway_url = None;
+                    let mut api_key = None;
+                    loop {
+                        match iter.next() {
+                            Some(s) if s == "--gateway" || s == "--url" => {
+                                gateway_url =
+                                    Some(iter.next().ok_or_else(|| {
+                                        "Missing value for --gateway".to_string()
+                                    })?);
+                            }
+                            Some(s) if s == "--key" || s == "--api-key" => {
+                                api_key = Some(
+                                    iter.next()
+                                        .ok_or_else(|| "Missing value for --key".to_string())?,
+                                );
+                            }
+                            Some(other) if other.starts_with('-') => {
+                                return Err(format!(
+                                    "Unknown flag '{}' after 'login'. Use --gateway and --key.",
+                                    other
+                                ));
+                            }
+                            _ => break,
+                        }
+                    }
+                    let url = gateway_url.ok_or_else(|| {
+                        "Missing --gateway <url> for 'login'. Usage: hypercode login --gateway <url> --key <vkey>".to_string()
+                    })?;
+                    let key = api_key.ok_or_else(|| {
+                        "Missing --key <vkey> for 'login'. Usage: hypercode login --gateway <url> --key <vkey>".to_string()
+                    })?;
+                    opts.login_command = Some(LoginCommand {
+                        gateway_url: url,
+                        api_key: key,
+                    });
+                }
                 positional => {
                     // Treat trailing positional argument as single-shot prompt if `-p` wasn't set
                     if opts.prompt.is_none() {
@@ -289,6 +337,7 @@ USAGE:
     hypercode [OPTIONS] [PROMPT]
     hypercode config list|set|unset|path
     hypercode models [--provider <NAME>] [--search <TERM>]
+    hypercode login --gateway <url> --key <vkey>
 
 OPTIONS:
     -m, --model <MODEL>          Architect model name (e.g., gpt-4o, claude-3-5-sonnet-20241022,
@@ -314,6 +363,12 @@ MODELS SUBCOMMAND:
     hypercode models             Discover and list all available models
     hypercode models --provider <NAME>  Filter by provider (openai, anthropic, gemini)
     hypercode models --search <TERM>    Search models by name or ID
+
+GATEWAY LOGIN:
+    hypercode login --gateway <url> --key <vkey>
+        Authenticate to a HyperInfer Gateway and persist credentials.
+        --gateway / --url   Gateway base URL (e.g., https://gateway.example.com)
+        --key / --api-key   Virtual API key (vk_...)
 
 ENVIRONMENT VARIABLES:
     OPENAI_API_KEY               API key for OpenAI models (gpt-*)
@@ -603,6 +658,47 @@ pub fn format_redacted_config(view: &crate::config::RedactedConfigView) -> Strin
     out
 }
 
+/// Execute a gateway login subcommand and return the output string.
+pub async fn run_login_command(store: &ConfigStore, cmd: &LoginCommand) -> Result<String, String> {
+    // Validate gateway URL
+    validate_endpoint_url(&cmd.gateway_url)?;
+
+    // Validate API key
+    if cmd.api_key.trim().is_empty() {
+        return Err("API key must not be empty".to_string());
+    }
+
+    // Persist credentials
+    store.set_key("gateway_url", &cmd.gateway_url)?;
+    store.set_key("gateway_api_key", &cmd.api_key)?;
+
+    // Probe the gateway
+    let client = crate::gateway::GatewayClient::new(&cmd.gateway_url, Some(cmd.api_key.clone()))?;
+    let probe = client.probe().await;
+
+    let connected = probe.connected;
+    let model_count = probe.models.len();
+    let pii_active = probe.pii_redaction_active;
+    let dashboard = probe.fleet_dashboard_url.clone();
+
+    let mut out = String::new();
+    out.push_str("Gateway login successful.\n");
+    out.push_str(&format!("  Gateway: {}\n", cmd.gateway_url));
+    out.push_str("  API Key: [redacted]\n");
+    out.push_str(&format!("  Connected: {}\n", connected));
+    out.push_str(&format!("  Models: {}\n", model_count));
+    out.push_str(&format!("  PII Redaction: {}\n", pii_active));
+    if let Some(url) = dashboard {
+        out.push_str(&format!("  Dashboard: {}\n", url));
+    }
+    if !connected {
+        if let Some(ref err) = probe.error {
+            out.push_str(&format!("  Error: {}\n", err));
+        }
+    }
+    Ok(out)
+}
+
 /// Execute a config subcommand and return the output string.
 pub fn run_config_command(store: &ConfigStore, cmd: &ConfigCommand) -> Result<String, String> {
     match cmd {
@@ -883,6 +979,14 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
     if let Some(ref cmd) = opts.config_command {
         let store = ConfigStore::default_location()?;
         let out = run_config_command(&store, cmd)?;
+        println!("{}", out);
+        return Ok(());
+    }
+
+    // Handle login subcommand before building any LLM client
+    if let Some(ref cmd) = opts.login_command {
+        let store = ConfigStore::default_location()?;
+        let out = run_login_command(&store, cmd).await?;
         println!("{}", out);
         return Ok(());
     }
