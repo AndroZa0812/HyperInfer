@@ -3,7 +3,8 @@
 
 use std::io::{self, IsTerminal, Write};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crate::line_editor::{EditorAction, LineEditor};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 /// Terminal dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +127,66 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// Estimate the terminal display width of a single character.
+/// Wide CJK/emoji characters take 2 columns; combining marks take 0.
+pub fn char_display_width(c: char) -> usize {
+    if c.is_control() {
+        return 0;
+    }
+    let code = c as u32;
+    // Combining diacritical marks
+    if (0x0300..=0x036F).contains(&code)
+        || (0x1AB0..=0x1AFF).contains(&code)
+        || (0x1DC0..=0x1DFF).contains(&code)
+        || (0x20D0..=0x20FF).contains(&code)
+        || (0xFE00..=0xFE0F).contains(&code)
+        || (0xFE20..=0xFE2F).contains(&code)
+    {
+        return 0;
+    }
+    // Wide East Asian / CJK / Hangul / Fullwidth / Emoji ranges
+    if (0x1100..=0x115F).contains(&code)
+        || (0x2329..=0x232A).contains(&code)
+        || (0x2E80..=0xA4CF).contains(&code)
+        || (0xAC00..=0xD7A3).contains(&code)
+        || (0xF900..=0xFAFF).contains(&code)
+        || (0xFE10..=0xFE19).contains(&code)
+        || (0xFE30..=0xFE6F).contains(&code)
+        || (0xFF00..=0xFF60).contains(&code)
+        || (0xFFE0..=0xFFE6).contains(&code)
+        || (0x1F300..=0x1FAFF).contains(&code)
+        || (0x20000..=0x3FFFD).contains(&code)
+    {
+        return 2;
+    }
+    1
+}
+
+/// Wrap text strictly by display width (no whitespace dropping).
+fn wrap_chars(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut col_width = 0usize;
+    for ch in text.chars() {
+        let ch_w = char_display_width(ch);
+        if col_width > 0 && col_width + ch_w > width {
+            lines.push(current);
+            current = String::new();
+            col_width = 0;
+        }
+        current.push(ch);
+        col_width += ch_w;
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
 /// Format a diff preview to fit within the given width.
 pub fn format_diff_preview_for_width(diff: &str, width: u16) -> String {
     let width = width.max(20) as usize;
@@ -161,6 +222,9 @@ pub struct TuiViewport {
     pub input_buffer: String,
     pub cursor_chars: usize,
     pub popup_items: Vec<String>,
+    pub editor: LineEditor,
+    pub popup_selected: Option<usize>,
+    pub scroll_offset: usize,
 }
 
 impl TuiViewport {
@@ -174,6 +238,23 @@ impl TuiViewport {
             input_buffer: String::new(),
             cursor_chars: 0,
             popup_items: Vec::new(),
+            editor: LineEditor::new(),
+            popup_selected: None,
+            scroll_offset: 0,
+        }
+    }
+
+    fn sync_from_editor(&mut self) {
+        self.input_buffer = self.editor.buffer().to_string();
+        self.cursor_chars = self.editor.cursor_chars();
+    }
+
+    fn sync_to_editor(&mut self) {
+        if self.input_buffer != self.editor.buffer() {
+            self.editor.set_buffer(self.input_buffer.clone());
+        }
+        if self.cursor_chars != self.editor.cursor_chars() {
+            self.editor.set_cursor_chars(self.cursor_chars);
         }
     }
 
@@ -182,24 +263,205 @@ impl TuiViewport {
             cols: cols.max(20),
             rows: rows.max(6),
         };
+        self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset());
     }
 
     pub fn push_transcript(&mut self, line: impl Into<String>) {
         self.transcript.push(line.into());
+        self.scroll_offset = 0;
     }
 
     pub fn clear_transcript(&mut self) {
         self.transcript.clear();
+        self.scroll_offset = 0;
+    }
+
+    pub fn set_popup_items(&mut self, items: Vec<String>) {
+        self.popup_items = items;
+        self.popup_selected = if self.popup_items.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+    }
+
+    pub fn clear_popup(&mut self) {
+        self.popup_items.clear();
+        self.popup_selected = None;
+    }
+
+    fn status_lines(&self) -> Vec<String> {
+        if self.status_bar.is_empty() {
+            Vec::new()
+        } else {
+            wrap_text(&self.status_bar, self.size.cols as usize)
+        }
+    }
+
+    fn prompt_lines(&self) -> Vec<String> {
+        wrap_chars(
+            &format!("{}{}", self.prompt_label, self.input_buffer),
+            self.size.cols as usize,
+        )
+    }
+
+    fn available_transcript_rows(&self) -> usize {
+        (self.size.rows as usize).saturating_sub(
+            3 + self.prompt_lines().len() + self.popup_items.len() + self.status_lines().len(),
+        )
+    }
+
+    fn wrapped_transcript(&self) -> Vec<String> {
+        self.transcript
+            .iter()
+            .flat_map(|line| wrap_text(line, self.size.cols as usize))
+            .collect()
+    }
+
+    pub fn max_scroll_offset(&self) -> usize {
+        self.wrapped_transcript()
+            .len()
+            .saturating_sub(self.available_transcript_rows())
+    }
+
+    pub fn scroll_up(&mut self, lines: usize) {
+        self.scroll_offset = self
+            .scroll_offset
+            .saturating_add(lines)
+            .min(self.max_scroll_offset());
+    }
+
+    pub fn scroll_down(&mut self, lines: usize) {
+        self.scroll_offset = self.scroll_offset.saturating_sub(lines);
     }
 
     /// Compute the wrapped (row, col) position of the cursor within the prompt line.
     pub fn cursor_row_col(&self) -> (u16, u16) {
-        let prompt_len = self.prompt_label.chars().count();
-        let target = prompt_len + self.cursor_chars.min(self.input_buffer.chars().count());
         let width = (self.size.cols as usize).max(1);
-        let row = target / width;
-        let col = target % width;
+        let mut row = 0usize;
+        let mut col = 0usize;
+        for ch in self
+            .prompt_label
+            .chars()
+            .chain(self.input_buffer.chars().take(self.cursor_chars))
+        {
+            let w = char_display_width(ch);
+            if col > 0 && col + w > width {
+                row += 1;
+                col = 0;
+            }
+            col += w;
+            if col >= width {
+                row += 1;
+                col = 0;
+            }
+        }
         (row as u16, col as u16)
+    }
+
+    /// Compute the absolute terminal cursor position (0-based row, col) in the rendered frame.
+    pub fn terminal_cursor_position(&self) -> (u16, u16) {
+        let available = self.available_transcript_rows();
+        let total = self.wrapped_transcript().len();
+        let visible_transcript_count = total.min(available);
+        let base_row =
+            3 + visible_transcript_count + self.popup_items.len() + self.status_lines().len();
+        let (prompt_row, prompt_col) = self.cursor_row_col();
+        let row =
+            (base_row + prompt_row as usize).min(self.size.rows.saturating_sub(1) as usize) as u16;
+        let col = prompt_col.min(self.size.cols.saturating_sub(1));
+        (row, col)
+    }
+
+    /// Handle a key event, delegating to the line editor and managing popup/scroll state.
+    pub fn handle_key_event(&mut self, key: KeyEvent) -> EditorAction {
+        if key.kind == KeyEventKind::Release {
+            return EditorAction::Continue;
+        }
+        self.sync_to_editor();
+
+        // Transcript scrolling
+        match key.code {
+            KeyCode::PageUp => {
+                let lines = self.available_transcript_rows().saturating_sub(1).max(1);
+                self.scroll_up(lines);
+                return EditorAction::Redraw;
+            }
+            KeyCode::PageDown => {
+                let lines = self.available_transcript_rows().saturating_sub(1).max(1);
+                self.scroll_down(lines);
+                return EditorAction::Redraw;
+            }
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.scroll_up(1);
+                return EditorAction::Redraw;
+            }
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.scroll_down(1);
+                return EditorAction::Redraw;
+            }
+            _ => {}
+        }
+
+        // Popup navigation
+        if !self.popup_items.is_empty() {
+            match key.code {
+                KeyCode::Up => {
+                    let len = self.popup_items.len();
+                    self.popup_selected = Some(match self.popup_selected {
+                        Some(0) | None => len - 1,
+                        Some(idx) => (idx.min(len - 1)).saturating_sub(1),
+                    });
+                    return EditorAction::Redraw;
+                }
+                KeyCode::Down => {
+                    let len = self.popup_items.len();
+                    self.popup_selected = Some(match self.popup_selected {
+                        None => 0,
+                        Some(idx) if idx + 1 >= len => 0,
+                        Some(idx) => idx + 1,
+                    });
+                    return EditorAction::Redraw;
+                }
+                KeyCode::Esc => {
+                    self.clear_popup();
+                    return EditorAction::Redraw;
+                }
+                KeyCode::Tab => {
+                    if let Some(item) = self
+                        .popup_selected
+                        .and_then(|idx| self.popup_items.get(idx))
+                        .cloned()
+                    {
+                        self.editor.set_buffer(item);
+                        self.clear_popup();
+                        self.sync_from_editor();
+                        return EditorAction::Redraw;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Delegate to line editor
+        let action = self.editor.handle_key(key);
+        self.sync_from_editor();
+
+        match &action {
+            EditorAction::Submit(_) => {
+                self.clear_popup();
+                self.scroll_offset = 0;
+            }
+            EditorAction::Redraw
+                if key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.clear_popup();
+            }
+            _ => {}
+        }
+
+        action
     }
 
     /// Render the full viewport frame.
@@ -209,42 +471,35 @@ impl TuiViewport {
         out.push_str(&render_banner(&self.title, self.size.cols));
         out.push('\n');
 
-        let status_lines = if self.status_bar.is_empty() {
-            Vec::new()
-        } else {
-            wrap_text(&self.status_bar, self.size.cols as usize)
-        };
-        let reserved = 4 + self.popup_items.len() + status_lines.len();
-        let available_rows = (self.size.rows as usize).saturating_sub(reserved);
-        let wrapped_transcript: Vec<String> = self
-            .transcript
-            .iter()
-            .flat_map(|line| wrap_text(line, self.size.cols as usize))
-            .collect();
-
-        let visible = wrapped_transcript
-            .iter()
-            .rev()
-            .take(available_rows)
-            .collect::<Vec<_>>();
-        for line in visible.iter().rev() {
+        let available_rows = self.available_transcript_rows();
+        let wrapped_transcript = self.wrapped_transcript();
+        let total = wrapped_transcript.len();
+        let max_scroll = self.max_scroll_offset();
+        let effective_scroll = self.scroll_offset.min(max_scroll);
+        let end = total.saturating_sub(effective_scroll);
+        let start = end.saturating_sub(available_rows);
+        let visible = &wrapped_transcript[start..end];
+        for line in visible {
             out.push_str(line);
             out.push('\n');
         }
 
-        for item in &self.popup_items {
-            out.push_str(item);
+        for (i, item) in self.popup_items.iter().enumerate() {
+            if self.popup_selected == Some(i) {
+                out.push_str(&format!("\x1b[7m> {}\x1b[0m", item));
+            } else {
+                out.push_str(&format!("  {}", item));
+            }
             out.push('\n');
         }
 
-        for line in &status_lines {
+        for line in &self.status_lines() {
             out.push_str(line);
             out.push('\n');
         }
 
-        let prompt = format!("{}{}", self.prompt_label, self.input_buffer);
-        let wrapped_prompt = wrap_text(&prompt, self.size.cols as usize);
-        for (i, line) in wrapped_prompt.iter().enumerate() {
+        let prompt_lines = self.prompt_lines();
+        for (i, line) in prompt_lines.iter().enumerate() {
             if i > 0 {
                 out.push('\n');
             }
@@ -258,10 +513,18 @@ impl TuiViewport {
 /// Read an interactive line with resize detection and responsive rerendering.
 pub fn read_interactive_line(viewport: &mut TuiViewport) -> io::Result<Option<String>> {
     let _guard = RawModeGuard::enter()?;
+    viewport.sync_to_editor();
 
     let redraw = |vp: &TuiViewport| {
         let frame = vp.render_frame().replace('\n', "\r\n");
-        let _ = write!(io::stdout(), "\x1b[2J\x1b[H{}", frame);
+        let (cur_row, cur_col) = vp.terminal_cursor_position();
+        let _ = write!(
+            io::stdout(),
+            "\x1b[2J\x1b[H{}\x1b[{};{}H",
+            frame,
+            cur_row + 1,
+            cur_col + 1
+        );
         let _ = io::stdout().flush();
     };
 
@@ -275,48 +538,21 @@ pub fn read_interactive_line(viewport: &mut TuiViewport) -> io::Result<Option<St
                 viewport.on_resize(cols, rows);
                 redraw(viewport);
             }
-            Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-                KeyCode::Enter => {
-                    let line = viewport.input_buffer.clone();
-                    viewport.input_buffer.clear();
-                    viewport.cursor_chars = 0;
+            Event::Key(key) => match viewport.handle_key_event(key) {
+                EditorAction::Submit(line) => {
                     let _ = write!(io::stdout(), "\r\n");
                     let _ = io::stdout().flush();
                     return Ok(Some(line));
                 }
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    viewport.input_buffer.clear();
-                    viewport.cursor_chars = 0;
-                    redraw(viewport);
-                }
-                KeyCode::Char('d')
-                    if key.modifiers.contains(KeyModifiers::CONTROL)
-                        && viewport.input_buffer.is_empty() =>
-                {
+                EditorAction::Eof => {
                     let _ = write!(io::stdout(), "\r\n");
                     let _ = io::stdout().flush();
                     return Ok(None);
                 }
-                KeyCode::Backspace => {
-                    if viewport.cursor_chars > 0 {
-                        let mut chars: Vec<char> = viewport.input_buffer.chars().collect();
-                        if viewport.cursor_chars <= chars.len() {
-                            chars.remove(viewport.cursor_chars - 1);
-                            viewport.input_buffer = chars.into_iter().collect();
-                            viewport.cursor_chars -= 1;
-                        }
-                    }
+                EditorAction::Redraw => {
                     redraw(viewport);
                 }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    let mut chars: Vec<char> = viewport.input_buffer.chars().collect();
-                    let pos = viewport.cursor_chars.min(chars.len());
-                    chars.insert(pos, c);
-                    viewport.input_buffer = chars.into_iter().collect();
-                    viewport.cursor_chars = pos + 1;
-                    redraw(viewport);
-                }
-                _ => {}
+                EditorAction::Continue => {}
             },
             _ => {}
         }
@@ -432,5 +668,181 @@ mod tests {
         vp.on_resize(100, 30);
         let frame3 = vp.render_frame();
         assert!(frame3.contains("Test"));
+    }
+
+    #[test]
+    fn test_popup_navigation_tab_and_esc() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.editor.push_history("previous".to_string());
+        vp.set_popup_items(vec!["/help".into(), "/tokens".into(), "/quit".into()]);
+
+        // Up wraps to last item
+        vp.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(vp.popup_selected, Some(2));
+
+        // Down wraps to first item
+        vp.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(vp.popup_selected, Some(0));
+
+        // History not touched
+        assert_eq!(vp.editor.history(), vec!["previous"]);
+
+        // Render highlights selected
+        let frame = vp.render_frame();
+        assert!(frame.contains("> /help"));
+
+        // Tab fills input and clears popup
+        vp.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(vp.input_buffer, "/help");
+        assert!(vp.popup_items.is_empty());
+
+        // Esc clears popup
+        vp.set_popup_items(vec!["/a".into(), "/b".into()]);
+        vp.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(vp.popup_items.is_empty());
+    }
+
+    #[test]
+    fn test_transcript_scrolling_bounds_and_render() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 40, rows: 12 });
+        for i in 0..25 {
+            vp.push_transcript(format!("line {}", i));
+        }
+
+        // PageUp scrolls up
+        vp.handle_key_event(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert!(vp.scroll_offset > 0);
+
+        // PageDown scrolls down
+        vp.handle_key_event(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert!(vp.scroll_offset == 0);
+
+        // Shift+Up scrolls up one
+        vp.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(vp.scroll_offset, 1);
+
+        // Shift+Down scrolls down one
+        vp.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(vp.scroll_offset, 0);
+
+        // Scroll offset clamps to max
+        vp.scroll_up(9999);
+        assert_eq!(vp.scroll_offset, vp.max_scroll_offset());
+
+        // Render shows earlier lines when scrolled up
+        vp.scroll_offset = 10;
+        let frame = vp.render_frame();
+        assert!(frame.contains("line 10"));
+
+        // push_transcript resets scroll
+        vp.scroll_offset = 5;
+        vp.push_transcript("new line");
+        assert_eq!(vp.scroll_offset, 0);
+
+        // on_resize clamps scroll_offset
+        vp.scroll_offset = 100;
+        vp.on_resize(40, 12);
+        assert!(vp.scroll_offset <= vp.max_scroll_offset());
+    }
+
+    #[test]
+    fn test_terminal_cursor_position_midline_utf8_and_wrapped() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.input_buffer = "héllo 🚀 世界".to_string();
+        vp.cursor_chars = 3;
+
+        let (row, col) = vp.cursor_row_col();
+        // prompt_label is "hypercode> " = 11 chars, cursor at 3 into input
+        assert_eq!(col, 14);
+        assert_eq!(row, 0);
+
+        let (_trow, tcol) = vp.terminal_cursor_position();
+        assert_eq!(tcol, 14);
+
+        // Wrapped prompt wider than cols
+        vp.size = TerminalSize { cols: 20, rows: 12 };
+        vp.input_buffer = "long input that wraps".to_string();
+        vp.cursor_chars = 25;
+        let (wrow, wcol) = vp.cursor_row_col();
+        assert!(wrow > 0);
+        assert!(wcol < 20);
+    }
+
+    #[test]
+    fn test_viewport_handle_key_event_end_to_end() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+
+        // Type "hlo", move left twice, type 'e', submit
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, EditorAction::Submit(s) if s == "helo"));
+
+        // History recall
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert_eq!(vp.input_buffer, "draft");
+
+        vp.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(vp.input_buffer, "helo");
+
+        vp.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(vp.input_buffer, "draft");
+
+        // Ctrl+C clears input buffer and popup
+        vp.set_popup_items(vec!["/test".into()]);
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(vp.input_buffer.is_empty());
+        assert!(vp.popup_items.is_empty());
+        assert_eq!(vp.popup_selected, None);
+
+        // Ctrl+D on empty buffer returns Eof
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(matches!(action, EditorAction::Eof));
+    }
+
+    #[test]
+    fn test_direct_input_buffer_mutation_syncs_to_editor() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        // Directly mutate the public fields (simulating caller behavior)
+        vp.input_buffer = "hello".to_string();
+        vp.cursor_chars = 2;
+        // Now handle a key event — should sync to editor first, not overwrite
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        assert_eq!(vp.input_buffer, "heXllo");
+        assert_eq!(vp.cursor_chars, 3);
+    }
+
+    #[test]
+    fn test_char_display_width_and_wide_cursor_position() {
+        // ASCII
+        assert_eq!(char_display_width('A'), 1);
+        assert_eq!(char_display_width(' '), 1);
+        // Combining mark
+        assert_eq!(char_display_width('\u{0301}'), 0);
+        // CJK
+        assert_eq!(char_display_width('世'), 2);
+        assert_eq!(char_display_width('界'), 2);
+        // Emoji
+        assert_eq!(char_display_width('🚀'), 2);
+        // Hangul
+        assert_eq!(char_display_width('한'), 2);
+
+        // Cursor position with wide characters
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.input_buffer = "héllo 🚀 世界".to_string();
+        // cursor_chars = 9 means after "héllo 🚀 世" (9 codepoints)
+        // Display width: "hypercode> " (11) + "héllo " (6) + "🚀" (2) + " " (1) + "世" (2) = 22
+        vp.cursor_chars = 9;
+        let (row, col) = vp.cursor_row_col();
+        assert_eq!(row, 0);
+        assert_eq!(col, 22);
     }
 }
