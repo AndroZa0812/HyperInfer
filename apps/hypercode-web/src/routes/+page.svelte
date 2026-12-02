@@ -7,6 +7,7 @@
 		PendingApprovalInfo,
 		SessionDetail,
 		SessionSummary,
+		SlashCommandInfo,
 		SubagentStatusEntry,
 		WebChatMessage,
 		WebInfo,
@@ -44,6 +45,37 @@
 	let currentStep = $state(0);
 	let lastUsage = $state<{ input: number; output: number; steps: number } | null>(null);
 	let streamError = $state('');
+
+	// Slash command palette state
+	let slashCommands = $state<SlashCommandInfo[]>([]);
+	let paletteDismissed = $state(false);
+	let paletteSelectedIndex = $state(0);
+
+	// Live session settings (updated by /model, /approval, /compact commands)
+	let activeModel = $state<string | null>(null);
+	let activeApprovalMode = $state<string | null>(null);
+	let lastCompacted = $state<{ before: number; after: number } | null>(null);
+
+	// Derived: detect when user is typing a slash command
+	let paletteQuery = $derived(
+		promptText.startsWith('/') && !/\s/.test(promptText) ? promptText.slice(1).toLowerCase() : null
+	);
+
+	// Derived: filter commands matching the query
+	let filteredCommands = $derived(
+		paletteQuery !== null && !paletteDismissed
+			? slashCommands.filter(
+					(cmd) =>
+						cmd.name.toLowerCase().startsWith(paletteQuery!) ||
+						cmd.aliases.some((a) => a.toLowerCase().startsWith(paletteQuery!))
+			  )
+			: []
+	);
+
+	// Derived: is the palette currently open?
+	let paletteOpen = $derived(
+		paletteQuery !== null && !paletteDismissed && filteredCommands.length > 0 && !streaming
+	);
 
 	let rightTab = $state<'diffs' | 'output' | 'subagents'>('diffs');
 	let gitDiff = $state<GitDiffResponse>({ branch: null, files: [], diff: '' });
@@ -128,14 +160,18 @@
 
 	async function bootstrapWorkspace() {
 		try {
-			const [infoRes, listRes, diffRes] = await Promise.all([
+			const [infoRes, listRes, diffRes, cmdsRes] = await Promise.all([
 				webApi.getInfo(),
 				webApi.listSessions(),
-				webApi.getGitDiff()
+				webApi.getGitDiff(),
+				webApi.getCommands()
 			]);
 			info = infoRes;
 			sessions = listRes;
 			gitDiff = diffRes;
+			slashCommands = cmdsRes.commands;
+			activeModel = infoRes.model;
+			activeApprovalMode = infoRes.approval_mode;
 
 			try {
 				const infoRes = await webApi.listModels();
@@ -171,6 +207,7 @@
 			subagents = detail.subagents;
 			pendingApprovals = detail.pending_approvals;
 			if (detail.model) activeModel = detail.model;
+			if (detail.approval_mode) activeApprovalMode = detail.approval_mode;
 		} catch (e) {
 			console.error('Failed to load session', e);
 		}
@@ -210,6 +247,18 @@
 			console.warn('Failed to refresh models', e);
 		} finally {
 			modelsLoading = false;
+		}
+	}
+
+	function applyPaletteSelection(cmd: SlashCommandInfo, executeImmediately = false) {
+		const takesArgs = cmd.usage.includes('[');
+		if (executeImmediately && !takesArgs) {
+			promptText = '/' + cmd.name;
+			paletteDismissed = true;
+			sendPrompt();
+		} else {
+			promptText = '/' + cmd.name + (takesArgs ? ' ' : '');
+			paletteDismissed = true;
 		}
 	}
 
@@ -293,6 +342,51 @@
 						}
 						break;
 					}
+					case 'context_compacted':
+						lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
+						break;
+					case 'command_result':
+						streaming = false;
+						if (ev.model) {
+							activeModel = ev.model;
+							if (info) info = { ...info, model: ev.model };
+						}
+						if (ev.approval_mode) {
+							activeApprovalMode = ev.approval_mode;
+							if (info) info = { ...info, approval_mode: ev.approval_mode };
+						}
+						if (ev.tokens_before !== undefined && ev.tokens_after !== undefined) {
+							lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
+						}
+						if (ev.cleared) {
+							messages = [
+								{
+									id: `cmd-${Date.now()}`,
+									role: 'command',
+									command: ev.command,
+									content: ev.output,
+									is_error: ev.is_error,
+									timestamp: new Date().toISOString()
+								}
+							];
+							commandLogs = [];
+						} else {
+							messages = [
+								...messages,
+								{
+									id: `cmd-${Date.now()}`,
+									role: 'command',
+									command: ev.command,
+									content: ev.output,
+									is_error: ev.is_error,
+									timestamp: new Date().toISOString()
+								}
+							];
+						}
+						webApi.listSessions().then((list) => {
+							sessions = list;
+						});
+						break;
 					case 'turn_completed':
 						streaming = false;
 						messages = [
@@ -445,11 +539,11 @@
 						{info.workspace}
 					</p>
 					<div class="flex flex-wrap gap-1">
-						<Badge variant="info" label={info.model} />
+						<Badge variant="info" label={activeModel ?? info.model} />
 						{#if info.git_branch}
 							<Badge variant="neutral" label={info.git_branch} />
 						{/if}
-						<Badge variant="warning" label={info.approval_mode} />
+						<Badge variant="warning" label={activeApprovalMode ?? info.approval_mode} />
 					</div>
 				</div>
 			{/if}
@@ -466,6 +560,9 @@
 						<span class="text-xs font-mono text-[var(--on-surface-variant)]">
 							{lastUsage.steps} steps · {lastUsage.input} in / {lastUsage.output} out
 						</span>
+					{/if}
+					{#if lastCompacted}
+						<Badge variant="success" label={`Compacted: ${lastCompacted.before} → ${lastCompacted.after} tokens`} />
 					{/if}
 				</div>
 				<div class="flex items-center gap-2">
@@ -494,18 +591,36 @@
 				{/if}
 
 				{#each messages as msg}
-					<div class="flex {msg.role === 'user' ? 'justify-end' : 'justify-start'}">
-						<div
-							class="max-w-2xl rounded-xl px-4 py-3 text-sm {msg.role === 'user'
-								? 'bg-[var(--primary)]/15 text-[var(--on-surface)]'
-								: 'bg-[var(--surface-container-lowest)] border border-[var(--ghost-border)] text-[var(--on-surface)]'}"
-						>
-							<p class="text-[10px] uppercase tracking-wider text-[var(--on-surface-variant)] mb-1">
-								{msg.role}
-							</p>
-							<div class="whitespace-pre-wrap break-words font-sans">{msg.content}</div>
+					{#if msg.role === 'command'}
+						<div class="flex justify-start">
+							<div
+								class="max-w-2xl rounded-xl px-4 py-3 text-sm font-mono {msg.is_error
+									? 'bg-[var(--error-container)]/20 border border-[var(--error)]/40 text-[var(--error)]'
+									: 'bg-[var(--surface-container-lowest)] border border-[var(--primary)]/30 text-[var(--on-surface)]'}"
+							>
+								<div class="flex items-center gap-2 mb-1">
+									<Badge variant="info" label={msg.command ?? 'command'} />
+									{#if msg.is_error}
+										<Badge variant="error" label="error" />
+									{/if}
+								</div>
+								<div class="whitespace-pre-wrap break-words text-xs">{msg.content}</div>
+							</div>
 						</div>
-					</div>
+					{:else}
+						<div class="flex {msg.role === 'user' ? 'justify-end' : 'justify-start'}">
+							<div
+								class="max-w-2xl rounded-xl px-4 py-3 text-sm {msg.role === 'user'
+									? 'bg-[var(--primary)]/15 text-[var(--on-surface)]'
+									: 'bg-[var(--surface-container-lowest)] border border-[var(--ghost-border)] text-[var(--on-surface)]'}"
+							>
+								<p class="text-[10px] uppercase tracking-wider text-[var(--on-surface-variant)] mb-1">
+									{msg.role}
+								</p>
+								<div class="whitespace-pre-wrap break-words font-sans">{msg.content}</div>
+							</div>
+						</div>
+					{/if}
 				{/each}
 
 				{#if streamingDelta}
@@ -558,29 +673,92 @@
 				{/if}
 			</div>
 
-			<form
-				onsubmit={sendPrompt}
-				class="p-4 border-t border-[var(--ghost-border)] bg-[var(--surface-container-lowest)] flex gap-2 items-end"
-			>
-				<textarea
-					bind:value={promptText}
-					rows="2"
-					placeholder="Describe a task for HyperCode..."
-					disabled={streaming}
-					onkeydown={(e) => {
-						if (e.key === 'Enter' && !e.shiftKey) {
-							e.preventDefault();
-							sendPrompt();
-						}
-					}}
-					class="flex-1 px-4 py-2.5 bg-[var(--surface-container-low)] text-[var(--on-surface)] placeholder:text-[var(--outline)] rounded-lg border-b-2 border-b-[var(--outline-variant)] focus:border-b-[var(--primary)] outline-none text-sm resize-none"
-				></textarea>
-				{#if streaming}
-					<Button variant="secondary" onclick={cancelTurn}>Cancel</Button>
-				{:else}
-					<Button type="submit" disabled={!promptText.trim()}>Send</Button>
+			<div class="relative">
+				{#if paletteOpen}
+					<div
+						role="listbox"
+						aria-label="Slash commands"
+						data-testid="slash-command-palette"
+						class="absolute bottom-full left-0 right-0 mb-2 bg-[var(--surface-container)] border border-[var(--ghost-border)] rounded-xl shadow-lg max-h-64 overflow-y-auto z-10"
+					>
+						{#each filteredCommands as cmd, i}
+							<button
+								type="button"
+								role="option"
+								aria-selected={i === paletteSelectedIndex}
+								onclick={() => applyPaletteSelection(cmd, true)}
+								class="w-full text-left px-4 py-3 text-sm cursor-pointer transition-colors {i === paletteSelectedIndex
+									? 'bg-[var(--primary)]/15 text-[var(--primary)]'
+									: 'text-[var(--on-surface)] hover:bg-[var(--surface-container-low)]'}"
+							>
+								<div class="flex items-center gap-2">
+									<span class="font-mono font-semibold">/{cmd.name}</span>
+									{#if cmd.aliases.length > 0}
+										<span class="text-xs text-[var(--on-surface-variant)]">({cmd.aliases.join(', ')})</span>
+									{/if}
+								</div>
+								<p class="text-xs text-[var(--on-surface-variant)] mt-0.5">{cmd.description}</p>
+								<p class="text-xs font-mono text-[var(--outline)] mt-0.5">{cmd.usage}</p>
+							</button>
+						{/each}
+					</div>
 				{/if}
-			</form>
+
+				<form
+					onsubmit={sendPrompt}
+					class="p-4 border-t border-[var(--ghost-border)] bg-[var(--surface-container-lowest)] flex gap-2 items-end"
+				>
+					<textarea
+						bind:value={promptText}
+						rows="2"
+						placeholder="Describe a task for HyperCode..."
+						disabled={streaming}
+						oninput={() => {
+							paletteDismissed = false;
+							paletteSelectedIndex = 0;
+						}}
+						onkeydown={(e) => {
+							if (paletteOpen) {
+								if (e.key === 'ArrowDown') {
+									e.preventDefault();
+									paletteSelectedIndex = (paletteSelectedIndex + 1) % filteredCommands.length;
+								} else if (e.key === 'ArrowUp') {
+									e.preventDefault();
+									paletteSelectedIndex = (paletteSelectedIndex - 1 + filteredCommands.length) % filteredCommands.length;
+								} else if (e.key === 'Tab') {
+									e.preventDefault();
+									applyPaletteSelection(filteredCommands[paletteSelectedIndex], false);
+								} else if (e.key === 'Escape') {
+									e.preventDefault();
+									paletteDismissed = true;
+								} else if (e.key === 'Enter' && !e.shiftKey) {
+									e.preventDefault();
+									const typed = promptText.trim().slice(1).toLowerCase();
+									const isExact = filteredCommands.some(
+										(c) => c.name === typed || c.aliases.includes(typed)
+									);
+									if (isExact) {
+										sendPrompt();
+									} else {
+										applyPaletteSelection(filteredCommands[paletteSelectedIndex], true);
+									}
+								}
+							} else {
+								if (e.key === 'Enter' && !e.shiftKey) {
+									e.preventDefault();
+									sendPrompt();
+								}
+							}
+						}}
+						class="flex-1 px-4 py-2.5 bg-[var(--surface-container-low)] text-[var(--on-surface)] placeholder:text-[var(--outline)] rounded-lg border-b-2 border-b-[var(--outline-variant)] focus:border-b-[var(--primary)] outline-none text-sm resize-none"
+					></textarea>
+					{#if streaming}
+						<Button variant="secondary" onclick={cancelTurn}>Cancel</Button>
+					{:else}
+						<Button type="submit" disabled={!promptText.trim()}>Send</Button>
+					{/if}
+				</form>
+			</div>
 		</main>
 
 		<!-- Right Inspector Drawer: Live Diffs, Command Output, Subagents -->

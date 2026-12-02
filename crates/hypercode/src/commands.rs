@@ -1,0 +1,693 @@
+//! Centralized slash command system for HyperCode.
+//!
+//! Provides command metadata, parsing, filtering, autocomplete, and execution
+//! shared across CLI, TUI, and web interfaces.
+
+use crate::agent::{Agent, ApprovalMode};
+use crate::cli::{run_config_command, ConfigCommand};
+use crate::config::ConfigStore;
+use std::path::PathBuf;
+
+/// Metadata for a single slash command.
+#[derive(Debug, Clone)]
+pub struct SlashCommandSpec {
+    /// Primary command name (without leading slash).
+    pub name: &'static str,
+    /// Alternative names (without leading slashes).
+    pub aliases: &'static [&'static str],
+    /// Short description shown in help and autocomplete.
+    pub description: &'static str,
+    /// Usage template with placeholders.
+    pub usage: &'static str,
+}
+
+/// Registry of all slash commands.
+pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
+    SlashCommandSpec {
+        name: "help",
+        aliases: &["h", "?"],
+        description: "Show available slash commands",
+        usage: "/help",
+    },
+    SlashCommandSpec {
+        name: "model",
+        aliases: &[],
+        description: "Show or switch models (architect, editor, compaction)",
+        usage: "/model [role|list|refresh|<N>] [name]",
+    },
+    SlashCommandSpec {
+        name: "compact",
+        aliases: &[],
+        description: "Summarize older conversation turns",
+        usage: "/compact",
+    },
+    SlashCommandSpec {
+        name: "tokens",
+        aliases: &["status"],
+        description: "Show token usage, cost, and context utilization",
+        usage: "/tokens",
+    },
+    SlashCommandSpec {
+        name: "config",
+        aliases: &[],
+        description: "Manage configuration (list, set, unset, path)",
+        usage: "/config [list|set <key> <value>|unset <key>|path]",
+    },
+    SlashCommandSpec {
+        name: "reset",
+        aliases: &["clear"],
+        description: "Clear conversation history",
+        usage: "/reset",
+    },
+    SlashCommandSpec {
+        name: "quit",
+        aliases: &["exit", "q"],
+        description: "Exit HyperCode",
+        usage: "/quit",
+    },
+    SlashCommandSpec {
+        name: "approval",
+        aliases: &["approve"],
+        description: "Show or set approval mode",
+        usage: "/approval [auto|smart|mutations|all|chat]",
+    },
+];
+
+/// Parsed REPL slash command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplCommand {
+    Help,
+    Compact,
+    Tokens,
+    Reset,
+    Quit,
+    Status,
+    Clear,
+    Model {
+        role: Option<String>,
+        model: Option<String>,
+        index: Option<usize>,
+    },
+    Approval {
+        mode: Option<ApprovalMode>,
+    },
+    Config(ConfigCommand),
+}
+
+/// Parse a user input line if it starts with `/`.
+pub fn parse_repl_command(input: &str) -> Option<Result<ReplCommand, String>> {
+    ReplCommand::parse(input)
+}
+
+impl ReplCommand {
+    /// Parse a slash command string into a ReplCommand variant.
+    ///
+    /// Returns `None` if the input is not a slash command (doesn't start with `/`).
+    /// Returns `Some(Ok(cmd))` if parsing succeeded, `Some(Err(msg))` if the command
+    /// is unknown or has invalid arguments.
+    pub fn parse(input: &str) -> Option<Result<ReplCommand, String>> {
+        let trimmed = input.trim();
+        if !trimmed.starts_with('/') {
+            return None;
+        }
+
+        let parts: Vec<&str> = trimmed.splitn(2, ' ').collect();
+        let cmd_name = parts[0].trim_start_matches('/').to_lowercase();
+        let args = if parts.len() > 1 {
+            Some(parts[1].trim())
+        } else {
+            None
+        };
+
+        let cmd = match cmd_name.as_str() {
+            "help" | "h" | "?" => ReplCommand::Help,
+            "quit" | "q" | "exit" => ReplCommand::Quit,
+            "status" | "s" => ReplCommand::Status,
+            "model" | "m" => {
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                if parts.len() == 1 {
+                    ReplCommand::Model {
+                        role: None,
+                        model: None,
+                        index: None,
+                    }
+                } else if parts.len() == 2 {
+                    let arg = parts[1];
+                    if let Ok(n) = arg.parse::<usize>() {
+                        ReplCommand::Model {
+                            role: None,
+                            model: None,
+                            index: Some(n),
+                        }
+                    } else {
+                        ReplCommand::Model {
+                            role: None,
+                            model: Some(arg.to_string()),
+                            index: None,
+                        }
+                    }
+                } else if parts.len() == 3 {
+                    ReplCommand::Model {
+                        role: Some(parts[1].to_string()),
+                        model: Some(parts[2].to_string()),
+                        index: None,
+                    }
+                } else {
+                    return Some(Err("Usage: /model [role] [name]".to_string()));
+                }
+            }
+            "config" => {
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                match parts.get(1) {
+                    None | Some(&"list") => ReplCommand::Config(ConfigCommand::List),
+                    Some(&"set") => {
+                        let key = match parts.get(2) {
+                            Some(k) => k.to_string(),
+                            None => return Some(Err("Missing key for '/config set'".to_string())),
+                        };
+                        let value = match parts.get(3) {
+                            Some(v) => v.to_string(),
+                            None => {
+                                return Some(Err("Missing value for '/config set'".to_string()))
+                            }
+                        };
+                        ReplCommand::Config(ConfigCommand::Set { key, value })
+                    }
+                    Some(&"unset") => {
+                        let key = match parts.get(2) {
+                            Some(k) => k.to_string(),
+                            None => {
+                                return Some(Err("Missing key for '/config unset'".to_string()))
+                            }
+                        };
+                        ReplCommand::Config(ConfigCommand::Unset { key })
+                    }
+                    Some(&"path") => ReplCommand::Config(ConfigCommand::Path),
+                    Some(other) => {
+                        return Some(Err(format!(
+                            "Unknown config subcommand '{}'. Use: list, set, unset, path",
+                            other
+                        )));
+                    }
+                }
+            }
+            "approval" | "approve" | "a" => {
+                if let Some(mode) = args {
+                    match ApprovalMode::parse_str(mode) {
+                        Some(m) => ReplCommand::Approval { mode: Some(m) },
+                        None => return Some(Err(format!("Invalid approval mode: {}", mode))),
+                    }
+                } else {
+                    ReplCommand::Approval { mode: None }
+                }
+            }
+            "clear" | "c" => ReplCommand::Clear,
+            "compact" | "k" => ReplCommand::Compact,
+            "tokens" | "t" => ReplCommand::Tokens,
+            "reset" | "r" => ReplCommand::Reset,
+            _ => return Some(Err(format!("Unknown command: /{}", cmd_name))),
+        };
+
+        Some(Ok(cmd))
+    }
+}
+
+/// Filter commands by prefix for autocomplete.
+pub fn filter_commands(prefix: &str) -> Vec<&'static SlashCommandSpec> {
+    let prefix = prefix.trim_start_matches('/').to_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .filter(|s| s.name.starts_with(&prefix) || s.aliases.iter().any(|a| a.starts_with(&prefix)))
+        .collect()
+}
+
+/// Get command spec by name or alias.
+pub fn find_command(name: &str) -> Option<&'static SlashCommandSpec> {
+    let name = name.trim_start_matches('/').to_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .find(|s| s.name == name || s.aliases.iter().any(|a| *a == name))
+}
+
+/// Generate help text for all commands.
+pub fn generate_help() -> String {
+    let mut help = "Available slash commands:\n".to_string();
+    for spec in SLASH_COMMANDS {
+        help.push_str(&format!(
+            "  {:<12} {}\n",
+            format!("/{}", spec.name),
+            spec.description
+        ));
+    }
+    help
+}
+
+/// Execute a parsed REPL command against an agent.
+/// Returns (output_message, should_exit).
+pub async fn execute_repl_command(
+    agent: &mut Agent,
+    cmd: ReplCommand,
+    sandbox_label: &str,
+) -> (String, bool) {
+    match cmd {
+        ReplCommand::Help => (generate_help(), false),
+        ReplCommand::Compact => match agent.compact().await {
+            Ok(true) => (
+                format!(
+                    "Compaction complete (~{} tokens remaining).",
+                    agent.estimated_tokens()
+                ),
+                false,
+            ),
+            Ok(false) => (
+                "History is already compact; nothing to summarize.".to_string(),
+                false,
+            ),
+            Err(e) => (format!("Compaction failed: {}", e), false),
+        },
+        ReplCommand::Tokens => {
+            let active_model = agent.model().to_string();
+            let ta = agent.token_accounting();
+            let fs = agent.filter_stats();
+            let ctx_pct = ta.context_utilization_pct(&active_model, agent.history());
+            let cost = ta.total_cost_usd(&active_model);
+            let mut summary = format!(
+                "Messages: {} | Estimated tokens: ~{} | Model: {} | Sandbox: {}\n\
+                 Input: {} | Output: {} | Cache read: {} | Cache write: {}\n\
+                 Context: {:.1}% used | Est. cost: ${:.4}",
+                agent.history().len(),
+                agent.estimated_tokens(),
+                active_model,
+                sandbox_label,
+                ta.input_tokens,
+                ta.output_tokens,
+                ta.cache_read_tokens,
+                ta.cache_creation_tokens,
+                ctx_pct,
+                cost,
+            );
+            if ta.per_model.len() > 1 {
+                summary.push_str("\nPer-model breakdown:");
+                for (m, u) in &ta.per_model {
+                    let m_cost = crate::context::TokenAccounting::model_cost_usd(m, u);
+                    summary.push_str(&format!(
+                        "\n  - {}: {} req(s), {} in / {} out (${:.4})",
+                        m, u.requests, u.input_tokens, u.output_tokens, m_cost
+                    ));
+                }
+            }
+            summary.push_str(&format!(
+                "\n| Filter savings: ~{} tokens ({} cmds)",
+                fs.total_tokens_saved, fs.commands_filtered
+            ));
+            (summary, false)
+        }
+        ReplCommand::Reset => {
+            agent.reset_history();
+            ("Conversation history reset.".to_string(), false)
+        }
+        ReplCommand::Quit => ("Goodbye!".to_string(), true),
+        ReplCommand::Model {
+            role,
+            model,
+            index,
+        } => {
+            let msg = match (role.as_deref(), model, index) {
+                (None, None, None) => format!(
+                    "Architect (primary): {}\nEditor:              {}\nCompaction:          {} (effective: {})",
+                    agent.model(),
+                    agent.editor_model().unwrap_or("<same as primary>"),
+                    agent.compaction_model().unwrap_or("<auto>"),
+                    agent
+                        .compaction_model()
+                        .or(agent.editor_model())
+                        .unwrap_or(agent.model()),
+                ),
+                (None, Some(new_model), None) => {
+                    agent.set_model(new_model.clone());
+                    format!("Primary (Architect) model switched to '{}'.", new_model)
+                }
+                (None, None, Some(n)) => {
+                    format!(
+                        "Model selection by index ({}) requires model discovery; use /model <name> or the model selector.",
+                        n
+                    )
+                }
+                (Some("editor"), Some(new_model), None) => {
+                    if matches!(
+                        new_model.to_ascii_lowercase().as_str(),
+                        "none" | "off" | "clear"
+                    ) {
+                        agent.set_editor_model(None);
+                        "Editor model cleared (will use primary model).".to_string()
+                    } else {
+                        agent.set_editor_model(Some(new_model.clone()));
+                        format!("Editor model set to '{}'.", new_model)
+                    }
+                }
+                (Some("compaction"), Some(new_model), None) => {
+                    if matches!(
+                        new_model.to_ascii_lowercase().as_str(),
+                        "none" | "off" | "clear"
+                    ) {
+                        agent.set_compaction_model(None);
+                        "Compaction model cleared (will fall back to editor/primary)."
+                            .to_string()
+                    } else {
+                        agent.set_compaction_model(Some(new_model.clone()));
+                        format!("Compaction model set to '{}'.", new_model)
+                    }
+                }
+                (Some(other), _, _) => format!(
+                    "Unknown /model role '{}'. Use /model [editor|compaction] <name>.",
+                    other
+                ),
+                (None, Some(_), Some(_)) => {
+                    "Invalid /model syntax. Use /model [name|N] or /model [role] <name>.".to_string()
+                }
+            };
+            (msg, false)
+        }
+        ReplCommand::Config(cmd) => {
+            let store = ConfigStore::default_location()
+                .unwrap_or_else(|_| ConfigStore::new(PathBuf::from(".")));
+            match run_config_command(&store, &cmd) {
+                Ok(out) => (out, false),
+                Err(e) => (e, false),
+            }
+        }
+        ReplCommand::Approval { mode } => {
+            let msg = match mode {
+                None => format!("Current approval mode: {}", agent.approval_mode().as_str()),
+                Some(new_mode) => {
+                    agent.set_approval_mode(new_mode);
+                    format!("Approval mode set to: {}", new_mode.as_str())
+                }
+            };
+            (msg, false)
+        }
+        ReplCommand::Status => {
+            let msg = format!(
+                "Model: {} | Approval: {} | Messages: {}",
+                agent.model(),
+                agent.approval_mode().as_str(),
+                agent.history().len()
+            );
+            (msg, false)
+        }
+        ReplCommand::Clear => {
+            agent.reset_history();
+            ("Conversation cleared.".to_string(), false)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_help() {
+        assert!(matches!(
+            parse_repl_command("/help").unwrap().unwrap(),
+            ReplCommand::Help
+        ));
+        assert!(matches!(
+            parse_repl_command("/h").unwrap().unwrap(),
+            ReplCommand::Help
+        ));
+        assert!(matches!(
+            parse_repl_command("/?").unwrap().unwrap(),
+            ReplCommand::Help
+        ));
+    }
+
+    #[test]
+    fn test_parse_quit() {
+        assert!(matches!(
+            parse_repl_command("/quit").unwrap().unwrap(),
+            ReplCommand::Quit
+        ));
+        assert!(matches!(
+            parse_repl_command("/exit").unwrap().unwrap(),
+            ReplCommand::Quit
+        ));
+        assert!(matches!(
+            parse_repl_command("/q").unwrap().unwrap(),
+            ReplCommand::Quit
+        ));
+    }
+
+    #[test]
+    fn test_parse_model() {
+        assert!(matches!(
+            parse_repl_command("/model").unwrap().unwrap(),
+            ReplCommand::Model {
+                role: None,
+                model: None,
+                index: None,
+            }
+        ));
+        assert!(matches!(
+            parse_repl_command("/model gpt-4o").unwrap().unwrap(),
+            ReplCommand::Model {
+                role: None,
+                model: Some(_),
+                index: None,
+            }
+        ));
+        assert!(matches!(
+            parse_repl_command("/model 2").unwrap().unwrap(),
+            ReplCommand::Model {
+                role: None,
+                model: None,
+                index: Some(2),
+            }
+        ));
+        assert!(matches!(
+            parse_repl_command("/model editor claude-sonnet")
+                .unwrap()
+                .unwrap(),
+            ReplCommand::Model {
+                role: Some(_),
+                model: Some(_),
+                index: None,
+            }
+        ));
+    }
+
+    #[test]
+    fn test_parse_config() {
+        assert_eq!(
+            parse_repl_command("/config").unwrap().unwrap(),
+            ReplCommand::Config(ConfigCommand::List)
+        );
+        assert_eq!(
+            parse_repl_command("/config path").unwrap().unwrap(),
+            ReplCommand::Config(ConfigCommand::Path)
+        );
+        assert_eq!(
+            parse_repl_command("/config set model gpt-4o")
+                .unwrap()
+                .unwrap(),
+            ReplCommand::Config(ConfigCommand::Set {
+                key: "model".to_string(),
+                value: "gpt-4o".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_repl_command("/config unset model").unwrap().unwrap(),
+            ReplCommand::Config(ConfigCommand::Unset {
+                key: "model".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn test_parse_approval() {
+        assert!(matches!(
+            parse_repl_command("/approval").unwrap().unwrap(),
+            ReplCommand::Approval { mode: None }
+        ));
+        assert!(matches!(
+            parse_repl_command("/approval auto").unwrap().unwrap(),
+            ReplCommand::Approval { mode: Some(_) }
+        ));
+    }
+
+    #[test]
+    fn test_filter_commands() {
+        let results = filter_commands("he");
+        assert!(!results.is_empty());
+        assert!(results.iter().any(|s| s.name == "help"));
+
+        let results = filter_commands("to");
+        assert!(results.iter().any(|s| s.name == "tokens"));
+
+        let results = filter_commands("xyz");
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn test_find_command() {
+        assert!(find_command("help").is_some());
+        assert!(find_command("h").is_some());
+        assert!(find_command("tokens").is_some());
+        assert!(find_command("status").is_some());
+        assert!(find_command("unknown").is_none());
+    }
+
+    #[test]
+    fn test_non_slash_input() {
+        assert!(parse_repl_command("hello").is_none());
+        assert!(parse_repl_command("  ").is_none());
+    }
+
+    #[test]
+    fn test_parse_status() {
+        assert!(matches!(
+            parse_repl_command("/status").unwrap().unwrap(),
+            ReplCommand::Status
+        ));
+        assert!(matches!(
+            parse_repl_command("/s").unwrap().unwrap(),
+            ReplCommand::Status
+        ));
+    }
+
+    #[test]
+    fn test_parse_clear() {
+        assert!(matches!(
+            parse_repl_command("/clear").unwrap().unwrap(),
+            ReplCommand::Clear
+        ));
+        assert!(matches!(
+            parse_repl_command("/c").unwrap().unwrap(),
+            ReplCommand::Clear
+        ));
+    }
+
+    #[test]
+    fn test_parse_compact() {
+        assert!(matches!(
+            parse_repl_command("/compact").unwrap().unwrap(),
+            ReplCommand::Compact
+        ));
+        assert!(matches!(
+            parse_repl_command("/k").unwrap().unwrap(),
+            ReplCommand::Compact
+        ));
+    }
+
+    #[test]
+    fn test_parse_tokens() {
+        assert!(matches!(
+            parse_repl_command("/tokens").unwrap().unwrap(),
+            ReplCommand::Tokens
+        ));
+        assert!(matches!(
+            parse_repl_command("/t").unwrap().unwrap(),
+            ReplCommand::Tokens
+        ));
+    }
+
+    #[test]
+    fn test_parse_reset() {
+        assert!(matches!(
+            parse_repl_command("/reset").unwrap().unwrap(),
+            ReplCommand::Reset
+        ));
+        assert!(matches!(
+            parse_repl_command("/r").unwrap().unwrap(),
+            ReplCommand::Reset
+        ));
+    }
+
+    #[test]
+    fn test_parse_unknown_command() {
+        let result = parse_repl_command("/unknown").unwrap();
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("Unknown command"));
+    }
+
+    #[test]
+    fn test_parse_approval_invalid_mode() {
+        let result = parse_repl_command("/approval invalid").unwrap();
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("Invalid approval mode"));
+    }
+
+    #[test]
+    fn test_parse_approval_all_modes() {
+        for mode in ["auto", "smart", "mutations", "all", "chat"] {
+            let result = parse_repl_command(&format!("/approval {}", mode)).unwrap();
+            assert!(result.is_ok(), "Failed to parse approval mode: {}", mode);
+        }
+    }
+
+    #[test]
+    fn test_parse_case_insensitive() {
+        assert!(matches!(
+            parse_repl_command("/HELP").unwrap().unwrap(),
+            ReplCommand::Help
+        ));
+        assert!(matches!(
+            parse_repl_command("/Quit").unwrap().unwrap(),
+            ReplCommand::Quit
+        ));
+        assert!(matches!(
+            parse_repl_command("/MODEL").unwrap().unwrap(),
+            ReplCommand::Model { .. }
+        ));
+    }
+
+    #[test]
+    fn test_parse_whitespace_handling() {
+        assert!(matches!(
+            parse_repl_command("  /help  ").unwrap().unwrap(),
+            ReplCommand::Help
+        ));
+        assert!(matches!(
+            parse_repl_command("/model  gpt-4o  ").unwrap().unwrap(),
+            ReplCommand::Model {
+                role: None,
+                model: Some(m),
+                index: None,
+            } if m == "gpt-4o"
+        ));
+    }
+
+    #[test]
+    fn test_command_registry_complete() {
+        // Verify all expected commands are registered
+        let expected = [
+            "help", "quit", "status", "model", "approval", "clear", "compact", "tokens", "reset",
+            "config",
+        ];
+        for name in &expected {
+            assert!(
+                find_command(name).is_some(),
+                "Command '{}' not found in registry",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn test_filter_commands_by_alias() {
+        let results = filter_commands("h");
+        assert!(results.iter().any(|s| s.name == "help"));
+
+        let results = filter_commands("q");
+        assert!(results.iter().any(|s| s.name == "quit"));
+    }
+
+    #[test]
+    fn test_filter_commands_by_description() {
+        let results = filter_commands("model");
+        assert!(results.iter().any(|s| s.name == "model"));
+
+        let results = filter_commands("approval");
+        assert!(results.iter().any(|s| s.name == "approval"));
+    }
+}
