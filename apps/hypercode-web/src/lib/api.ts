@@ -1,5 +1,6 @@
 import type {
 	CommandsResponse,
+	CompletionsResponse,
 	ConnectGatewayRequest,
 	GatewayStatus,
 	GitDiffResponse,
@@ -54,6 +55,13 @@ export const webApi = {
 	getInfo: () => fetchJson<WebInfo>('/api/info'),
 
 	getCommands: () => fetchJson<CommandsResponse>('/api/commands'),
+
+	getCompletions: (q: string, cursor?: number, sessionId?: string) => {
+		const params = new URLSearchParams({ q });
+		if (cursor !== undefined) params.set('cursor', String(cursor));
+		if (sessionId) params.set('session_id', sessionId);
+		return fetchJson<CompletionsResponse>(`/api/completions?${params.toString()}`);
+	},
 
 	listSessions: () => fetchJson<SessionSummary[]>('/api/sessions'),
 

@@ -1163,6 +1163,12 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             ws_context.workspace_root.display(),
             sandbox_label
         );
+        viewport.set_completion_context(crate::completions::CompletionContext {
+            workspace_root: Some(ws_context.workspace_root.clone()),
+            models: vec![model.clone()],
+            mcp_servers: Vec::new(),
+            max_results: 20,
+        });
 
         loop {
             match crate::tui::read_interactive_line(&mut viewport) {
@@ -1185,6 +1191,15 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
                     .await
                     {
                         break;
+                    }
+                    // Update completion models after discovery
+                    if !last_discovered.is_empty() {
+                        let mut models = last_discovered
+                            .iter()
+                            .map(|m| m.id.clone())
+                            .collect::<Vec<String>>();
+                        models.push(agent.model().to_string());
+                        viewport.set_completion_models(models);
                     }
                 }
                 Ok(None) => {

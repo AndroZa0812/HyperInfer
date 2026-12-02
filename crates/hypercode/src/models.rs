@@ -619,6 +619,15 @@ impl ModelDiscoveryCache {
         *guard = None;
     }
 
+    /// Return the cached model IDs without triggering discovery.
+    pub async fn cached_model_ids(&self) -> Vec<String> {
+        let guard = self.inner.read().await;
+        match &*guard {
+            Some((_, resp)) => resp.models.iter().map(|m| m.id.clone()).collect(),
+            None => Vec::new(),
+        }
+    }
+
     pub async fn get_or_discover(
         &self,
         eff: &EffectiveRuntimeConfig,

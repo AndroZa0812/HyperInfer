@@ -63,7 +63,7 @@ impl ApprovalMode {
     pub fn parse_str(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "auto" | "autoapprove" | "autonomous" => Some(Self::AutoApprove),
-            "smart" | "smartsandbox" | "sandbox" => Some(Self::SmartSandbox),
+            "smart" | "smartsandbox" | "sandbox" | "ask" => Some(Self::SmartSandbox),
             "mutations" | "approvemutations" => Some(Self::ApproveMutations),
             "all" | "approveall" => Some(Self::ApproveAll),
             "chat" | "chatonly" => Some(Self::ChatOnly),

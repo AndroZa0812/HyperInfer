@@ -462,6 +462,7 @@ impl WebServer {
             .route("/api/info", get(info_handler))
             .route("/api/commands", get(list_commands_handler))
             .route("/api/commands/complete", get(complete_command_handler))
+            .route("/api/completions", get(completions_handler))
             .route(
                 "/api/sessions",
                 get(list_sessions_handler).post(create_session_handler),
@@ -733,6 +734,91 @@ async fn complete_command_handler(
         })
         .collect();
     Json(serde_json::json!({ "completions": completions }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CompletionsQuery {
+    #[serde(default)]
+    q: String,
+    cursor: Option<usize>,
+    session_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn completions_handler(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<CompletionsQuery>,
+) -> impl IntoResponse {
+    // Collect model IDs from cache
+    let mut models = state.model_cache.cached_model_ids().await;
+
+    // Add configured models
+    let agent_cfg = state.agent_config.read().await;
+    if !models.contains(&agent_cfg.model) {
+        models.push(agent_cfg.model.clone());
+    }
+    if let Some(m) = &agent_cfg.editor_model {
+        if !models.contains(m) {
+            models.push(m.clone());
+        }
+    }
+    if let Some(m) = &agent_cfg.compaction_model {
+        if !models.contains(m) {
+            models.push(m.clone());
+        }
+    }
+    drop(agent_cfg);
+
+    // Add session-specific model if session_id provided
+    if let Some(sid) = &query.session_id {
+        let sessions = state.sessions.read().await;
+        if let Some(session_arc) = sessions.get(sid) {
+            let session = session_arc.lock().await;
+            let model_id = session.agent.model().to_string();
+            if !models.contains(&model_id) {
+                models.push(model_id);
+            }
+            drop(session);
+        }
+        drop(sessions);
+    }
+
+    // Deduplicate and filter empty strings
+    let mut seen = std::collections::HashSet::new();
+    let models: Vec<String> = models
+        .into_iter()
+        .filter(|m| !m.is_empty())
+        .filter(|m| seen.insert(m.clone()))
+        .collect();
+
+    // Collect MCP server names
+    let mcp_servers = state
+        .mcp_manager
+        .list_servers()
+        .await
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+
+    // Build completion context
+    let ctx = crate::completions::CompletionContext {
+        workspace_root: Some(state.workspace_ctx.workspace_root.clone()),
+        models,
+        mcp_servers,
+        max_results: query.limit.unwrap_or(20).clamp(1, 50),
+    };
+
+    // Compute cursor position
+    let cursor = query.cursor.unwrap_or_else(|| query.q.chars().count());
+
+    // Run completion in blocking task to avoid blocking Tokio runtime
+    let input = query.q.clone();
+    let candidates =
+        tokio::task::spawn_blocking(move || crate::completions::complete(&input, cursor, &ctx))
+            .await
+            .unwrap_or_default();
+
+    Json(serde_json::json!({ "candidates": candidates }))
 }
 
 async fn list_sessions_handler(State(state): State<Arc<WebState>>) -> impl IntoResponse {
@@ -2526,5 +2612,113 @@ mod tests {
             .contains(&mock_url));
         // Raw key must never appear in status response
         assert!(!status_json.to_string().contains("gw-secret-key-abc123"));
+    }
+
+    #[tokio::test]
+    async fn test_completions_endpoint_requires_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_web, server, _token, _backend) = test_web_server(dir.path());
+
+        // Unauthenticated request rejected
+        server
+            .get("/api/completions?q=/mo")
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_completions_endpoint_slash_args_and_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_web, server, token, _backend) = test_web_server(dir.path());
+
+        // Test 1: Slash command completion
+        let res = server
+            .get("/api/completions?q=/mo")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        res.assert_status(StatusCode::OK);
+        let json: serde_json::Value = res.json();
+        let candidates = json["candidates"]
+            .as_array()
+            .expect("candidates should be an array");
+        assert!(!candidates.is_empty());
+        // Should have /model command
+        let has_model = candidates.iter().any(|c| {
+            c["label"].as_str() == Some("/model") && c["kind"].as_str() == Some("command")
+        });
+        assert!(has_model, "Expected /model command completion");
+
+        // Test 2: Slash command argument completion
+        let res = server
+            .get("/api/completions?q=/approval%20au")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        res.assert_status(StatusCode::OK);
+        let json: serde_json::Value = res.json();
+        let candidates = json["candidates"]
+            .as_array()
+            .expect("candidates should be an array");
+        // Should have "auto" argument
+        let has_auto = candidates
+            .iter()
+            .any(|c| c["value"].as_str() == Some("auto") && c["kind"].as_str() == Some("argument"));
+        assert!(has_auto, "Expected 'auto' argument completion");
+
+        // Test 3: Config key completion
+        let res = server
+            .get("/api/completions?q=/config%20set%20")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        res.assert_status(StatusCode::OK);
+        let json: serde_json::Value = res.json();
+        let candidates = json["candidates"]
+            .as_array()
+            .expect("candidates should be an array");
+        // Should have config keys like default_model
+        let has_default_model = candidates
+            .iter()
+            .any(|c| c["value"].as_str() == Some("default_model"));
+        assert!(
+            has_default_model,
+            "Expected 'default_model' config key completion"
+        );
+
+        // Test 4: File path completion
+        // Create a test file in the workspace
+        let test_file = dir.path().join("src").join("hello.rs");
+        std::fs::create_dir_all(test_file.parent().unwrap()).unwrap();
+        std::fs::write(&test_file, "fn main() {}").unwrap();
+
+        let res = server
+            .get("/api/completions?q=inspect%20@src/he")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        res.assert_status(StatusCode::OK);
+        let json: serde_json::Value = res.json();
+        let candidates = json["candidates"]
+            .as_array()
+            .expect("candidates should be an array");
+        // Should have @src/hello.rs file completion
+        let has_file = candidates.iter().any(|c| {
+            c["value"].as_str() == Some("@src/hello.rs")
+                && c["kind"].as_str() == Some("file")
+                && c["replace_start"].as_u64() == Some(8)
+        });
+        assert!(has_file, "Expected @src/hello.rs file completion");
+
+        // Test 5: Path traversal returns empty
+        let res = server
+            .get("/api/completions?q=@../etc/passwd")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        res.assert_status(StatusCode::OK);
+        let json: serde_json::Value = res.json();
+        let candidates = json["candidates"]
+            .as_array()
+            .expect("candidates should be an array");
+        assert!(
+            candidates.is_empty(),
+            "Expected empty candidates for path traversal"
+        );
     }
 }
