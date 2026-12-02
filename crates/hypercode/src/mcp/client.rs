@@ -113,7 +113,16 @@ impl McpManager {
 
     /// Enable or disable an MCP server.
     pub async fn set_enabled(&self, name: &str, enabled: bool) -> Result<(), String> {
-        set_enabled(&self.config, &self.workspace_root, name, enabled).await
+        set_enabled(&self.config, &self.workspace_root, name, enabled).await?;
+        if !enabled {
+            // Clear runtime state so disabled servers don't appear connected
+            let mut rt = self.runtime.write().await;
+            if let Some(entry) = rt.get_mut(name) {
+                entry.status = McpConnectionStatus::Disconnected;
+                entry.tools.clear();
+            }
+        }
+        Ok(())
     }
 
     /// Connect to an MCP server and load its tools.

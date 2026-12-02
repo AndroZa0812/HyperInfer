@@ -20,10 +20,14 @@ pub async fn sync_mcp_tools_to_registry(manager: &Arc<McpManager>, registry: &mu
     registry.unregister("load_skill");
     registry.unregister("mcp_call_tool");
 
-    let servers = manager.list_servers().await;
-    for server in &servers {
-        registry.unregister_by_prefix(&format!("{}__", server.name));
+    // Unregister all namespaced MCP tools (including stale ones from removed servers)
+    for name in registry.available_tool_names() {
+        if name.contains("__") {
+            registry.unregister(&name);
+        }
     }
+
+    let servers = manager.list_servers().await;
 
     if manager.is_catalog_mode().await {
         // Catalog mode: register discovery tools only if there are servers or tools

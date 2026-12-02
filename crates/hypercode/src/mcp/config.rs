@@ -301,6 +301,9 @@ impl McpFileConfig {
                 .mode(0o600)
                 .open(&config_path)
                 .map_err(|e| format!("Failed to open config file: {}", e))?;
+            // Tighten permissions on existing files before writing secrets
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Failed to set file permissions: {}", e))?;
             file.write_all(content.as_bytes())
                 .map_err(|e| format!("Failed to write config file: {}", e))?;
         }
@@ -366,6 +369,33 @@ mod tests {
         let dir_metadata = fs::metadata(&config_dir).unwrap();
         let dir_mode = dir_metadata.permissions().mode();
         assert_eq!(dir_mode & 0o777, 0o700);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_existing_file_permissions_tightened() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = McpFileConfig::workspace_config_path(tmp.path());
+        let config_dir = tmp.path().join(".hypercode");
+
+        // Create directory and file with broad permissions
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(&config_path, "{}").unwrap();
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Verify initial permissions
+        let metadata = fs::metadata(&config_path).unwrap();
+        let mode = metadata.permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+
+        // Save config - should tighten to 0o600
+        let config = McpFileConfig::default();
+        config.save_to_workspace(tmp.path()).unwrap();
+
+        // Verify tightened permissions
+        let metadata = fs::metadata(&config_path).unwrap();
+        let mode = metadata.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

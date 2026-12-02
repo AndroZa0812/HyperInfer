@@ -119,7 +119,7 @@ fn extract_result(resp: &serde_json::Value) -> Result<serde_json::Value, String>
         .ok_or("No result in response".to_string())
 }
 
-/// Perform a JSON-RPC call over HTTP transport.
+/// Perform a JSON-RPC call over HTTP transport with MCP Streamable HTTP initialize.
 pub async fn http_jsonrpc(
     http: &reqwest::Client,
     url: &str,
@@ -127,16 +127,103 @@ pub async fn http_jsonrpc(
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let body = json!({
+    // Build resolved headers
+    let mut resolved_headers = reqwest::header::HeaderMap::new();
+    for (k, v) in headers {
+        resolved_headers.insert(
+            reqwest::header::HeaderName::from_bytes(k.as_bytes())
+                .map_err(|e| format!("Invalid header name '{}': {}", k, e))?,
+            reqwest::header::HeaderValue::from_str(&resolve_env_value(v))
+                .map_err(|e| format!("Invalid header value for '{}': {}", k, e))?,
+        );
+    }
+
+    // Attempt MCP Streamable HTTP initialize
+    let init_body = json!({
         "jsonrpc": "2.0",
         "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "hypercode", "version": "0.2.1" }
+        }
+    });
+
+    let mut init_req = http
+        .post(url)
+        .json(&init_body)
+        .header("Accept", "application/json, text/event-stream");
+    for (k, v) in resolved_headers.iter() {
+        init_req = init_req.header(k, v);
+    }
+
+    let session_id = match init_req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            // Read headers before consuming the body
+            let sid = if status.is_success() {
+                resp.headers()
+                    .get("Mcp-Session-Id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string())
+            } else {
+                None
+            };
+
+            let _text = resp
+                .text()
+                .await
+                .map_err(|e| format!("Failed to read initialize response: {}", e))?;
+
+            if status.is_success() {
+                if let Some(ref session) = sid {
+                    // Send notifications/initialized with session ID
+                    let notif_body = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/initialized",
+                        "params": {}
+                    });
+                    let mut notif_req = http
+                        .post(url)
+                        .json(&notif_body)
+                        .header("Accept", "application/json, text/event-stream")
+                        .header("Mcp-Session-Id", session);
+                    for (k, v) in resolved_headers.iter() {
+                        notif_req = notif_req.header(k, v);
+                    }
+                    let _ = notif_req.send().await;
+                }
+
+                sid
+            } else {
+                // Initialize failed (e.g., stateless gateway) - fall back to direct call
+                None
+            }
+        }
+        Err(_) => {
+            // Initialize failed - fall back to direct call
+            None
+        }
+    };
+
+    // Perform the actual method call
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
         "method": method,
         "params": params
     });
 
-    let mut req = http.post(url).json(&body);
-    for (k, v) in headers {
-        req = req.header(k, resolve_env_value(v));
+    let mut req = http
+        .post(url)
+        .json(&body)
+        .header("Accept", "application/json, text/event-stream");
+    if let Some(ref sid) = session_id {
+        req = req.header("Mcp-Session-Id", sid);
+    }
+    for (k, v) in resolved_headers.iter() {
+        req = req.header(k, v);
     }
 
     let resp = req

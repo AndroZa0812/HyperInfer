@@ -76,7 +76,10 @@ pub async fn execute_mcp_subcommand(agent: &mut Agent, sub: McpSubcommand) -> St
         }
         McpSubcommand::Disable { name } => {
             match agent.mcp_manager().set_enabled(&name, false).await {
-                Ok(()) => format!("Disabled MCP server '{}'.", name),
+                Ok(()) => {
+                    agent.sync_mcp_tools().await;
+                    format!("Disabled MCP server '{}'.", name)
+                }
                 Err(e) => format!("Failed to disable server '{}': {}", name, e),
             }
         }

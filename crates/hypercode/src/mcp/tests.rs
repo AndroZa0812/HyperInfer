@@ -91,7 +91,14 @@ send_response(msg["id"], {"protocolVersion": "2024-11-05", "capabilities": {}, "
 }
 
 fn make_manager() -> McpManager {
-    let tmp = std::env::temp_dir().join(format!("hypercode-mcp-test-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!(
+        "hypercode-mcp-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     let _ = std::fs::create_dir_all(&tmp);
     McpManager::load_for_workspace(tmp)
 }
@@ -249,6 +256,85 @@ async fn test_eager_mode() {
     manager.disconnect_server("mock").await.unwrap();
     sync_mcp_tools_to_registry(&manager, &mut registry).await;
 
+    let names = registry.available_tool_names();
+    assert!(!names.contains(&"mock__echo".to_string()));
+}
+
+#[tokio::test]
+async fn test_disable_clears_tools_and_blocks_calls() {
+    let manager = Arc::new(make_manager());
+    manager.set_catalog_mode(false).await.unwrap();
+
+    let script = mock_stdio_server_script();
+    let cfg = McpServerConfig {
+        name: "mock".to_string(),
+        transport: McpTransport::Stdio {
+            command: "python3".to_string(),
+            args: vec!["-u".to_string(), "-c".to_string(), script],
+            env: HashMap::new(),
+        },
+        enabled: true,
+        auto_load: false,
+    };
+    manager.add_server(cfg).await.unwrap();
+    manager.connect_server("mock").await.unwrap();
+
+    // Verify connected and tools available
+    let tools = manager.list_tools(None).await;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].namespaced_name, "mock__echo");
+
+    // Disable the server
+    manager.set_enabled("mock", false).await.unwrap();
+
+    // Verify tools are cleared from runtime
+    let tools = manager.list_tools(None).await;
+    assert_eq!(tools.len(), 0);
+
+    // Verify sync unregisters tools from registry
+    let mut registry = ToolRegistry::new();
+    sync_mcp_tools_to_registry(&manager, &mut registry).await;
+    let names = registry.available_tool_names();
+    assert!(!names.contains(&"mock__echo".to_string()));
+
+    // Verify call_tool returns error for disabled server
+    let result = manager
+        .call_tool("mock__echo", json!({"text": "hello"}))
+        .await;
+    assert!(result.is_err());
+    assert!(result.unwrap_err().contains("disabled"));
+}
+
+#[tokio::test]
+async fn test_stale_tools_removed_after_server_removal() {
+    let manager = Arc::new(make_manager());
+    manager.set_catalog_mode(false).await.unwrap();
+
+    let script = mock_stdio_server_script();
+    let cfg = McpServerConfig {
+        name: "mock".to_string(),
+        transport: McpTransport::Stdio {
+            command: "python3".to_string(),
+            args: vec!["-u".to_string(), "-c".to_string(), script],
+            env: HashMap::new(),
+        },
+        enabled: true,
+        auto_load: false,
+    };
+    manager.add_server(cfg).await.unwrap();
+    manager.connect_server("mock").await.unwrap();
+
+    // Sync tools to registry
+    let mut registry = ToolRegistry::new();
+    sync_mcp_tools_to_registry(&manager, &mut registry).await;
+    let names = registry.available_tool_names();
+    assert!(names.contains(&"mock__echo".to_string()));
+
+    // Remove the server (not just disconnect)
+    manager.remove_server("mock").await.unwrap();
+
+    // Sync again - stale tools should be removed
+    sync_mcp_tools_to_registry(&manager, &mut registry).await;
     let names = registry.available_tool_names();
     assert!(!names.contains(&"mock__echo".to_string()));
 }

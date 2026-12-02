@@ -30,14 +30,19 @@ pub async fn connect_server(
         )
         .await
         .map_err(|_| format!("Timeout connecting to '{}'", name))?,
-        McpTransport::StreamableHttp { url, headers }
-        | McpTransport::Sse { url, headers }
-        | McpTransport::Gateway { url, headers } => tokio::time::timeout(
-            timeout,
-            http_jsonrpc(http, url, headers, "tools/list", json!({})),
-        )
-        .await
-        .map_err(|_| format!("Timeout connecting to '{}'", name))?,
+        McpTransport::StreamableHttp { url, headers } | McpTransport::Gateway { url, headers } => {
+            tokio::time::timeout(
+                timeout,
+                http_jsonrpc(http, url, headers, "tools/list", json!({})),
+            )
+            .await
+            .map_err(|_| format!("Timeout connecting to '{}'", name))?
+        }
+        McpTransport::Sse { .. } => Err(format!(
+            "SSE event-stream handshake is not supported for direct JSON-RPC POST. \
+             Use 'streamable_http' or 'gateway' transport instead for server '{}'.",
+            name
+        )),
     };
 
     match result {
@@ -93,6 +98,10 @@ pub async fn call_tool(
             namespaced_name
         ));
     }
+    let server_name = parts[0];
+    if !server.enabled {
+        return Err(format!("MCP server '{}' is disabled", server_name));
+    }
     let tool_name = parts[1];
     let params = json!({ "name": tool_name, "arguments": arguments });
 
@@ -103,14 +112,19 @@ pub async fn call_tool(
         )
         .await
         .map_err(|_| format!("Timeout calling tool '{}'", namespaced_name))?,
-        McpTransport::StreamableHttp { url, headers }
-        | McpTransport::Sse { url, headers }
-        | McpTransport::Gateway { url, headers } => tokio::time::timeout(
-            timeout,
-            http_jsonrpc(http, url, headers, "tools/call", params),
-        )
-        .await
-        .map_err(|_| format!("Timeout calling tool '{}'", namespaced_name))?,
+        McpTransport::StreamableHttp { url, headers } | McpTransport::Gateway { url, headers } => {
+            tokio::time::timeout(
+                timeout,
+                http_jsonrpc(http, url, headers, "tools/call", params),
+            )
+            .await
+            .map_err(|_| format!("Timeout calling tool '{}'", namespaced_name))?
+        }
+        McpTransport::Sse { .. } => Err(format!(
+            "SSE event-stream handshake is not supported for direct JSON-RPC POST. \
+             Use 'streamable_http' or 'gateway' transport instead for tool '{}'.",
+            namespaced_name
+        )),
     };
 
     match result {
