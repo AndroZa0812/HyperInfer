@@ -22,6 +22,8 @@
 	import SettingsModal from '#lib/SettingsModal.svelte';
 	import ModelSelector from '#lib/ModelSelector.svelte';
 	import McpPanel from '#lib/McpPanel.svelte';
+	import GatewayModal from '#lib/GatewayModal.svelte';
+	import type { GatewayStatus } from '#lib/types';
 
 	let theme = $state<'light' | 'dark'>('dark');
 	let authenticated = $state(false);
@@ -88,6 +90,11 @@
 	let mcpTools = $state<McpToolInfo[]>([]);
 	let mcpCatalogMode = $state(false);
 	let mcpLoadedSkills = $state<string[]>([]);
+
+	// Gateway state
+	let gatewayStatus = $state<GatewayStatus | null>(null);
+	let gatewayModalOpen = $state(false);
+	let bannerDismissed = $state(false);
 
 	function applyTheme(next: 'light' | 'dark') {
 		theme = next;
@@ -201,6 +208,9 @@
 				console.warn('Failed to load models', e);
 			}
 
+			// Non-blocking gateway status refresh
+			refreshGatewayStatus();
+
 			if (sessions.length === 0) {
 				await createNewSession();
 			} else {
@@ -292,6 +302,14 @@
 		} else {
 			promptText = '/' + cmd.name + (takesArgs ? ' ' : '');
 			paletteDismissed = true;
+		}
+	}
+
+	async function refreshGatewayStatus() {
+		try {
+			gatewayStatus = await webApi.getGatewayStatus();
+		} catch {
+			// ignore errors so offline mode works cleanly
 		}
 	}
 
@@ -438,6 +456,7 @@
 							steps: ev.steps_taken
 						};
 						refreshGitDiff();
+						refreshGatewayStatus();
 						webApi.listSessions().then((list) => {
 							sessions = list;
 						});
@@ -598,7 +617,7 @@
 						<Badge variant="success" label={`Compacted: ${lastCompacted.before} → ${lastCompacted.after} tokens`} />
 					{/if}
 				</div>
-				<div class="flex items-center gap-2">
+				<div class="flex items-center gap-3">
 					<ModelSelector
 						{models}
 						{activeModel}
@@ -608,11 +627,77 @@
 						onSelect={handleModelSelect}
 						onRefresh={handleRefreshModels}
 					/>
+					{#if gatewayStatus?.connected}
+						<div class="flex items-center gap-2">
+							<button
+								type="button"
+								class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--success)]/10 text-[var(--success)] text-xs font-medium hover:bg-[var(--success)]/20 transition-colors cursor-pointer"
+								onclick={() => { gatewayModalOpen = true; }}
+							>
+								<span class="material-symbols-outlined" style="font-size: 16px">shield</span>
+								{#if gatewayStatus.pii_redaction_active}
+									<span>Protected by Gateway PII Redaction</span>
+								{:else}
+									<span>Gateway Connected</span>
+								{/if}
+								{#if gatewayStatus.budget_remaining_cents != null}
+									<span class="ml-1">(${(gatewayStatus.budget_remaining_cents / 100).toFixed(2)} left)</span>
+								{:else if gatewayStatus.total_cost_cents != null}
+									<span class="ml-1">(${(gatewayStatus.total_cost_cents / 100).toFixed(2)} spent)</span>
+								{/if}
+								{#if gatewayStatus.rpm_remaining != null}
+									<span class="ml-1">({gatewayStatus.rpm_remaining} RPM)</span>
+								{/if}
+							</button>
+							{#if gatewayStatus.fleet_dashboard_url}
+								<a
+									href={gatewayStatus.fleet_dashboard_url}
+									target="_blank"
+									rel="noopener noreferrer"
+									class="px-3 py-1.5 rounded-full bg-[var(--success)]/10 text-[var(--success)] text-xs font-medium underline hover:no-underline hover:bg-[var(--success)]/20 transition-colors cursor-pointer"
+								>
+									Fleet
+								</a>
+							{/if}
+						</div>
+					{:else}
+						<button
+							type="button"
+							class="px-3 py-1.5 rounded-full bg-[var(--surface-container)] text-[var(--on-surface-variant)] text-xs font-medium hover:bg-[var(--surface-container-high)] transition-colors cursor-pointer"
+							onclick={() => { gatewayModalOpen = true; }}
+						>
+							Connect Gateway
+						</button>
+					{/if}
 					{#if info}
 						<span class="text-xs text-[var(--on-surface-variant)]">{info.sandbox}</span>
 					{/if}
 				</div>
 			</header>
+
+			{#if gatewayStatus && !gatewayStatus.connected && !bannerDismissed}
+				<div class="px-6 py-3 bg-[var(--primary)]/5 border-b border-[var(--primary)]/20 flex items-center justify-between gap-4">
+					<div class="flex items-center gap-3">
+						<span class="material-symbols-outlined text-[var(--primary)]" style="font-size: 20px">rocket_launch</span>
+						<div>
+							<p class="text-sm font-medium text-[var(--on-surface)]">
+								Connect to HyperInfer Gateway for 1-click routing with budget governance
+							</p>
+							<p class="text-xs text-[var(--on-surface-variant)]">
+								Virtual-key budget limits, PII redaction, automatic trajectory sync, and Architect/Editor/Compaction role presets.
+							</p>
+						</div>
+					</div>
+					<div class="flex items-center gap-2 shrink-0">
+						<Button size="sm" onclick={() => { gatewayModalOpen = true; }}>
+							Connect Gateway
+						</Button>
+						<Button variant="ghost" size="sm" onclick={() => { bannerDismissed = true; }}>
+							Dismiss
+						</Button>
+					</div>
+				</div>
+			{/if}
 
 			<div class="flex-1 overflow-y-auto p-6 space-y-4">
 				{#if messages.length === 0 && !streaming}
@@ -928,6 +1013,16 @@
 	<SettingsModal
 		bind:open={settingsOpen}
 		onSaved={async () => {
+			info = await webApi.getInfo();
+			await handleRefreshModels();
+			refreshGatewayStatus();
+		}}
+	/>
+	<GatewayModal
+		bind:open={gatewayModalOpen}
+		status={gatewayStatus}
+		onConnected={async (next) => {
+			gatewayStatus = next;
 			info = await webApi.getInfo();
 			await handleRefreshModels();
 		}}

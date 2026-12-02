@@ -19,6 +19,9 @@ use crate::config::{
     PersistedConfig,
 };
 use crate::context::WorkspaceContext;
+use crate::gateway::{
+    default_role_presets, GatewayClient, GatewayStatus, TrajectorySyncEvent, TrajectorySyncPayload,
+};
 use crate::mcp::McpManager;
 use crate::tool::{ToolContext, ToolRegistry};
 use async_trait::async_trait;
@@ -309,6 +312,18 @@ struct SwitchModelRequest {
     model: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct ConnectGatewayRequest {
+    pub gateway_url: String,
+    pub api_key: String,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub editor_model: Option<String>,
+    #[serde(default)]
+    pub compaction_model: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateConfigRequest {
     pub default_model: Option<String>,
@@ -497,6 +512,8 @@ impl WebServer {
                 "/api/mcp/tools",
                 get(crate::web_mcp::list_mcp_tools_handler),
             )
+            .route("/api/gateway/status", get(gateway_status_handler))
+            .route("/api/gateway/connect", post(gateway_connect_handler))
             .layer(middleware::from_fn_with_state(
                 self.state.clone(),
                 web_auth_middleware,
@@ -1132,7 +1149,10 @@ async fn send_message_handler(
             prompt: prompt.clone(),
         });
 
-        let outcome = session.agent.run_turn_with_cancel(prompt, cancel).await;
+        let outcome = session
+            .agent
+            .run_turn_with_cancel(prompt.clone(), cancel)
+            .await;
         session.running = false;
         session.active_cancel = None;
         // Release per-turn channel senders so the SSE stream closes cleanly.
@@ -1146,19 +1166,74 @@ async fn send_message_handler(
 
         match outcome {
             Ok(turn) => {
+                let final_response = turn.final_response.clone();
                 session.messages.push(WebChatMessage {
                     id: Uuid::new_v4().to_string(),
                     role: "assistant".to_string(),
-                    content: turn.final_response.clone(),
+                    content: final_response.clone(),
                     timestamp: Utc::now(),
-                    tool_events: captured_tools,
+                    tool_events: captured_tools.clone(),
                 });
                 let _ = tx.send(WebStreamEvent::TurnCompleted {
-                    final_response: turn.final_response,
+                    final_response: final_response.clone(),
                     steps_taken: turn.steps_taken,
                     input_tokens: turn.total_usage.input_tokens,
                     output_tokens: turn.total_usage.output_tokens,
                 });
+
+                // Best-effort non-blocking redacted trajectory sync
+                let cfg = state.config_store.load().unwrap_or_default();
+                if let Ok(eff) =
+                    resolve_effective_config(&cfg, &CliConfigOverrides::default(), |k| {
+                        std::env::var(k).ok()
+                    })
+                {
+                    if let Some(url) = &eff.gateway_url {
+                        if let Some(api_key) = &eff.credentials.gateway_api_key {
+                            if let Ok(client) = GatewayClient::new(url, Some(api_key.clone())) {
+                                let mut trajectory = vec![TrajectorySyncEvent {
+                                    timestamp: Utc::now(),
+                                    kind: "user_prompt".to_string(),
+                                    content: prompt.clone(),
+                                    tool_name: None,
+                                    mcp_server: None,
+                                }];
+                                for tool in &captured_tools {
+                                    trajectory.push(TrajectorySyncEvent {
+                                        timestamp: tool.timestamp,
+                                        kind: "tool_execution".to_string(),
+                                        content: format!("{}: {}", tool.tool_name, tool.output),
+                                        tool_name: Some(tool.tool_name.clone()),
+                                        mcp_server: None,
+                                    });
+                                }
+                                trajectory.push(TrajectorySyncEvent {
+                                    timestamp: Utc::now(),
+                                    kind: "assistant_response".to_string(),
+                                    content: turn.final_response.clone(),
+                                    tool_name: None,
+                                    mcp_server: None,
+                                });
+
+                                let payload = TrajectorySyncPayload {
+                                    session_key: session_id.clone(),
+                                    agent_name: "hypercode".to_string(),
+                                    model: session.agent.model().to_string(),
+                                    status: "completed".to_string(),
+                                    title: Some(session.title.clone()),
+                                    input_tokens: turn.total_usage.input_tokens as i64,
+                                    cached_input_tokens: 0,
+                                    output_tokens: turn.total_usage.output_tokens as i64,
+                                    cost_cents: 0.0,
+                                    cache_savings_cents: 0.0,
+                                    trajectory,
+                                };
+
+                                Arc::new(client).spawn_trajectory_sync(payload);
+                            }
+                        }
+                    }
+                }
             }
             Err(err) => {
                 let _ = tx.send(WebStreamEvent::Error {
@@ -1255,6 +1330,72 @@ async fn get_config_handler(
             Json(serde_json::json!({ "error": e })),
         ),
     }
+}
+
+/// Hot-reload runtime state from persisted config. Shared by put_config_handler
+/// and gateway_connect_handler.
+async fn hot_reload_config(
+    state: &Arc<WebState>,
+    cfg: &PersistedConfig,
+) -> Result<Option<Arc<dyn ChatBackend>>, String> {
+    state.model_cache.clear().await;
+
+    let eff = resolve_effective_config(cfg, &state.cli_overrides, |k| std::env::var(k).ok())
+        .map_err(|e| format!("Failed to resolve config: {}", e))?;
+
+    // Update agent config
+    {
+        let mut ac = state.agent_config.write().await;
+        if let Some(m) = &eff.model {
+            ac.model = m.clone();
+        }
+        ac.editor_model = eff.editor_model.clone();
+        ac.compaction_model = eff.compaction_model.clone();
+        ac.approval_mode = eff.approval_mode;
+    }
+
+    // Try to build new client
+    let new_client: Option<Arc<dyn ChatBackend>> = match build_client_from_effective(&eff).await {
+        Ok((client, resolved_model)) => {
+            {
+                let mut backend = state.backend.write().await;
+                *backend = client.clone();
+            }
+            if eff.model.is_none() {
+                let mut ac = state.agent_config.write().await;
+                ac.model = resolved_model;
+            }
+            Some(client as Arc<dyn ChatBackend>)
+        }
+        Err(msg) => {
+            let unconfigured =
+                Arc::new(UnconfiguredBackend { message: msg }) as Arc<dyn ChatBackend>;
+            {
+                let mut backend = state.backend.write().await;
+                *backend = unconfigured.clone();
+            }
+            Some(unconfigured)
+        }
+    };
+
+    // Update existing sessions
+    {
+        let sessions = state.sessions.read().await;
+        for session in sessions.values() {
+            let mut s = session.lock().await;
+            s.agent
+                .set_model(state.agent_config.read().await.model.clone());
+            s.agent.set_editor_model(eff.editor_model.clone());
+            s.agent.set_compaction_model(eff.compaction_model.clone());
+            s.agent
+                .set_approval_mode(state.agent_config.read().await.approval_mode);
+            if let Some(client) = &new_client {
+                s.agent.set_backend(client.clone());
+            }
+        }
+    }
+
+    Ok(new_client)
 }
 
 async fn put_config_handler(
@@ -1377,74 +1518,12 @@ async fn put_config_handler(
         );
     }
 
-    // Invalidate model cache so next discovery picks up new credentials
-    state.model_cache.clear().await;
-
-    // Hot-reload runtime state
-    let eff = match resolve_effective_config(&cfg, &state.cli_overrides, |k| std::env::var(k).ok())
-    {
-        Ok(e) => e,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Failed to resolve config: {}", e) })),
-            );
-        }
-    };
-
-    // Update agent config
-    {
-        let mut ac = state.agent_config.write().await;
-        if let Some(m) = &eff.model {
-            ac.model = m.clone();
-        }
-        ac.editor_model = eff.editor_model.clone();
-        ac.compaction_model = eff.compaction_model.clone();
-        ac.approval_mode = eff.approval_mode;
-    }
-
-    // Try to build new client
-    let new_client: Option<Arc<dyn ChatBackend>> = match build_client_from_effective(&eff).await {
-        Ok((client, resolved_model)) => {
-            // Swap backend
-            {
-                let mut backend = state.backend.write().await;
-                *backend = client.clone();
-            }
-            // If no explicit model, use resolved
-            if eff.model.is_none() {
-                let mut ac = state.agent_config.write().await;
-                ac.model = resolved_model;
-            }
-            Some(client as Arc<dyn ChatBackend>)
-        }
-        Err(msg) => {
-            // Swap to unconfigured backend so stale credentials are never retained
-            let unconfigured =
-                Arc::new(UnconfiguredBackend { message: msg }) as Arc<dyn ChatBackend>;
-            {
-                let mut backend = state.backend.write().await;
-                *backend = unconfigured.clone();
-            }
-            Some(unconfigured)
-        }
-    };
-
-    // Update existing sessions
-    {
-        let sessions = state.sessions.read().await;
-        for session in sessions.values() {
-            let mut s = session.lock().await;
-            s.agent
-                .set_model(state.agent_config.read().await.model.clone());
-            s.agent.set_editor_model(eff.editor_model.clone());
-            s.agent.set_compaction_model(eff.compaction_model.clone());
-            s.agent
-                .set_approval_mode(state.agent_config.read().await.approval_mode);
-            if let Some(client) = &new_client {
-                s.agent.set_backend(client.clone());
-            }
-        }
+    // Hot-reload runtime state (also invalidates model discovery cache)
+    if let Err(e) = hot_reload_config(&state, &cfg).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        );
     }
 
     // Return redacted view
@@ -1456,6 +1535,148 @@ async fn put_config_handler(
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e })),
+        ),
+    }
+}
+
+async fn gateway_status_handler(
+    State(state): State<Arc<WebState>>,
+) -> (StatusCode, Json<GatewayStatus>) {
+    let cfg = state.config_store.load().unwrap_or_default();
+    let eff = match resolve_effective_config(&cfg, &CliConfigOverrides::default(), |k| {
+        std::env::var(k).ok()
+    }) {
+        Ok(e) => e,
+        Err(_) => {
+            return (
+                StatusCode::OK,
+                Json(GatewayStatus {
+                    connected: false,
+                    configured: false,
+                    gateway_url: None,
+                    masked_key: None,
+                    mode: None,
+                    pii_redaction_active: false,
+                    budget_remaining_cents: None,
+                    budget_limit_cents: None,
+                    total_cost_cents: None,
+                    rpm_remaining: None,
+                    tpm_remaining: None,
+                    fleet_dashboard_url: None,
+                    models: Vec::new(),
+                    presets: default_role_presets(&[]),
+                    error: None,
+                }),
+            );
+        }
+    };
+
+    match &eff.gateway_url {
+        None => (StatusCode::OK, Json(unconfigured_gateway_status())),
+        Some(url) => match GatewayClient::new(url, eff.credentials.gateway_api_key.clone()) {
+            Ok(client) => (StatusCode::OK, Json(client.probe().await)),
+            Err(e) => {
+                let status = error_gateway_status(e);
+                (StatusCode::OK, Json(status))
+            }
+        },
+    }
+}
+
+fn unconfigured_gateway_status() -> GatewayStatus {
+    GatewayStatus {
+        connected: false,
+        configured: false,
+        gateway_url: None,
+        masked_key: None,
+        mode: None,
+        pii_redaction_active: false,
+        budget_remaining_cents: None,
+        budget_limit_cents: None,
+        total_cost_cents: None,
+        rpm_remaining: None,
+        tpm_remaining: None,
+        fleet_dashboard_url: None,
+        models: Vec::new(),
+        presets: default_role_presets(&[]),
+        error: None,
+    }
+}
+
+fn error_gateway_status(msg: String) -> GatewayStatus {
+    let mut s = unconfigured_gateway_status();
+    s.error = Some(msg);
+    s
+}
+
+async fn gateway_connect_handler(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<ConnectGatewayRequest>,
+) -> (StatusCode, Json<GatewayStatus>) {
+    let validated_url = match validate_endpoint_url(&req.gateway_url) {
+        Ok(url) => url,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(error_gateway_status(e)));
+        }
+    };
+
+    if req.api_key.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(error_gateway_status(
+                "api_key must not be empty".to_string(),
+            )),
+        );
+    }
+
+    let mut cfg = state.config_store.load().unwrap_or_default();
+    cfg.settings.gateway_url = validated_url;
+    cfg.credentials.gateway_api_key = Some(req.api_key.trim().to_string());
+
+    if let Some(m) = req.default_model {
+        if !m.trim().is_empty() {
+            cfg.settings.default_model = m;
+        }
+    }
+    if let Some(m) = req.editor_model {
+        if !m.trim().is_empty() {
+            cfg.settings.editor_model = Some(m);
+        }
+    }
+    if let Some(m) = req.compaction_model {
+        if !m.trim().is_empty() {
+            cfg.settings.compaction_model = Some(m);
+        }
+    }
+
+    if let Err(e) = state.config_store.save(&cfg) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(error_gateway_status(format!(
+                "Failed to save config: {}",
+                e
+            ))),
+        );
+    }
+
+    if let Err(e) = hot_reload_config(&state, &cfg).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(error_gateway_status(e)),
+        );
+    }
+
+    match GatewayClient::new(
+        &cfg.settings.gateway_url,
+        cfg.credentials.gateway_api_key.clone(),
+    ) {
+        Ok(client) => {
+            let status = client.probe().await;
+            (StatusCode::OK, Json(status))
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(error_gateway_status(e)),
         ),
     }
 }
@@ -2144,5 +2365,166 @@ mod tests {
 
         // Verify MockWebBackend was NEVER called (LLM was not invoked)
         assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_gateway_status_unconfigured_returns_presets() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_web, server, token, _backend) = test_web_server(dir.path());
+
+        // No gateway configured — should return connected: false with presets
+        let resp = server
+            .get("/api/gateway/status")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+
+        let json: serde_json::Value = resp.json();
+        assert!(!json["connected"].as_bool().unwrap());
+        assert!(!json["configured"].as_bool().unwrap());
+        assert!(json["gateway_url"].is_null());
+        assert!(json["masked_key"].is_null());
+        assert!(!json["pii_redaction_active"].as_bool().unwrap());
+        // Should include default role presets
+        assert!(json["presets"].is_array());
+        let presets = json["presets"].as_array().unwrap();
+        assert!(!presets.is_empty());
+        // Verify preset structure
+        let first_preset = &presets[0];
+        assert!(first_preset["name"].is_string());
+        assert!(first_preset["description"].is_string());
+        assert!(first_preset["architect_model"].is_string());
+    }
+
+    #[tokio::test]
+    async fn test_gateway_connect_and_status_with_mock_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_web, server, token, _backend) = test_web_server(dir.path());
+
+        // Start a mock gateway server
+        let mock_app = Router::new()
+            .route(
+                "/v1/auth/config",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "mode": "personal",
+                            "fleet_dashboard_url": null,
+                            "pii_redaction_active": true
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/models",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "data": [
+                                {"id": "gpt-4.1", "object": "model"},
+                                {"id": "claude-sonnet-4-20250514", "object": "model"}
+                            ]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/usage/summary",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "total_cost_cents": 123.45,
+                            "budget_remaining_cents": 5000,
+                            "budget_limit_cents": 10000
+                        })),
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let mock_url = format!("http://{}", mock_addr);
+
+        // Test 1: Invalid URL returns 400
+        let resp = server
+            .post("/api/gateway/connect")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({
+                "gateway_url": "ftp://invalid-url",
+                "api_key": "test-key-123"
+            }))
+            .await;
+        resp.assert_status(StatusCode::BAD_REQUEST);
+
+        // Test 2: Empty API key returns 400
+        let resp = server
+            .post("/api/gateway/connect")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({
+                "gateway_url": &mock_url,
+                "api_key": "   "
+            }))
+            .await;
+        resp.assert_status(StatusCode::BAD_REQUEST);
+
+        // Test 3: Valid connect saves config and probes mock gateway
+        let resp = server
+            .post("/api/gateway/connect")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({
+                "gateway_url": &mock_url,
+                "api_key": "gw-secret-key-abc123",
+                "default_model": "gpt-4.1"
+            }))
+            .await;
+        resp.assert_status_ok();
+
+        let connect_json: serde_json::Value = resp.json();
+        assert!(connect_json["connected"].as_bool().unwrap());
+        assert!(connect_json["configured"].as_bool().unwrap());
+        assert!(connect_json["pii_redaction_active"].as_bool().unwrap());
+        assert!(connect_json["gateway_url"]
+            .as_str()
+            .unwrap()
+            .contains(&mock_url));
+        // Masked key should be present but not the raw key
+        assert!(connect_json["masked_key"].as_str().unwrap().contains("..."));
+        assert!(!connect_json.to_string().contains("gw-secret-key-abc123"));
+        // Should have detected models from mock gateway
+        assert!(connect_json["models"].is_array());
+        let models = connect_json["models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0]["id"].as_str().unwrap(), "gpt-4.1");
+        // Budget info from mock
+        assert_eq!(
+            connect_json["budget_remaining_cents"].as_i64().unwrap(),
+            5000
+        );
+        assert_eq!(connect_json["budget_limit_cents"].as_i64().unwrap(), 10000);
+        assert_eq!(connect_json["total_cost_cents"].as_f64().unwrap(), 123.45);
+
+        // Test 4: GET /api/gateway/status reflects connected state
+        let resp = server
+            .get("/api/gateway/status")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+
+        let status_json: serde_json::Value = resp.json();
+        assert!(status_json["connected"].as_bool().unwrap());
+        assert!(status_json["configured"].as_bool().unwrap());
+        assert!(status_json["gateway_url"]
+            .as_str()
+            .unwrap()
+            .contains(&mock_url));
+        // Raw key must never appear in status response
+        assert!(!status_json.to_string().contains("gw-secret-key-abc123"));
     }
 }
