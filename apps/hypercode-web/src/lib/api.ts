@@ -1,6 +1,12 @@
 import type {
 	CommandsResponse,
 	GitDiffResponse,
+	McpServerActionResponse,
+	McpServerConfigInput,
+	McpServersResponse,
+	McpServerView,
+	McpToolInfo,
+	McpToolsResponse,
 	RedactedConfigView,
 	SessionDetail,
 	SessionSummary,
@@ -79,6 +85,44 @@ export const webApi = {
 			method: 'PUT',
 			body: JSON.stringify(payload)
 		}),
+
+	// MCP management
+	listMcpServers: () => fetchJson<McpServersResponse>('/api/mcp/servers'),
+	addMcpServer: (config: McpServerConfigInput) =>
+		fetchJson<McpServerView>('/api/mcp/servers', {
+			method: 'POST',
+			body: JSON.stringify(config)
+		}),
+	removeMcpServer: (name: string) =>
+		fetchJson<{ removed: boolean }>(`/api/mcp/servers/${encodeURIComponent(name)}`, {
+			method: 'DELETE'
+		}),
+	loadMcpServer: (name: string) =>
+		fetchJson<McpServerActionResponse>(
+			`/api/mcp/servers/${encodeURIComponent(name)}/load`,
+			{ method: 'POST' }
+		),
+	unloadMcpServer: (name: string) =>
+		fetchJson<McpServerActionResponse>(
+			`/api/mcp/servers/${encodeURIComponent(name)}/unload`,
+			{ method: 'POST' }
+		),
+	reloadMcpServer: (name: string) =>
+		fetchJson<McpServerActionResponse>(
+			`/api/mcp/servers/${encodeURIComponent(name)}/reload`,
+			{ method: 'POST' }
+		),
+	setMcpCatalogMode: (enabled: boolean) =>
+		fetchJson<{ catalog_mode: boolean }>('/api/mcp/catalog-mode', {
+			method: 'POST',
+			body: JSON.stringify({ enabled })
+		}),
+	listMcpTools: (server?: string) =>
+		fetchJson<McpToolsResponse>(
+			server
+				? `/api/mcp/tools?server=${encodeURIComponent(server)}`
+				: '/api/mcp/tools'
+		),
 
 	async streamMessage(
 		sessionId: string,

@@ -20,12 +20,14 @@ pub use models::{
 };
 pub mod context;
 pub mod line_editor;
+pub mod mcp;
 pub mod output_filter;
 pub mod sandbox;
 pub mod tool;
 pub mod tools;
 pub mod tui;
 pub mod web;
+pub(crate) mod web_mcp;
 
 pub use a2a::{
     A2aServer, A2aStreamEvent, AgentCapabilities, AgentCard, AgentSkill, Artifact, JsonRpcError,
@@ -52,6 +54,10 @@ pub use context::{
     WorkspaceContext, INSTRUCTION_FILES,
 };
 pub use line_editor::{EditorAction, LineEditor};
+pub use mcp::{
+    execute_mcp_subcommand, parse_mcp_subcommand, McpConnectionStatus, McpFileConfig, McpManager,
+    McpServerConfig, McpServerView, McpSubcommand, McpToolInfo, McpTransport,
+};
 pub use output_filter::{
     FilterOutcome, FilterStats, OutputFilter, OutputFilterConfig, SessionFilterSnapshot,
     SessionFilterStats,

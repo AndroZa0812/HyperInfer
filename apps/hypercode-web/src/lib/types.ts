@@ -202,3 +202,63 @@ export type WebStreamEvent =
 			output_tokens: number;
 	  }
 	| { type: 'error'; message: string };
+
+// MCP types (match crates/hypercode/src/web_mcp.rs & mcp/config.rs)
+export type McpConnectionStatus =
+	| { state: 'connected' }
+	| { state: 'disconnected' }
+	| { state: 'error'; message: string };
+
+export interface McpServerView {
+	name: string;
+	transport_type: 'stdio' | 'streamable_http' | 'sse' | 'gateway';
+	command?: string | null;
+	args: string[];
+	url?: string | null;
+	env_masked: Record<string, string>;
+	headers_masked: Record<string, string>;
+	enabled: boolean;
+	auto_load: boolean;
+	status: McpConnectionStatus;
+	tool_count: number;
+}
+
+export interface McpToolInfo {
+	server: string;
+	name: string;
+	namespaced_name: string;
+	description: string;
+	input_schema: Record<string, unknown>;
+}
+
+export type McpTransportConfig =
+	| { type: 'stdio'; command: string; args?: string[]; env?: Record<string, string> }
+	| {
+			type: 'streamable_http' | 'sse' | 'gateway';
+			url: string;
+			headers?: Record<string, string>;
+	  };
+
+export interface McpServerConfigInput {
+	name: string;
+	transport: McpTransportConfig;
+	enabled?: boolean;
+	auto_load?: boolean;
+}
+
+export interface McpServersResponse {
+	servers: McpServerView[];
+	catalog_mode: boolean;
+	loaded_skills: string[];
+}
+
+export interface McpServerActionResponse {
+	server: McpServerView;
+	tools: McpToolInfo[];
+}
+
+export interface McpToolsResponse {
+	tools: McpToolInfo[];
+	catalog_mode: boolean;
+	loaded_skills: string[];
+}

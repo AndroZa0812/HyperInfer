@@ -4,6 +4,8 @@ use crate::context::{
     compact_history_with_llm_usage, deduplicate_read_file_outputs, estimate_messages_tokens,
     prune_old_tool_outputs, CompactionConfig, TokenAccounting, WorkspaceContext,
 };
+use crate::mcp::bridge::sync_mcp_tools_to_registry;
+use crate::mcp::McpManager;
 use crate::tool::{ToolContext, ToolOutput, ToolRegistry};
 use async_trait::async_trait;
 use futures::future::join_all;
@@ -298,6 +300,7 @@ pub struct Agent {
     event_sink: Arc<dyn EventSink>,
     history: Vec<ChatMessage>,
     token_accounting: TokenAccounting,
+    mcp_manager: Arc<McpManager>,
 }
 
 impl Agent {
@@ -311,6 +314,7 @@ impl Agent {
         if !config.system_prompt.trim().is_empty() {
             history.push(ChatMessage::system(config.system_prompt.clone()));
         }
+        let mcp_manager = Arc::new(McpManager::load_for_workspace(&tool_ctx.workspace_root));
         Self {
             config,
             backend,
@@ -320,7 +324,25 @@ impl Agent {
             event_sink: Arc::new(NoopEventSink),
             history,
             token_accounting: TokenAccounting::default(),
+            mcp_manager,
         }
+    }
+
+    pub fn with_mcp_manager(mut self, manager: Arc<McpManager>) -> Self {
+        self.mcp_manager = manager;
+        self
+    }
+
+    pub fn mcp_manager(&self) -> &Arc<McpManager> {
+        &self.mcp_manager
+    }
+
+    pub fn registry_mut(&mut self) -> &mut ToolRegistry {
+        &mut self.registry
+    }
+
+    pub async fn sync_mcp_tools(&mut self) {
+        sync_mcp_tools_to_registry(&self.mcp_manager, &mut self.registry).await;
     }
 
     pub fn with_approval_handler<H: ApprovalHandler + 'static>(mut self, handler: H) -> Self {
