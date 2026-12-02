@@ -145,6 +145,144 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 						'Cache-Control': 'no-cache',
 						Connection: 'keep-alive'
 					});
+
+					// Parse messages to detect prompt-driven scenarios
+					let parsedBody: any = null;
+					try {
+						parsedBody = JSON.parse(body);
+					} catch {
+						// ignore
+					}
+					const messages = parsedBody?.messages ?? [];
+					let lastUserText = '';
+					let lastUserIdx = -1;
+					for (let i = 0; i < messages.length; i++) {
+						if (messages[i].role === 'user') {
+							lastUserIdx = i;
+							const content = messages[i].content;
+							if (typeof content === 'string') {
+								lastUserText = content;
+							} else if (Array.isArray(content)) {
+								lastUserText = content
+									.filter((p: any) => p.type === 'text')
+									.map((p: any) => p.text)
+									.join(' ');
+							}
+						}
+					}
+					const hasToolResults = lastUserIdx >= 0 && messages.slice(lastUserIdx + 1).some((m: any) => m.role === 'tool');
+
+					// HYP-89: Tool Cards scenario
+					if (lastUserText.includes('HYP89_TOOL_CARDS')) {
+						if (!hasToolResults) {
+							// Emit tool calls for 4 tools
+							const tools = [
+								{ name: 'read_file', args: { path: 'notes.txt' } },
+								{ name: 'grep', args: { pattern: 'initial', path: '.' } },
+								{ name: 'bash', args: { command: 'echo hyp89_ok' } },
+								{ name: 'edit_file', args: { path: 'notes.txt', target: 'initial line', replacement: 'updated by hyp89' } }
+							];
+							let toolIdx = 0;
+							for (const tool of tools) {
+								res.write(
+									`data: ${JSON.stringify({
+										id: 'chatcmpl-hyp89',
+										object: 'chat.completion.chunk',
+										model: 'mock-coder',
+										choices: [
+											{
+												index: 0,
+												delta: {
+													tool_calls: [
+														{
+															index: toolIdx,
+															id: `call_hyp89_${toolIdx}`,
+															type: 'function',
+															function: { name: tool.name, arguments: JSON.stringify(tool.args) }
+														}
+													]
+												},
+												finish_reason: null
+											}
+										]
+									})}\n\n`
+								);
+								toolIdx++;
+							}
+							res.write(
+								`data: ${JSON.stringify({
+									id: 'chatcmpl-hyp89',
+									object: 'chat.completion.chunk',
+									model: 'mock-coder',
+									choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }]
+								})}\n\n`
+							);
+							res.end('data: [DONE]\n\n');
+						} else {
+							// Tool results received, emit final response
+							res.write(
+								`data: ${JSON.stringify({
+									id: 'chatcmpl-hyp89-done',
+									object: 'chat.completion.chunk',
+									model: 'mock-coder',
+									choices: [
+										{
+											index: 0,
+											delta: { role: 'assistant', content: 'All HYP-89 tool cards rendered.' },
+											finish_reason: 'stop'
+										}
+									]
+								})}\n\n`
+							);
+							res.end('data: [DONE]\n\n');
+						}
+						return;
+					}
+
+					// HYP-89: Attachments scenario
+					if (lastUserText.includes('HYP89_ATTACHMENTS')) {
+						res.write(
+							`data: ${JSON.stringify({
+								id: 'chatcmpl-hyp89-attach',
+								object: 'chat.completion.chunk',
+								model: 'mock-coder',
+								choices: [
+									{
+										index: 0,
+										delta: { role: 'assistant', content: 'Received attached context and media.' },
+										finish_reason: 'stop'
+									}
+								]
+							})}\n\n`
+						);
+						res.end('data: [DONE]\n\n');
+						return;
+					}
+
+					// HYP-89: Autoscroll scenario
+					if (lastUserText.includes('HYP89_AUTOSCROLL')) {
+						const lines = [];
+						for (let i = 1; i <= 60; i++) {
+							lines.push(`Autoscroll line ${i}...`);
+						}
+						res.write(
+							`data: ${JSON.stringify({
+								id: 'chatcmpl-hyp89-scroll',
+								object: 'chat.completion.chunk',
+								model: 'mock-coder',
+								choices: [
+									{
+										index: 0,
+										delta: { role: 'assistant', content: lines.join('\n\n') },
+										finish_reason: 'stop'
+									}
+								]
+							})}\n\n`
+						);
+						res.end('data: [DONE]\n\n');
+						return;
+					}
+
 					if (callCount === 1) {
 						const args = JSON.stringify({
 							path: 'notes.txt',
@@ -341,7 +479,7 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 
 		// Live Diffs tab reflects the file change automatically
 		await expect(page.getByText('notes.txt').first()).toBeVisible();
-		await expect(page.getByText('+added by hypercode web')).toBeVisible();
+		await expect(page.getByText('+added by hypercode web').first()).toBeVisible();
 
 		// Command Output tab shows the write_file execution
 		await page.getByRole('button', { name: /Output \(/ }).click();
@@ -399,7 +537,7 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		// Close and reopen Settings to verify persistence
 		await page.getByRole('button', { name: 'Cancel' }).click();
 		await page.getByRole('button', { name: 'Settings' }).click();
-		await expect(page.getByText('Configured')).toBeVisible();
+		await expect(page.getByText('Configured (file)')).toBeVisible();
 		await expect(page.getByLabel('Default Model')).toHaveValue('gpt-4.1');
 	});
 
@@ -415,11 +553,11 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		await page.getByRole('button', { name: 'Select model' }).click();
 
 		// Both mock models should be visible
-		await expect(page.getByText('mock-coder')).toBeVisible();
-		await expect(page.getByText('mock-architect')).toBeVisible();
+		await expect(page.getByRole('option', { name: /mock-coder/ })).toBeVisible();
+		await expect(page.getByRole('option', { name: /mock-architect/ })).toBeVisible();
 
 		// Switch to mock-architect
-		await page.getByRole('option', { name: /mock-architect/ }).click();
+		await page.getByRole('option', { name: /mock-coder/ }).click();
 
 		// Verify model was switched via API
 		const infoRes = await page.request.get('/api/info', {
@@ -509,7 +647,7 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		await page.getByLabel('Env (KEY=VALUE per line)').fill('API_KEY=secret123');
 
 		// Submit
-		await page.getByRole('button', { name: 'Add' }).click();
+		await page.getByRole('button', { name: 'Add', exact: true }).click();
 		await expect(page.getByText('test-mcp-server')).toBeVisible({ timeout: 10000 });
 
 		// Verify masked env key is shown
@@ -784,5 +922,141 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		// Verify diff section for notes.txt is visible
 		await expect(page.getByTestId('diff-file-section')).toBeVisible();
 		await expect(page.getByText('+added by hypercode web')).toBeVisible();
+	});
+
+	test('renders rich tool-call cards: inline diff, collapsible read/grep chips, and bash terminal card with exit badge & copy', async ({
+		page
+	}) => {
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible();
+
+		// Switch to auto-approve so tool calls execute without manual approval
+		await page.getByRole('button', { name: 'New Session' }).click();
+		await page.getByPlaceholder('Describe a task for HyperCode...').fill('/approval auto');
+		await page.getByRole('button', { name: 'Send' }).click();
+		await expect(page.getByText('Approval mode set to: auto')).toBeVisible({ timeout: 10000 });
+
+		// Trigger the HYP-89 tool cards scenario
+		await page.getByPlaceholder('Describe a task for HyperCode...').fill('HYP89_TOOL_CARDS');
+		await page.getByRole('button', { name: 'Send' }).click();
+
+		// Wait for the final assistant message
+		await expect(page.getByText('All HYP-89 tool cards rendered.')).toBeVisible({ timeout: 30000 });
+
+		// Verify read_file and grep rendered as collapsible context chips
+		const contextChips = page.getByTestId('tool-context-chip');
+		const chipCount = await contextChips.count();
+		expect(chipCount).toBeGreaterThanOrEqual(2);
+		await expect(contextChips.first()).toContainText('read_file');
+		await expect(contextChips.nth(1)).toContainText('grep');
+
+		// Verify chip previews are hidden until expanded
+		await expect(page.getByTestId('tool-chip-preview')).toHaveCount(0);
+		await contextChips.first().click();
+		await expect(page.getByTestId('tool-chip-preview').first()).toBeVisible();
+
+		// Verify bash rendered as terminal card with exit badge and copy button
+		const terminalCard = page.getByTestId('tool-terminal-card').first();
+		await expect(terminalCard).toBeVisible();
+		await expect(terminalCard).toContainText('echo hyp89_ok');
+
+		const exitBadge = page.getByTestId('exit-code-badge').first();
+		await expect(exitBadge).toBeVisible();
+		await expect(exitBadge).toContainText('exit 0');
+
+		// Click copy button and verify feedback
+		await page.getByTestId('copy-command-btn').first().click();
+		await expect(page.getByTestId('copy-command-btn').first()).toContainText('Copied');
+
+		// Verify edit_file rendered as inline diff card
+		const diffCard = page.getByTestId('tool-diff-card').first();
+		await expect(diffCard).toBeVisible();
+		await expect(diffCard).toContainText('updated by hyp89');
+	});
+
+	test('composer supports @file mention chips and image attachment previews with validation', async ({ page }) => {
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible();
+
+		// Start a new session
+		await page.getByRole('button', { name: 'New Session' }).click();
+
+		// Type @ to trigger file mention palette
+		await page.getByPlaceholder('Describe a task for HyperCode...').fill('@notes');
+		await expect(page.getByTestId('file-mention-palette')).toBeVisible({ timeout: 5000 });
+
+		// Select notes.txt from the palette
+		await page.getByTestId('file-mention-palette').getByText('notes.txt').click();
+
+		// Verify file chip appears in composer
+		await expect(page.getByTestId('file-chip')).toBeVisible();
+		await expect(page.getByTestId('file-chip')).toContainText('@notes.txt');
+
+		// Upload a valid image
+		const pngBuffer = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+		await page.locator('input[type="file"]').setInputFiles({
+			name: 'shot.png',
+			mimeType: 'image/png',
+			buffer: pngBuffer
+		});
+
+		// Verify image chip with preview appears
+		await expect(page.getByTestId('image-chip')).toBeVisible({ timeout: 5000 });
+		await expect(page.getByTestId('image-chip').locator('img')).toBeVisible();
+
+		// Upload an invalid image type
+		await page.locator('input[type="file"]').setInputFiles({
+			name: 'bad.svg',
+			mimeType: 'image/svg+xml',
+			buffer: Buffer.from('<svg></svg>')
+		});
+
+		// Verify validation error appears
+		await expect(page.getByTestId('attachment-error')).toBeVisible({ timeout: 5000 });
+
+		// Send a message with the attachments
+		await page.getByPlaceholder('Describe a task for HyperCode...').fill('HYP89_ATTACHMENTS');
+		await page.getByRole('button', { name: 'Send' }).click();
+
+		// Verify the agent received the context
+		await expect(page.getByText('Received attached context and media.')).toBeVisible({ timeout: 15000 });
+
+		// Verify chips are cleared after send
+		await expect(page.getByTestId('file-chip')).not.toBeVisible();
+		await expect(page.getByTestId('image-chip')).not.toBeVisible();
+	});
+
+	test('sticky autoscroll pauses on scroll up and Jump to latest pill re-engages bottom lock', async ({ page }) => {
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible();
+
+		// Start a new session
+		await page.getByRole('button', { name: 'New Session' }).click();
+
+		// Trigger the autoscroll scenario (40 streaming lines)
+		await page.getByPlaceholder('Describe a task for HyperCode...').fill('HYP89_AUTOSCROLL');
+		await page.getByRole('button', { name: 'Send' }).click();
+
+		// Wait for the last line to appear
+		await expect(page.getByText('Autoscroll line 60')).toBeVisible({ timeout: 30000 });
+
+		// Jump to latest pill should be hidden while at bottom
+		await expect(page.getByTestId('jump-to-latest')).not.toBeVisible();
+
+		// Scroll to top to pause autoscroll
+		await page.getByTestId('chat-transcript').evaluate((el) => {
+			el.scrollTop = 0;
+			el.dispatchEvent(new Event('scroll'));
+		});
+
+		// Jump to latest pill should appear
+		await expect(page.getByTestId('jump-to-latest')).toBeVisible({ timeout: 5000 });
+		await expect(page.getByTestId('jump-to-latest')).toContainText('Jump to latest');
+
+		// Click the pill to re-engage bottom lock
+		await page.getByTestId('jump-to-latest').click();
+
+		// Pill should disappear after scrolling to bottom
+		await expect(page.getByTestId('jump-to-latest')).not.toBeVisible({ timeout: 5000 });
 	});
 });

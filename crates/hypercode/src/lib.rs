@@ -88,6 +88,9 @@ pub use tui::{
 pub use web::{WebServer, WebServerConfig, WebStreamEvent};
 
 #[cfg(test)]
+mod web_cards_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use async_trait::async_trait;

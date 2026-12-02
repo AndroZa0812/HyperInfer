@@ -759,10 +759,43 @@ impl Agent {
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, AgentError> {
         let prompt = user_prompt.into();
+        self.run_turn_message_with_cancel(ChatMessage::user(prompt.clone()), prompt, cancel)
+            .await
+    }
+
+    /// Run a single agent turn with multimodal content parts (text + images) and cancellation.
+    pub async fn run_turn_with_parts_and_cancel(
+        &mut self,
+        display_prompt: impl Into<String>,
+        content_parts: Vec<hyperinfer_core::ContentPart>,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, AgentError> {
+        let prompt = display_prompt.into();
+        let msg = if content_parts.is_empty() {
+            ChatMessage::user(prompt.clone())
+        } else {
+            ChatMessage {
+                role: hyperinfer_core::MessageRole::User,
+                content: prompt.clone(),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                content_parts: Some(content_parts),
+            }
+        };
+        self.run_turn_message_with_cancel(msg, prompt, cancel).await
+    }
+
+    async fn run_turn_message_with_cancel(
+        &mut self,
+        user_message: ChatMessage,
+        prompt: String,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, AgentError> {
         self.event_sink.on_event(&AgentEvent::TurnStarted {
-            user_prompt: prompt.clone(),
+            user_prompt: prompt,
         });
-        self.history.push(ChatMessage::user(prompt));
+        self.history.push(user_message);
 
         // Build tool context with the cancellation token for this turn
         let turn_tool_ctx = self.tool_ctx.clone().with_cancel_token(cancel.clone());

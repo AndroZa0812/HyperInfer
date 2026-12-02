@@ -13,6 +13,9 @@ export interface WebToolExecution {
 	output: string;
 	is_error: boolean;
 	timestamp: string;
+	exit_code?: number;
+	diff?: string;
+	file_path?: string;
 }
 
 export interface WebChatMessage {
@@ -23,6 +26,8 @@ export interface WebChatMessage {
 	tool_events?: WebToolExecution[];
 	command?: string;
 	is_error?: boolean;
+	attachments?: string[];
+	image_names?: string[];
 }
 
 export interface SubagentStatusEntry {
@@ -39,6 +44,9 @@ export interface PendingApprovalInfo {
 	tool_name: string;
 	preview: string;
 	reason: string;
+	arguments?: string;
+	diff?: string;
+	file_path?: string;
 }
 
 export interface SessionSummary {
@@ -205,6 +213,9 @@ export type WebStreamEvent =
 			tool_name: string;
 			preview: string;
 			reason: string;
+			arguments?: string;
+			diff?: string;
+			file_path?: string;
 	  }
 	| {
 			type: 'tool_approval_resolved';
@@ -219,6 +230,9 @@ export type WebStreamEvent =
 			arguments: string;
 			output: string;
 			is_error: boolean;
+			exit_code?: number;
+			diff?: string;
+			file_path?: string;
 	  }
 	| {
 			type: 'subagent_update';
@@ -346,4 +360,19 @@ export interface ScopedDiffResponse {
 	files: ScopedDiffFile[];
 	total_additions: number;
 	total_deletions: number;
+}
+
+export interface FileAttachmentInput {
+	path: string;
+}
+
+export interface ImageAttachmentInput {
+	name: string;
+	mime_type: string;
+	data_url: string;
+	size?: number;
+}
+
+export interface FilesListResponse {
+	files: string[];
 }
