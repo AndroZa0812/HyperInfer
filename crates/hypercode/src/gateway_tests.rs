@@ -264,3 +264,105 @@ async fn test_cli_login_parse_and_run() {
         Some("vk_cli_run_secret".to_string())
     );
 }
+
+#[test]
+fn test_default_role_presets_uses_custom_catalog_models() {
+    let models = vec![
+        GatewayModelEntry {
+            id: "acme-arch-1".to_string(),
+            provider: Some("acme".to_string()),
+            context_window: None,
+            input_cost_per_1m: None,
+            output_cost_per_1m: None,
+        },
+        GatewayModelEntry {
+            id: "acme-fast-1".to_string(),
+            provider: Some("acme".to_string()),
+            context_window: None,
+            input_cost_per_1m: None,
+            output_cost_per_1m: None,
+        },
+    ];
+
+    let presets = default_role_presets(&models);
+    assert_eq!(presets.len(), 3);
+
+    // All preset models must come from the custom catalog, never invented IDs
+    for preset in &presets {
+        for model_id in &[
+            &preset.architect_model,
+            &preset.editor_model,
+            &preset.compaction_model,
+        ] {
+            assert!(
+                models.iter().any(|m| m.id == **model_id),
+                "Preset model '{}' not in custom catalog",
+                model_id
+            );
+            assert_ne!(**model_id, "gpt-4o");
+            assert_ne!(**model_id, "gpt-4o-mini");
+            assert_ne!(**model_id, "ollama/llama3");
+        }
+    }
+}
+
+async fn start_mock_gateway_no_pii_flag() -> String {
+    use axum::http::HeaderMap;
+
+    // Auth config WITHOUT pii_redaction_active field
+    let auth_config = serde_json::json!({
+        "user_id": "u_test", "org_id": "o_test", "role": "admin",
+        "fleet_dashboard_url": "https://fleet.example.com"
+    });
+    let models = serde_json::json!({"data": []});
+    let usage = serde_json::json!({"total_requests": 0});
+
+    let auth_config_clone = auth_config.clone();
+    let handle_auth = move || async move {
+        (
+            HeaderMap::new(),
+            serde_json::to_string(&auth_config_clone).unwrap(),
+        )
+    };
+
+    let models_clone = models.clone();
+    let handle_models = move || async move {
+        (
+            HeaderMap::new(),
+            serde_json::to_string(&models_clone).unwrap(),
+        )
+    };
+
+    let usage_clone = usage.clone();
+    let handle_usage = move || async move {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-remaining-requests", "999".parse().unwrap());
+        headers.insert("x-ratelimit-remaining-tokens", "999999".parse().unwrap());
+        (headers, serde_json::to_string(&usage_clone).unwrap())
+    };
+
+    let app = axum::Router::new()
+        .route("/v1/auth/config", axum::routing::get(handle_auth))
+        .route("/v1/models", axum::routing::get(handle_models))
+        .route("/v1/usage/summary", axum::routing::get(handle_usage));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{}", addr)
+}
+
+#[tokio::test]
+async fn test_gateway_probe_pii_redaction_false_when_unreported() {
+    let base_url = start_mock_gateway_no_pii_flag().await;
+
+    let client = GatewayClient::new(&base_url, Some("vk_test_secret".to_string())).unwrap();
+    let probe = timeout(Duration::from_secs(10), client.probe())
+        .await
+        .unwrap();
+
+    assert!(probe.connected);
+    assert!(!probe.pii_redaction_active);
+}

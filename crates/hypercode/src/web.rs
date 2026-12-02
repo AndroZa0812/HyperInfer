@@ -1590,7 +1590,7 @@ fn unconfigured_gateway_status() -> GatewayStatus {
         gateway_url: None,
         masked_key: None,
         mode: None,
-        pii_redaction_active: true,
+        pii_redaction_active: false,
         budget_remaining_cents: None,
         budget_limit_cents: None,
         total_cost_cents: None,
@@ -2384,7 +2384,7 @@ mod tests {
         assert!(!json["configured"].as_bool().unwrap());
         assert!(json["gateway_url"].is_null());
         assert!(json["masked_key"].is_null());
-        assert!(json["pii_redaction_active"].as_bool().unwrap());
+        assert!(!json["pii_redaction_active"].as_bool().unwrap());
         // Should include default role presets
         assert!(json["presets"].is_array());
         let presets = json["presets"].as_array().unwrap();
@@ -2410,7 +2410,8 @@ mod tests {
                         StatusCode::OK,
                         Json(serde_json::json!({
                             "mode": "personal",
-                            "fleet_dashboard_url": null
+                            "fleet_dashboard_url": null,
+                            "pii_redaction_active": true
                         })),
                     )
                 }),

@@ -92,22 +92,83 @@ fn default_agent_name() -> String {
 }
 
 pub fn default_role_presets(models: &[GatewayModelEntry]) -> Vec<RolePreset> {
+    if models.is_empty() {
+        return vec![
+            RolePreset {
+                id: "balanced".to_string(),
+                name: "Balanced".to_string(),
+                description: "Good mix of quality and speed".to_string(),
+                architect_model: "gpt-4o".to_string(),
+                editor_model: "gpt-4o-mini".to_string(),
+                compaction_model: "gpt-4o-mini".to_string(),
+            },
+            RolePreset {
+                id: "max-quality".to_string(),
+                name: "Max Quality".to_string(),
+                description: "Best models for all roles".to_string(),
+                architect_model: "gpt-4o".to_string(),
+                editor_model: "gpt-4o".to_string(),
+                compaction_model: "gpt-4o".to_string(),
+            },
+            RolePreset {
+                id: "budget-local".to_string(),
+                name: "Budget / Local".to_string(),
+                description: "Cheapest or local models".to_string(),
+                architect_model: "gpt-4o-mini".to_string(),
+                editor_model: "ollama/llama3".to_string(),
+                compaction_model: "ollama/llama3".to_string(),
+            },
+        ];
+    }
+
     let best = models
         .iter()
-        .find(|m| m.id.contains("gpt-4") || m.id.contains("claude-3"))
-        .map(|m| m.id.clone());
+        .find(|m| {
+            let id = m.id.to_lowercase();
+            id.contains("gpt-4")
+                || id.contains("claude-3")
+                || id.contains("claude-4")
+                || id.contains("opus")
+                || id.contains("sonnet")
+        })
+        .map(|m| m.id.clone())
+        .unwrap_or_else(|| models[0].id.clone());
+
     let mid = models
         .iter()
-        .find(|m| m.id.contains("gpt-3.5") || m.id.contains("claude-3-haiku"))
-        .map(|m| m.id.clone());
+        .find(|m| {
+            let id = m.id.to_lowercase();
+            id.contains("gpt-3.5")
+                || id.contains("gpt-4o-mini")
+                || id.contains("claude-3-haiku")
+                || id.contains("haiku")
+                || id.contains("flash")
+                || id.contains("mini")
+        })
+        .map(|m| m.id.clone())
+        .unwrap_or_else(|| {
+            models
+                .get(1)
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| models[0].id.clone())
+        });
+
     let local = models
         .iter()
-        .find(|m| m.id.contains("local") || m.id.contains("ollama"))
-        .map(|m| m.id.clone());
-
-    let best = best.unwrap_or_else(|| "gpt-4o".to_string());
-    let mid = mid.unwrap_or_else(|| "gpt-3.5-turbo".to_string());
-    let local = local.unwrap_or_else(|| "ollama/llama3".to_string());
+        .find(|m| {
+            let id = m.id.to_lowercase();
+            id.contains("local")
+                || id.contains("ollama")
+                || id.contains("llama")
+                || id.contains("qwen")
+        })
+        .map(|m| m.id.clone())
+        .unwrap_or_else(|| {
+            models
+                .last()
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| models[0].id.clone())
+        });
 
     vec![
         RolePreset {
@@ -226,7 +287,7 @@ impl GatewayClient {
         }
         let auth_resp = req.send().await;
 
-        let (connected, mode, fleet_url) = match auth_resp {
+        let (connected, mode, fleet_url, pii_redaction_active) = match auth_resp {
             Ok(resp) if resp.status().is_success() => {
                 let body = resp.json::<serde_json::Value>().await.ok();
                 let mode = body.as_ref().and_then(|v| {
@@ -238,7 +299,16 @@ impl GatewayClient {
                     .as_ref()
                     .and_then(|v| v.get("fleet_dashboard_url").and_then(|m| m.as_str()))
                     .and_then(|s| validate_endpoint_url(s).ok());
-                (true, mode, fleet)
+                let pii = body
+                    .as_ref()
+                    .and_then(|v| {
+                        v.get("pii_redaction_active")
+                            .or_else(|| v.get("pii_redaction_enabled"))
+                            .or_else(|| v.get("redaction_enabled"))
+                            .and_then(|val| val.as_bool())
+                    })
+                    .unwrap_or(false);
+                (true, mode, fleet, pii)
             }
             Ok(resp) => {
                 let status = resp.status();
@@ -246,12 +316,14 @@ impl GatewayClient {
                     false,
                     Some(format!("auth/config returned HTTP {}", status)),
                     None,
+                    false,
                 )
             }
             Err(e) => (
                 false,
                 Some(format!("auth/config request failed: {}", e)),
                 None,
+                false,
             ),
         };
 
@@ -262,7 +334,7 @@ impl GatewayClient {
                 gateway_url: Some(self.base_url.clone()),
                 masked_key: self.masked_key(),
                 mode: None,
-                pii_redaction_active: false,
+                pii_redaction_active,
                 budget_remaining_cents: None,
                 budget_limit_cents: None,
                 total_cost_cents: None,
@@ -337,7 +409,7 @@ impl GatewayClient {
             gateway_url: Some(self.base_url.clone()),
             masked_key: self.masked_key(),
             mode,
-            pii_redaction_active: true,
+            pii_redaction_active,
             budget_remaining_cents,
             budget_limit_cents,
             total_cost_cents,
