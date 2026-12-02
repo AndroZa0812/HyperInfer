@@ -417,4 +417,60 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		await composer.press('Enter');
 		await expect(page.getByText('Session history cleared')).toBeVisible({ timeout: 10000 });
 	});
+
+	test('MCP management: renders servers, toggles catalog mode, adds server, loads/unloads, shows tools', async ({
+		page
+	}) => {
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 15000 });
+
+		// Open MCP tab
+		await page.getByRole('button', { name: /MCP \(/ }).click();
+		await expect(page.getByText('No MCP servers configured.')).toBeVisible({ timeout: 5000 });
+
+		// Add a server via modal
+		await page.getByRole('button', { name: '+ Add Server' }).click();
+		await expect(page.getByText('Add MCP Server')).toBeVisible({ timeout: 5000 });
+
+		// Fill in stdio server form
+		await page.getByLabel('Name').fill('test-mcp-server');
+		await page.getByLabel('Command').fill('echo');
+		await page.getByLabel('Args (space-separated)').fill('--help');
+		await page.getByLabel('Env (KEY=VALUE per line)').fill('API_KEY=secret123');
+
+		// Submit
+		await page.getByRole('button', { name: 'Add' }).click();
+		await expect(page.getByText('test-mcp-server')).toBeVisible({ timeout: 10000 });
+
+		// Verify masked env key is shown
+		await expect(page.getByText('API_KEY')).toBeVisible();
+		await expect(page.getByText('secret123')).not.toBeVisible();
+
+		// Toggle catalog mode
+		await page.getByRole('button', { name: 'Catalog Mode' }).click();
+		await expect(page.getByText('Catalog')).toBeVisible({ timeout: 5000 });
+
+		// Toggle back to eager
+		await page.getByRole('button', { name: 'Eager Mode' }).click();
+		await expect(page.getByText('Eager')).toBeVisible({ timeout: 5000 });
+
+		// Load the server
+		await page.getByRole('button', { name: 'Load' }).click();
+		await expect(page.getByText('connected')).toBeVisible({ timeout: 10000 });
+
+		// Unload the server
+		await page.getByRole('button', { name: 'Unload' }).click();
+		await expect(page.getByText('disconnected')).toBeVisible({ timeout: 10000 });
+
+		// Reload the server
+		await page.getByRole('button', { name: 'Reload' }).click();
+		await expect(page.getByText('connected')).toBeVisible({ timeout: 10000 });
+
+		// Verify discovered tools section exists
+		await expect(page.getByText('Discovered Tools')).toBeVisible();
+
+		// Remove the server
+		await page.getByRole('button', { name: 'Remove' }).click();
+		await expect(page.getByText('No MCP servers configured.')).toBeVisible({ timeout: 10000 });
+	});
 });

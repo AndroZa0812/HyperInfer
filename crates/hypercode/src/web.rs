@@ -19,6 +19,7 @@ use crate::config::{
     PersistedConfig,
 };
 use crate::context::WorkspaceContext;
+use crate::mcp::McpManager;
 use crate::tool::{ToolContext, ToolRegistry};
 use async_trait::async_trait;
 use axum::extract::{Path, Query, State};
@@ -26,7 +27,7 @@ use axum::http::{header, HeaderMap, Request, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use futures::stream::Stream;
@@ -328,7 +329,7 @@ pub struct UpdateConfigRequest {
 
 // ── Internal Session & Approval State ────────────────────────────────────────
 
-struct WebSession {
+pub(crate) struct WebSession {
     id: String,
     title: String,
     created_at: DateTime<Utc>,
@@ -340,24 +341,42 @@ struct WebSession {
     active_cancel: Option<CancellationToken>,
 }
 
-struct PendingApproval {
+pub(crate) struct PendingApproval {
     info: PendingApprovalInfo,
     tx: oneshot::Sender<bool>,
 }
 
-struct WebState {
-    auth_token: String,
-    sandbox_label: String,
-    agent_config: RwLock<AgentConfig>,
-    backend: RwLock<Arc<dyn ChatBackend>>,
-    tools: ToolRegistry,
-    tool_ctx: ToolContext,
-    workspace_ctx: WorkspaceContext,
-    sessions: RwLock<HashMap<String, Arc<Mutex<WebSession>>>>,
-    approvals: RwLock<HashMap<String, PendingApproval>>,
-    config_store: ConfigStore,
-    model_cache: crate::models::ModelDiscoveryCache,
-    cli_overrides: CliConfigOverrides,
+pub(crate) struct WebState {
+    pub(crate) auth_token: String,
+    pub(crate) sandbox_label: String,
+    pub(crate) agent_config: RwLock<AgentConfig>,
+    pub(crate) backend: RwLock<Arc<dyn ChatBackend>>,
+    pub(crate) tools: ToolRegistry,
+    pub(crate) tool_ctx: ToolContext,
+    pub(crate) workspace_ctx: WorkspaceContext,
+    pub(crate) mcp_manager: Arc<McpManager>,
+    pub(crate) sessions: RwLock<HashMap<String, Arc<Mutex<WebSession>>>>,
+    pub(crate) approvals: RwLock<HashMap<String, PendingApproval>>,
+    pub(crate) config_store: ConfigStore,
+    pub(crate) model_cache: crate::models::ModelDiscoveryCache,
+    pub(crate) cli_overrides: CliConfigOverrides,
+}
+
+impl WebState {
+    /// Sync MCP tools for all active sessions after MCP state changes.
+    pub(crate) async fn sync_all_session_mcp_tools(&self) {
+        let session_ids = self
+            .sessions
+            .read()
+            .await
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for s in session_ids {
+            let mut locked = s.lock().await;
+            let _ = locked.agent.sync_mcp_tools().await;
+        }
+    }
 }
 
 /// Interactive `hypercode web` local HTTP + SSE server.
@@ -381,6 +400,7 @@ impl WebServer {
         };
         let config_store = ConfigStore::default_location()
             .unwrap_or_else(|_| ConfigStore::new(workspace_ctx.workspace_root.join(".hypercode")));
+        let mcp_manager = Arc::new(McpManager::load_for_workspace(&tool_ctx.workspace_root));
         Self {
             state: Arc::new(WebState {
                 auth_token,
@@ -390,6 +410,7 @@ impl WebServer {
                 tools,
                 tool_ctx,
                 workspace_ctx,
+                mcp_manager,
                 sessions: RwLock::new(HashMap::new()),
                 approvals: RwLock::new(HashMap::new()),
                 config_store,
@@ -446,6 +467,35 @@ impl WebServer {
             .route(
                 "/api/sessions/{id}/model",
                 put(switch_session_model_handler),
+            )
+            .route(
+                "/api/mcp/servers",
+                get(crate::web_mcp::list_mcp_servers_handler)
+                    .post(crate::web_mcp::add_mcp_server_handler),
+            )
+            .route(
+                "/api/mcp/servers/{name}",
+                delete(crate::web_mcp::delete_mcp_server_handler),
+            )
+            .route(
+                "/api/mcp/servers/{name}/load",
+                post(crate::web_mcp::load_mcp_server_handler),
+            )
+            .route(
+                "/api/mcp/servers/{name}/unload",
+                post(crate::web_mcp::unload_mcp_server_handler),
+            )
+            .route(
+                "/api/mcp/servers/{name}/reload",
+                post(crate::web_mcp::reload_mcp_server_handler),
+            )
+            .route(
+                "/api/mcp/catalog-mode",
+                post(crate::web_mcp::set_mcp_catalog_mode_handler),
+            )
+            .route(
+                "/api/mcp/tools",
+                get(crate::web_mcp::list_mcp_tools_handler),
             )
             .layer(middleware::from_fn_with_state(
                 self.state.clone(),
@@ -704,6 +754,7 @@ async fn create_session_handler(
         state.tools.clone(),
         state.tool_ctx.clone(),
     )
+    .with_mcp_manager(state.mcp_manager.clone())
     .with_discovered_context(&state.workspace_ctx);
 
     let session = WebSession {

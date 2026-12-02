@@ -71,6 +71,12 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
         description: "Show or set approval mode",
         usage: "/approval [auto|smart|mutations|all|chat]",
     },
+    SlashCommandSpec {
+        name: "mcp",
+        aliases: &[],
+        description: "Manage MCP servers and deferred tool discovery",
+        usage: "/mcp [list|add|remove|load|unload|status|reload|enable|disable|tools|inspect|catalog-mode]",
+    },
 ];
 
 /// Parsed REPL slash command.
@@ -92,6 +98,7 @@ pub enum ReplCommand {
         mode: Option<ApprovalMode>,
     },
     Config(ConfigCommand),
+    Mcp(crate::mcp::McpSubcommand),
 }
 
 /// Parse a user input line if it starts with `/`.
@@ -205,6 +212,10 @@ impl ReplCommand {
             "compact" | "k" => ReplCommand::Compact,
             "tokens" | "t" => ReplCommand::Tokens,
             "reset" | "r" => ReplCommand::Reset,
+            "mcp" => match crate::mcp::parse_mcp_subcommand(args) {
+                Ok(sub) => ReplCommand::Mcp(sub),
+                Err(e) => return Some(Err(e)),
+            },
             _ => return Some(Err(format!("Unknown command: /{}", cmd_name))),
         };
 
@@ -394,6 +405,10 @@ pub async fn execute_repl_command(
         ReplCommand::Clear => {
             agent.reset_history();
             ("Conversation cleared.".to_string(), false)
+        }
+        ReplCommand::Mcp(sub) => {
+            let result = crate::mcp::execute_mcp_subcommand(agent, sub).await;
+            (result, false)
         }
     }
 }

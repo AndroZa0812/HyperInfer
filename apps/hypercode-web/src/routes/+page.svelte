@@ -4,6 +4,8 @@
 	import type {
 		DiscoveredModelInfo,
 		GitDiffResponse,
+		McpServerView,
+		McpToolInfo,
 		PendingApprovalInfo,
 		SessionDetail,
 		SessionSummary,
@@ -19,6 +21,7 @@
 	import Badge from '@hyperinfer/ui/Badge.svelte';
 	import SettingsModal from '#lib/SettingsModal.svelte';
 	import ModelSelector from '#lib/ModelSelector.svelte';
+	import McpPanel from '#lib/McpPanel.svelte';
 
 	let theme = $state<'light' | 'dark'>('dark');
 	let authenticated = $state(false);
@@ -76,9 +79,15 @@
 		paletteQuery !== null && !paletteDismissed && filteredCommands.length > 0 && !streaming
 	);
 
-	let rightTab = $state<'diffs' | 'output' | 'subagents'>('diffs');
+	let rightTab = $state<'diffs' | 'output' | 'subagents' | 'mcp'>('diffs');
 	let gitDiff = $state<GitDiffResponse>({ branch: null, files: [], diff: '' });
 	let settingsOpen = $state(false);
+
+	// MCP state
+	let mcpServers = $state<McpServerView[]>([]);
+	let mcpTools = $state<McpToolInfo[]>([]);
+	let mcpCatalogMode = $state(false);
+	let mcpLoadedSkills = $state<string[]>([]);
 
 	function applyTheme(next: 'light' | 'dark') {
 		theme = next;
@@ -159,11 +168,12 @@
 
 	async function bootstrapWorkspace() {
 		try {
-			const [infoRes, listRes, diffRes, cmdsRes] = await Promise.all([
+			const [infoRes, listRes, diffRes, cmdsRes, mcpRes] = await Promise.all([
 				webApi.getInfo(),
 				webApi.listSessions(),
 				webApi.getGitDiff(),
-				webApi.getCommands()
+				webApi.getCommands(),
+				webApi.listMcpServers()
 			]);
 			info = infoRes;
 			sessions = listRes;
@@ -171,6 +181,17 @@
 			slashCommands = cmdsRes.commands;
 			activeModel = infoRes.model;
 			activeApprovalMode = infoRes.approval_mode;
+			mcpServers = mcpRes.servers;
+			mcpCatalogMode = mcpRes.catalog_mode;
+			mcpLoadedSkills = mcpRes.loaded_skills;
+
+			// Load tools in parallel
+			try {
+				const toolsRes = await webApi.listMcpTools();
+				mcpTools = toolsRes.tools;
+			} catch {
+				// ignore tool listing errors
+			}
 
 			try {
 				const infoRes = await webApi.listModels();
@@ -187,6 +208,19 @@
 			}
 		} catch (e) {
 			console.error('Failed to initialize workspace', e);
+		}
+	}
+
+	async function refreshMcp() {
+		try {
+			const mcpRes = await webApi.listMcpServers();
+			mcpServers = mcpRes.servers;
+			mcpCatalogMode = mcpRes.catalog_mode;
+			mcpLoadedSkills = mcpRes.loaded_skills;
+			const toolsRes = await webApi.listMcpTools();
+			mcpTools = toolsRes.tools;
+		} catch (e) {
+			console.error('Failed to refresh MCP', e);
 		}
 	}
 
@@ -793,6 +827,18 @@
 				>
 					Subagents ({subagents.length})
 				</button>
+				<button
+					type="button"
+					onclick={() => {
+						rightTab = 'mcp';
+						refreshMcp();
+					}}
+					class="flex-1 py-3 text-center cursor-pointer border-b-2 transition-colors {rightTab === 'mcp'
+						? 'border-[var(--primary)] text-[var(--primary)]'
+						: 'border-transparent text-[var(--on-surface-variant)]'}"
+				>
+					MCP ({mcpServers.length})
+				</button>
 			</div>
 
 			<div class="flex-1 overflow-y-auto p-3 space-y-3">
@@ -866,6 +912,14 @@
 							</Card>
 						{/each}
 					{/if}
+				{:else if rightTab === 'mcp'}
+					<McpPanel
+						servers={mcpServers}
+						tools={mcpTools}
+						catalogMode={mcpCatalogMode}
+						loadedSkills={mcpLoadedSkills}
+						onrefresh={refreshMcp}
+					/>
 				{/if}
 			</div>
 		</aside>
