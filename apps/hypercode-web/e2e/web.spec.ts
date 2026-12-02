@@ -61,7 +61,6 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 			let body = '';
 			req.on('data', (chunk) => (body += chunk));
 			req.on('end', () => {
-				callCount += 1;
 				let isStream = false;
 				try {
 					isStream = Boolean(JSON.parse(body).stream);
@@ -69,6 +68,77 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 					// ignore
 				}
 
+				// HYP-86: rich rendering test payload (do not increment callCount)
+				if (body.includes('RICH_RENDER_TEST')) {
+					const richPayload = [
+						'<think>Step 1: verify math and diagram.</think>',
+						'## Architecture Overview',
+						'',
+						'| Component | Status |',
+						'| --- | --- |',
+						'| Engine | Ready |',
+						'',
+						'```rust',
+						'fn main() { println!("hello"); }',
+						'```',
+						'',
+						'```mermaid',
+						'graph TD',
+						'  A[Client] --> B[Daemon]',
+						'```',
+						'',
+						'Inline math: $\\alpha + \\beta$ and price $100.',
+						'',
+						'$$E = mc^2$$',
+						'',
+						'<script>window.__xss = 1;</script><img src="x" onerror="window.__xss = 2">'
+					].join('\n');
+
+					if (isStream) {
+						res.writeHead(200, {
+							'Content-Type': 'text/event-stream',
+							'Cache-Control': 'no-cache',
+							Connection: 'keep-alive'
+						});
+						// Delay first chunk so Playwright can observe the live indicator
+						setTimeout(() => {
+							res.write(
+								`data: ${JSON.stringify({
+									id: 'chatcmpl-rich',
+									object: 'chat.completion.chunk',
+									model: 'mock-coder',
+									choices: [
+										{
+											index: 0,
+											delta: { role: 'assistant', content: richPayload },
+											finish_reason: 'stop'
+										}
+									]
+								})}\n\n`
+							);
+							res.end('data: [DONE]\n\n');
+						}, 350);
+					} else {
+						res.setHeader('Content-Type', 'application/json');
+						res.end(
+							JSON.stringify({
+								id: 'chatcmpl-rich',
+								object: 'chat.completion',
+								model: 'mock-coder',
+								choices: [
+									{
+										index: 0,
+										message: { role: 'assistant', content: richPayload },
+										finish_reason: 'stop'
+									}
+								]
+							})
+						);
+					}
+					return;
+				}
+
+				callCount += 1;
 				if (isStream) {
 					res.writeHead(200, {
 						'Content-Type': 'text/event-stream',
@@ -529,5 +599,51 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		expect(authRes.status()).toBe(200);
 		const authBody = await authRes.json();
 		expect(authBody.candidates).toEqual([]);
+	});
+
+	test('live phase indicator and rich Markdown, Mermaid, LaTeX & Reasoning rendering (HYP-86)', async ({ page }) => {
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 10000 });
+
+		// Start a clean session
+		await page.getByRole('button', { name: 'New Session' }).click();
+
+		// Send the rich rendering test prompt
+		await page.getByRole('textbox').fill('RICH_RENDER_TEST');
+		await page.getByRole('textbox').press('Enter');
+
+		// Assert live status indicator and elapsed timer are visible while streaming
+		await expect(page.locator('[data-testid="live-status-indicator"]')).toBeVisible({ timeout: 5000 });
+		await expect(page.locator('[data-testid="live-elapsed-timer"]')).toBeVisible({ timeout: 5000 });
+
+		// Wait for rich output to render
+		await expect(page.locator('h2').filter({ hasText: 'Architecture Overview' })).toBeVisible({ timeout: 10000 });
+
+		// GFM table
+		await expect(page.locator('table').filter({ hasText: 'Engine' })).toBeVisible({ timeout: 10000 });
+		await expect(page.locator('table').filter({ hasText: 'Ready' })).toBeVisible({ timeout: 10000 });
+
+		// Code block with copy button
+		await expect(page.locator('[data-testid="code-block"]')).toBeVisible({ timeout: 10000 });
+		await expect(page.locator('[data-testid="code-copy-btn"]')).toBeVisible({ timeout: 10000 });
+
+		// Collapsible reasoning block
+		await expect(page.locator('[data-testid="thinking-block"]')).toBeVisible({ timeout: 10000 });
+		await expect(page.locator('[data-testid="thinking-block"]')).toContainText('Reasoning', { timeout: 10000 });
+
+		// KaTeX inline and block
+		await expect(page.locator('[data-testid="katex-inline"] .katex')).toBeVisible({ timeout: 10000 });
+		await expect(page.locator('[data-testid="katex-block"] .katex')).toBeVisible({ timeout: 10000 });
+		// Literal $100 should be preserved (not rendered as math)
+		await expect(page.locator('[data-testid="rich-markdown"]')).toContainText('$100', { timeout: 10000 });
+
+		// Mermaid renders an SVG
+		await expect(page.locator('[data-testid="mermaid-block"]')).toBeVisible({ timeout: 15000 });
+		await expect(page.locator('[data-testid="mermaid-svg"] svg')).toBeVisible({ timeout: 15000 });
+
+		// XSS sanitization: script tags should not execute
+		const xssTriggered = await page.evaluate(() => Boolean((window as unknown as { __xss?: number }).__xss));
+		expect(xssTriggered).toBe(false);
+		await expect(page.locator('[data-testid="rich-markdown"] script')).toHaveCount(0);
 	});
 });

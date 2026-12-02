@@ -19,6 +19,15 @@ pub const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", ".hypercode.m
 const MAX_INSTRUCTION_BYTES: usize = 16 * 1024;
 const MAX_TREE_ENTRIES: usize = 80;
 
+/// Advertised rich output formatting capabilities included in the system prompt.
+pub const OUTPUT_CAPABILITIES_PROMPT: &str = "\
+## Output Formatting Capabilities\n\
+The user interface renders rich responses with the following standards — use them when helpful:\n\
+- **GitHub Flavored Markdown (GFM)**: headings, tables, task lists, and syntax-highlighted fenced code blocks with language tags.\n\
+- **Mermaid Diagrams**: use ```mermaid fenced code blocks for architecture, flowcharts, and sequence diagrams.\n\
+- **LaTeX Math**: use inline `$...$` and display `$$...$$` for mathematical expressions.\n\
+- **Structured Diffs & Artifacts**: use ```diff code blocks for proposed patches and clear headings for summaries.\n";
+
 /// Discovered project metadata used to enrich the agent's system prompt.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceContext {
@@ -68,6 +77,10 @@ impl WorkspaceContext {
     /// and any discovered project instruction files.
     pub fn build_system_prompt(&self, base_prompt: &str) -> String {
         let mut out = String::from(base_prompt.trim());
+        if !base_prompt.contains("## Output Formatting Capabilities") {
+            out.push_str("\n\n");
+            out.push_str(OUTPUT_CAPABILITIES_PROMPT.trim_end());
+        }
         out.push_str("\n\n## Workspace Environment\n");
         out.push_str(&format!(
             "- Operating System: {}\n- Workspace Root: `{}`\n",
@@ -748,4 +761,26 @@ pub async fn compact_history_with_llm(
         compact_history_with_llm_usage(history, keep_recent_messages, backend, api_key_id, model)
             .await?;
     Ok(compacted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_system_prompt_advertises_rich_output_capabilities() {
+        let ctx = WorkspaceContext::default();
+        let prompt = ctx.build_system_prompt("You are HyperCode.");
+
+        assert!(prompt.contains("GitHub Flavored Markdown"));
+        assert!(prompt.contains("mermaid"));
+        assert!(prompt.contains("$...$"));
+        assert!(prompt.contains("$$...$$"));
+        assert!(prompt.contains("Structured Diffs"));
+
+        let already = "You are HyperCode.\n\n## Output Formatting Capabilities\nAlready here.";
+        let prompt2 = ctx.build_system_prompt(already);
+        let count = prompt2.matches("## Output Formatting Capabilities").count();
+        assert_eq!(count, 1, "capabilities section should not be duplicated");
+    }
 }

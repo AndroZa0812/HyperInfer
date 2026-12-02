@@ -197,6 +197,8 @@ export type WebStreamEvent =
 	| { type: 'turn_started'; session_id: string; prompt: string }
 	| { type: 'step_started'; step: number }
 	| { type: 'assistant_delta'; text: string }
+	| { type: 'phase_changed'; phase: string; label: string; detail?: string }
+	| { type: 'tool_started'; tool_name: string; target: string; arguments: string }
 	| {
 			type: 'tool_approval_required';
 			approval_id: string;

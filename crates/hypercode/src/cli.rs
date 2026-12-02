@@ -475,12 +475,14 @@ pub fn format_tool_call_preview(call: &ToolCall) -> String {
 #[derive(Clone)]
 pub struct TerminalEventSink {
     streamed_any: Arc<std::sync::atomic::AtomicBool>,
+    activity: Arc<std::sync::Mutex<crate::tui::LiveActivityState>>,
 }
 
 impl TerminalEventSink {
     pub fn new() -> Self {
         Self {
             streamed_any: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            activity: Arc::new(std::sync::Mutex::new(crate::tui::LiveActivityState::new())),
         }
     }
 
@@ -500,6 +502,23 @@ impl EventSink for TerminalEventSink {
     fn on_event(&self, event: &AgentEvent) {
         match event {
             AgentEvent::TurnStarted { .. } => {}
+            AgentEvent::PhaseChanged { phase, detail } => {
+                let mut state = self.activity.lock().unwrap();
+                state.set_phase(*phase, detail.clone());
+                if *phase != crate::agent::AgentPhase::Idle {
+                    println!("\x1b[90m{}\x1b[0m", state.format_status_line());
+                }
+            }
+            AgentEvent::ToolStarted { tool_call, target } => {
+                if target.is_empty() {
+                    println!("\x1b[36m▸ Running {}...\x1b[0m", tool_call.name);
+                } else {
+                    println!(
+                        "\x1b[36m▸ Running {} ({})...\x1b[0m",
+                        tool_call.name, target
+                    );
+                }
+            }
             AgentEvent::StepStarted { step } => {
                 println!("\x1b[90m── Step {} ──\x1b[0m", step);
             }
@@ -519,7 +538,11 @@ impl EventSink for TerminalEventSink {
                             println!();
                         }
                     } else if !content.trim().is_empty() {
-                        println!("\x1b[36m●\x1b[0m {}", content);
+                        let formatted = crate::tui::render_markdown_for_terminal(
+                            content,
+                            crate::tui::current_terminal_size().cols,
+                        );
+                        println!("\x1b[36m●\x1b[0m {}", formatted);
                     }
                 }
                 for call in tool_calls {

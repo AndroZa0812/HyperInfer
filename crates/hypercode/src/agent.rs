@@ -112,6 +112,73 @@ impl ApprovalHandler for RejectAllHandler {
     }
 }
 
+/// High-level execution phase of the agent loop for live UI indicators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentPhase {
+    WaitingForModel,
+    Thinking,
+    RunningTool,
+    AwaitingApproval,
+    Compacting,
+    Idle,
+}
+
+impl AgentPhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::WaitingForModel => "waiting_for_model",
+            Self::Thinking => "thinking",
+            Self::RunningTool => "running_tool",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Compacting => "compacting",
+            Self::Idle => "idle",
+        }
+    }
+
+    pub fn format_label(&self, detail: Option<&str>) -> String {
+        match (self, detail) {
+            (Self::WaitingForModel, Some(d)) if !d.is_empty() => {
+                format!("Waiting for model ({})...", d)
+            }
+            (Self::WaitingForModel, _) => "Waiting for model...".to_string(),
+            (Self::Thinking, Some(d)) if !d.is_empty() => format!("Thinking ({})...", d),
+            (Self::Thinking, _) => "Thinking...".to_string(),
+            (Self::RunningTool, Some(d)) if !d.is_empty() => format!("Running {}...", d),
+            (Self::RunningTool, _) => "Running tool...".to_string(),
+            (Self::AwaitingApproval, Some(d)) if !d.is_empty() => {
+                format!("Awaiting approval ({})...", d)
+            }
+            (Self::AwaitingApproval, _) => "Awaiting approval...".to_string(),
+            (Self::Compacting, _) => "Compacting context...".to_string(),
+            (Self::Idle, _) => "Idle".to_string(),
+        }
+    }
+}
+
+/// Extract a concise human-readable target from a tool call's JSON arguments.
+pub fn extract_tool_target(call: &ToolCall) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
+        return String::new();
+    };
+    let raw = val
+        .get("path")
+        .or_else(|| val.get("file_path"))
+        .or_else(|| val.get("pattern"))
+        .or_else(|| val.get("command"))
+        .or_else(|| val.get("query"))
+        .or_else(|| val.get("url"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if raw.chars().count() > 48 {
+        let truncated: String = raw.chars().take(47).collect();
+        format!("{}…", truncated)
+    } else {
+        raw.to_string()
+    }
+}
+
 /// Structured lifecycle events emitted during an agent turn for UI/CLI rendering and logging.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AgentEvent {
@@ -146,6 +213,14 @@ pub enum AgentEvent {
         final_response: String,
         steps_taken: usize,
         total_usage: Usage,
+    },
+    PhaseChanged {
+        phase: AgentPhase,
+        detail: Option<String>,
+    },
+    ToolStarted {
+        tool_call: ToolCall,
+        target: String,
     },
 }
 
@@ -249,7 +324,9 @@ impl Default for AgentConfig {
                 "Batch independent `read_file`, `grep`, `glob`, and `edit_file` calls in parallel ",
                 "within the same turn instead of issuing them one at a time.\n",
                 "Always run relevant build, test, and lint checks after your edits and fix any ",
-                "reported errors before finishing."
+                "reported errors before finishing.\n",
+                "You may use GitHub Flavored Markdown (tables, fenced code blocks), ",
+                "```mermaid diagrams, and inline `$...$` or display `$$...$$` LaTeX math when helpful.\n"
             )
             .to_string(),
             max_steps: 50,
@@ -434,6 +511,11 @@ impl Agent {
         if tokens_before <= effective_max {
             return Ok(());
         }
+
+        self.event_sink.on_event(&AgentEvent::PhaseChanged {
+            phase: AgentPhase::Compacting,
+            detail: None,
+        });
 
         // Tier 1: Deduplicate superseded read_file outputs, then prune oversized old tool outputs
         let deduped = deduplicate_read_file_outputs(&mut self.history);
@@ -677,6 +759,10 @@ impl Agent {
 
             self.maybe_auto_compact(&step_model).await?;
             self.event_sink.on_event(&AgentEvent::StepStarted { step });
+            self.event_sink.on_event(&AgentEvent::PhaseChanged {
+                phase: AgentPhase::WaitingForModel,
+                detail: Some(step_model.clone()),
+            });
 
             let request = ChatRequest {
                 model: step_model.clone(),
@@ -701,6 +787,7 @@ impl Agent {
             let mut full_content = String::new();
             let mut tool_calls: Vec<ToolCall> = Vec::new();
             let mut stream_usage = None;
+            let mut emitted_thinking = false;
 
             let mut stream = stream;
             loop {
@@ -713,6 +800,13 @@ impl Agent {
                         match chunk_result {
                             Some(Ok(chunk)) => {
                                 if !chunk.delta.is_empty() {
+                                    if !emitted_thinking {
+                                        emitted_thinking = true;
+                                        self.event_sink.on_event(&AgentEvent::PhaseChanged {
+                                            phase: AgentPhase::Thinking,
+                                            detail: None,
+                                        });
+                                    }
                                     full_content.push_str(&chunk.delta);
                                     self.event_sink.on_event(&AgentEvent::AssistantDelta {
                                         text: chunk.delta.clone(),
@@ -769,6 +863,10 @@ impl Agent {
 
             // Base case: no tool calls or chat-only mode -> turn is complete
             if tool_calls.is_empty() || self.config.approval_mode == ApprovalMode::ChatOnly {
+                self.event_sink.on_event(&AgentEvent::PhaseChanged {
+                    phase: AgentPhase::Idle,
+                    detail: None,
+                });
                 self.event_sink.on_event(&AgentEvent::TurnCompleted {
                     final_response: full_content.clone(),
                     steps_taken: step,
@@ -817,6 +915,22 @@ impl Agent {
 
                     // Execute the contiguous run concurrently while preserving original order
                     let batch = &tool_calls[i..j];
+                    for tc in batch {
+                        let target = extract_tool_target(tc);
+                        let label = if target.is_empty() {
+                            tc.name.clone()
+                        } else {
+                            format!("{} ({})", tc.name, target)
+                        };
+                        self.event_sink.on_event(&AgentEvent::ToolStarted {
+                            tool_call: tc.clone(),
+                            target,
+                        });
+                        self.event_sink.on_event(&AgentEvent::PhaseChanged {
+                            phase: AgentPhase::RunningTool,
+                            detail: Some(label),
+                        });
+                    }
                     let registry = &self.registry;
                     let futures = batch.iter().map(|tc| {
                         let ctx = turn_tool_ctx.clone();
@@ -847,7 +961,17 @@ impl Agent {
                     i = j;
                 } else {
                     // Execute this single tool call sequentially (needs approval or is mutating)
+                    let target = extract_tool_target(tc);
+                    let tool_label = if target.is_empty() {
+                        tc.name.clone()
+                    } else {
+                        format!("{} ({})", tc.name, target)
+                    };
                     let output = if let Some(reason) = self.check_needs_approval(tc) {
+                        self.event_sink.on_event(&AgentEvent::PhaseChanged {
+                            phase: AgentPhase::AwaitingApproval,
+                            detail: Some(tool_label.clone()),
+                        });
                         let approved = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(AgentError::Cancelled),
@@ -865,6 +989,14 @@ impl Agent {
                             ))
                         } else {
                             tool_calls_executed += 1;
+                            self.event_sink.on_event(&AgentEvent::ToolStarted {
+                                tool_call: tc.clone(),
+                                target: target.clone(),
+                            });
+                            self.event_sink.on_event(&AgentEvent::PhaseChanged {
+                                phase: AgentPhase::RunningTool,
+                                detail: Some(tool_label.clone()),
+                            });
                             if self.protected_target_path(tc).is_some() {
                                 let approved_ctx =
                                     turn_tool_ctx.clone().with_allow_protected_writes(true);
@@ -875,6 +1007,14 @@ impl Agent {
                         }
                     } else {
                         tool_calls_executed += 1;
+                        self.event_sink.on_event(&AgentEvent::ToolStarted {
+                            tool_call: tc.clone(),
+                            target: target.clone(),
+                        });
+                        self.event_sink.on_event(&AgentEvent::PhaseChanged {
+                            phase: AgentPhase::RunningTool,
+                            detail: Some(tool_label.clone()),
+                        });
                         self.registry.execute(tc, &turn_tool_ctx).await
                     };
 
@@ -914,5 +1054,298 @@ impl Agent {
     ) -> Result<TurnOutcome, AgentError> {
         self.run_turn_with_cancel(user_prompt, CancellationToken::new())
             .await
+    }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+    use crate::{ChatBackend, ChatStream, Tool};
+    use hyperinfer_core::{ChatChunk, ChatRequest, ChatResponse, HyperInferError};
+    use std::sync::{Arc, Mutex};
+
+    fn make_tool_call(name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: format!("call_{}", name),
+            name: name.to_string(),
+            arguments: args.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_extract_tool_target_path() {
+        let call = make_tool_call("read_file", r#"{"path": "src/main.rs"}"#);
+        assert_eq!(extract_tool_target(&call), "src/main.rs");
+    }
+
+    #[test]
+    fn test_extract_tool_target_file_path() {
+        let call = make_tool_call("edit_file", r#"{"file_path": "Cargo.toml"}"#);
+        assert_eq!(extract_tool_target(&call), "Cargo.toml");
+    }
+
+    #[test]
+    fn test_extract_tool_target_pattern() {
+        let call = make_tool_call("grep", r#"{"pattern": "fn main"}"#);
+        assert_eq!(extract_tool_target(&call), "fn main");
+    }
+
+    #[test]
+    fn test_extract_tool_target_command() {
+        let call = make_tool_call("bash", r#"{"command": "cargo build"}"#);
+        assert_eq!(extract_tool_target(&call), "cargo build");
+    }
+
+    #[test]
+    fn test_extract_tool_target_truncation() {
+        let long_cmd = "cargo test --all-features --all-targets -- --nocapture --test-threads=1";
+        let call = make_tool_call("bash", &format!(r#"{{"command": "{}"}}"#, long_cmd));
+        let target = extract_tool_target(&call);
+        assert!(target.ends_with('…'));
+        assert!(target.chars().count() <= 48);
+    }
+
+    #[test]
+    fn test_extract_tool_target_invalid_json() {
+        let call = make_tool_call("bash", "not json");
+        assert_eq!(extract_tool_target(&call), "");
+    }
+
+    #[test]
+    fn test_extract_tool_target_no_matching_key() {
+        let call = make_tool_call("custom", r#"{"foo": "bar"}"#);
+        assert_eq!(extract_tool_target(&call), "");
+    }
+
+    #[test]
+    fn test_phase_format_labels() {
+        assert_eq!(
+            AgentPhase::WaitingForModel.format_label(Some("gpt-4o")),
+            "Waiting for model (gpt-4o)..."
+        );
+        assert_eq!(
+            AgentPhase::WaitingForModel.format_label(None),
+            "Waiting for model..."
+        );
+        assert_eq!(
+            AgentPhase::Thinking.format_label(Some("analyzing")),
+            "Thinking (analyzing)..."
+        );
+        assert_eq!(AgentPhase::Thinking.format_label(None), "Thinking...");
+        assert_eq!(
+            AgentPhase::RunningTool.format_label(Some("read_file (src/main.rs)")),
+            "Running read_file (src/main.rs)..."
+        );
+        assert_eq!(
+            AgentPhase::RunningTool.format_label(None),
+            "Running tool..."
+        );
+        assert_eq!(
+            AgentPhase::AwaitingApproval.format_label(Some("edit_file (Cargo.toml)")),
+            "Awaiting approval (edit_file (Cargo.toml))..."
+        );
+        assert_eq!(
+            AgentPhase::AwaitingApproval.format_label(None),
+            "Awaiting approval..."
+        );
+        assert_eq!(
+            AgentPhase::Compacting.format_label(None),
+            "Compacting context..."
+        );
+        assert_eq!(AgentPhase::Idle.format_label(None), "Idle");
+    }
+
+    #[test]
+    fn test_phase_as_str() {
+        assert_eq!(AgentPhase::WaitingForModel.as_str(), "waiting_for_model");
+        assert_eq!(AgentPhase::Thinking.as_str(), "thinking");
+        assert_eq!(AgentPhase::RunningTool.as_str(), "running_tool");
+        assert_eq!(AgentPhase::AwaitingApproval.as_str(), "awaiting_approval");
+        assert_eq!(AgentPhase::Compacting.as_str(), "compacting");
+        assert_eq!(AgentPhase::Idle.as_str(), "idle");
+    }
+
+    #[derive(Clone)]
+    struct RecordingSink {
+        events: Arc<Mutex<Vec<AgentEvent>>>,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self {
+                events: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn events(&self) -> Vec<AgentEvent> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl EventSink for RecordingSink {
+        fn on_event(&self, event: &AgentEvent) {
+            self.events.lock().unwrap().push(event.clone());
+        }
+    }
+
+    struct MockBackend {
+        step: Arc<Mutex<usize>>,
+    }
+
+    impl MockBackend {
+        fn new() -> Self {
+            Self {
+                step: Arc::new(Mutex::new(0)),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChatBackend for MockBackend {
+        async fn chat(
+            &self,
+            _api_key_id: &str,
+            _request: ChatRequest,
+        ) -> Result<ChatResponse, HyperInferError> {
+            Err(HyperInferError::Config(std::io::Error::other(
+                "chat() not implemented",
+            )))
+        }
+
+        async fn chat_stream(
+            &self,
+            _api_key_id: &str,
+            _request: ChatRequest,
+        ) -> Result<ChatStream, HyperInferError> {
+            let step = *self.step.lock().unwrap();
+            *self.step.lock().unwrap() = step + 1;
+
+            if step == 0 {
+                // First step: return a list_files tool call
+                let tool_call = ToolCall {
+                    id: "call_1".to_string(),
+                    name: "list_files".to_string(),
+                    arguments: r#"{"path": "."}"#.to_string(),
+                };
+                let chunk = ChatChunk {
+                    id: "chunk-1".to_string(),
+                    model: "mock-model".to_string(),
+                    delta: "".to_string(),
+                    tool_calls: Some(vec![tool_call]),
+                    finish_reason: Some("tool_calls".to_string()),
+                    usage: None,
+                };
+                let stream = futures::stream::iter(vec![Ok(chunk)]);
+                Ok(Box::pin(stream))
+            } else {
+                // Second step: return final text
+                let chunk = ChatChunk {
+                    id: "chunk-2".to_string(),
+                    model: "mock-model".to_string(),
+                    delta: "Here are the files.".to_string(),
+                    tool_calls: None,
+                    finish_reason: Some("stop".to_string()),
+                    usage: None,
+                };
+                let stream = futures::stream::iter(vec![Ok(chunk)]);
+                Ok(Box::pin(stream))
+            }
+        }
+    }
+
+    struct MockListFilesTool;
+
+    #[async_trait::async_trait]
+    impl Tool for MockListFilesTool {
+        fn name(&self) -> &str {
+            "list_files"
+        }
+
+        fn definition(&self) -> hyperinfer_core::ToolDefinition {
+            hyperinfer_core::ToolDefinition {
+                name: "list_files".to_string(),
+                description: "List files".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" }
+                    }
+                }),
+            }
+        }
+
+        fn requires_approval(&self) -> bool {
+            false
+        }
+
+        async fn execute(&self, _args: serde_json::Value, _ctx: &ToolContext) -> ToolOutput {
+            ToolOutput::success("file1.rs\nfile2.rs")
+        }
+    }
+
+    #[tokio::test]
+    async fn test_phase_events_emitted_in_order() {
+        let sink = RecordingSink::new();
+        let backend = Arc::new(MockBackend::new());
+        let mut registry = ToolRegistry::new();
+        registry.register(MockListFilesTool);
+
+        let config = AgentConfig {
+            model: "mock-model".to_string(),
+            ..Default::default()
+        };
+
+        let mut agent = Agent::new(
+            config,
+            backend,
+            registry,
+            ToolContext::new(std::env::temp_dir()),
+        );
+        agent.set_event_sink(sink.clone());
+
+        let outcome = agent.run_turn("List files").await.unwrap();
+        assert_eq!(outcome.steps_taken, 2);
+
+        let events = sink.events();
+
+        // Find phase events in order
+        let phase_events: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::PhaseChanged { phase, detail } => Some((*phase, detail.clone())),
+                _ => None,
+            })
+            .collect();
+
+        // Step 1: WaitingForModel → RunningTool (no Thinking because tool call has no text delta)
+        // Step 2: WaitingForModel → Thinking → Idle
+        assert_eq!(phase_events.len(), 5);
+        assert_eq!(phase_events[0].0, AgentPhase::WaitingForModel);
+        assert_eq!(phase_events[1].0, AgentPhase::RunningTool);
+        assert_eq!(phase_events[2].0, AgentPhase::WaitingForModel);
+        assert_eq!(phase_events[3].0, AgentPhase::Thinking);
+        assert_eq!(phase_events[4].0, AgentPhase::Idle);
+
+        // Check ToolStarted event
+        let tool_started: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolStarted { tool_call, target } => {
+                    Some((tool_call.name.clone(), target.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_started.len(), 1);
+        assert_eq!(tool_started[0].0, "list_files");
+        assert_eq!(tool_started[0].1, ".");
+
+        // Check RunningTool phase
+        let running_tool: Vec<_> = phase_events
+            .iter()
+            .filter(|(p, _)| *p == AgentPhase::RunningTool)
+            .collect();
+        assert_eq!(running_tool.len(), 1);
+        assert!(running_tool[0].1.as_ref().unwrap().contains("list_files"));
     }
 }

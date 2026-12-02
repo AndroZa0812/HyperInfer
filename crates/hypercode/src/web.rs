@@ -267,6 +267,17 @@ pub enum WebStreamEvent {
         input_tokens: u32,
         output_tokens: u32,
     },
+    PhaseChanged {
+        phase: String,
+        label: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    ToolStarted {
+        tool_name: String,
+        target: String,
+        arguments: String,
+    },
     Error {
         message: String,
     },
@@ -983,6 +994,20 @@ impl EventSink for WebEventSink {
     fn on_event(&self, event: &AgentEvent) {
         match event {
             AgentEvent::TurnStarted { .. } => {}
+            AgentEvent::PhaseChanged { phase, detail } => {
+                let _ = self.tx.send(WebStreamEvent::PhaseChanged {
+                    phase: phase.as_str().to_string(),
+                    label: phase.format_label(detail.as_deref()),
+                    detail: detail.clone(),
+                });
+            }
+            AgentEvent::ToolStarted { tool_call, target } => {
+                let _ = self.tx.send(WebStreamEvent::ToolStarted {
+                    tool_name: tool_call.name.clone(),
+                    target: target.clone(),
+                    arguments: tool_call.arguments.clone(),
+                });
+            }
             AgentEvent::StepStarted { step } => {
                 let _ = self.tx.send(WebStreamEvent::StepStarted { step: *step });
             }
@@ -2720,5 +2745,30 @@ mod tests {
             candidates.is_empty(),
             "Expected empty candidates for path traversal"
         );
+    }
+
+    #[test]
+    fn test_web_stream_phase_and_tool_started_events_serialize() {
+        let phase_event = WebStreamEvent::PhaseChanged {
+            phase: "running_tool".to_string(),
+            label: "Running read_file (src/lib.rs)...".to_string(),
+            detail: Some("src/lib.rs".to_string()),
+        };
+        let phase_json = serde_json::to_value(&phase_event).unwrap();
+        assert_eq!(phase_json["type"], "phase_changed");
+        assert_eq!(phase_json["phase"], "running_tool");
+        assert_eq!(phase_json["label"], "Running read_file (src/lib.rs)...");
+        assert_eq!(phase_json["detail"], "src/lib.rs");
+
+        let tool_event = WebStreamEvent::ToolStarted {
+            tool_name: "read_file".to_string(),
+            target: "src/lib.rs".to_string(),
+            arguments: "{}".to_string(),
+        };
+        let tool_json = serde_json::to_value(&tool_event).unwrap();
+        assert_eq!(tool_json["type"], "tool_started");
+        assert_eq!(tool_json["tool_name"], "read_file");
+        assert_eq!(tool_json["target"], "src/lib.rs");
+        assert_eq!(tool_json["arguments"], "{}");
     }
 }
