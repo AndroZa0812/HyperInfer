@@ -247,6 +247,8 @@ pub struct TuiViewport {
     pub completion_selected: usize,
     /// Current agent approval mode for the mode badge.
     pub approval_mode: ApprovalMode,
+    /// The approval mode to restore when cycling back to Build mode.
+    pub build_approval_mode: ApprovalMode,
 }
 
 impl TuiViewport {
@@ -275,7 +277,16 @@ impl TuiViewport {
             },
             completion_candidates: Vec::new(),
             completion_selected: 0,
-            approval_mode: ApprovalMode::AutoApprove,
+            approval_mode: ApprovalMode::default(),
+            build_approval_mode: ApprovalMode::default(),
+        }
+    }
+
+    /// Set the approval mode and update the build mode if not in Plan/ChatOnly.
+    pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
+        self.approval_mode = mode;
+        if !matches!(mode, ApprovalMode::Plan | ApprovalMode::ChatOnly) {
+            self.build_approval_mode = mode;
         }
     }
 
@@ -944,7 +955,20 @@ pub fn read_interactive_line(viewport: &mut TuiViewport) -> io::Result<Option<St
                     return Ok(None);
                 }
                 EditorAction::CycleMode => {
-                    viewport.approval_mode = viewport.approval_mode.cycle();
+                    match viewport.approval_mode {
+                        ApprovalMode::AutoApprove
+                        | ApprovalMode::SmartSandbox
+                        | ApprovalMode::ApproveMutations
+                        | ApprovalMode::ApproveAll => {
+                            viewport.approval_mode = ApprovalMode::Plan;
+                        }
+                        ApprovalMode::Plan => {
+                            viewport.approval_mode = ApprovalMode::ChatOnly;
+                        }
+                        ApprovalMode::ChatOnly => {
+                            viewport.approval_mode = viewport.build_approval_mode;
+                        }
+                    }
                     redraw(viewport);
                 }
                 EditorAction::Redraw => {
@@ -1634,6 +1658,51 @@ mod tests {
 
         // After 6 cycles, should be back to AutoApprove
         assert_eq!(vp.approval_mode, ApprovalMode::AutoApprove);
+    }
+
+    #[test]
+    fn test_tui_viewport_defaults_to_smart_sandbox() {
+        let vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        assert_eq!(vp.approval_mode, ApprovalMode::SmartSandbox);
+        assert_eq!(vp.build_approval_mode, ApprovalMode::SmartSandbox);
+    }
+
+    #[test]
+    fn test_approval_mode_cycle_restores_build_mode() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_approval_mode(ApprovalMode::ApproveMutations);
+        assert_eq!(vp.approval_mode, ApprovalMode::ApproveMutations);
+        assert_eq!(vp.build_approval_mode, ApprovalMode::ApproveMutations);
+
+        // Cycle: Build -> Plan
+        vp.approval_mode = ApprovalMode::Plan;
+        assert_eq!(vp.approval_mode, ApprovalMode::Plan);
+
+        // Cycle: Plan -> Chat
+        vp.approval_mode = ApprovalMode::ChatOnly;
+        assert_eq!(vp.approval_mode, ApprovalMode::ChatOnly);
+
+        // Cycle: Chat -> Build (should restore ApproveMutations, not AutoApprove)
+        vp.approval_mode = vp.build_approval_mode;
+        assert_eq!(vp.approval_mode, ApprovalMode::ApproveMutations);
+    }
+
+    #[test]
+    fn test_set_approval_mode_updates_build_mode() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_approval_mode(ApprovalMode::ApproveAll);
+        assert_eq!(vp.approval_mode, ApprovalMode::ApproveAll);
+        assert_eq!(vp.build_approval_mode, ApprovalMode::ApproveAll);
+
+        // Setting to Plan should not update build_approval_mode
+        vp.set_approval_mode(ApprovalMode::Plan);
+        assert_eq!(vp.approval_mode, ApprovalMode::Plan);
+        assert_eq!(vp.build_approval_mode, ApprovalMode::ApproveAll);
+
+        // Setting back to a build mode should update build_approval_mode
+        vp.set_approval_mode(ApprovalMode::SmartSandbox);
+        assert_eq!(vp.approval_mode, ApprovalMode::SmartSandbox);
+        assert_eq!(vp.build_approval_mode, ApprovalMode::SmartSandbox);
     }
 
     #[test]

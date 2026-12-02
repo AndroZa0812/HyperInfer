@@ -1181,6 +1181,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             "HyperCode — Provider-Agnostic Coding Agent Harness",
             term_size,
         );
+        viewport.set_approval_mode(agent.approval_mode());
         viewport.status_bar = format!(
             "Model: {} | Workspace: {} | Sandbox: {}",
             model,

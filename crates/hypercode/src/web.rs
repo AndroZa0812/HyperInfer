@@ -1083,7 +1083,7 @@ async fn session_diff_handler(
             // Try `git diff HEAD` first; fall back to `git diff` if HEAD doesn't exist yet
             let result =
                 compute_scoped_diff(&state.tool_ctx.workspace_root, &["diff", "HEAD"]).await;
-            let files = match result {
+            let mut files = match result {
                 Ok(files) => files,
                 Err(_) => {
                     // HEAD may not exist yet (no commits); fall back to unstaged changes
@@ -1110,6 +1110,32 @@ async fn session_diff_handler(
                     }
                 }
             };
+            // Include untracked files
+            let untracked_out = git_command(&state.tool_ctx.workspace_root)
+                .args(["ls-files", "--others", "--exclude-standard", "-z"])
+                .output()
+                .await;
+            if let Ok(o) = untracked_out {
+                if o.status.success() {
+                    let untracked_str = String::from_utf8_lossy(&o.stdout);
+                    let untracked_paths: Vec<&str> = untracked_str
+                        .split('\0')
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    let existing_paths: std::collections::HashSet<String> =
+                        files.iter().map(|f| f.path.clone()).collect();
+                    for path in untracked_paths {
+                        if !existing_paths.contains(path) {
+                            if let Some(diff_file) =
+                                build_untracked_file_diff(&state.tool_ctx.workspace_root, path)
+                            {
+                                files.push(diff_file);
+                            }
+                        }
+                    }
+                }
+            }
+
             let total_additions: i32 = files.iter().map(|f| f.additions).sum();
             let total_deletions: i32 = files.iter().map(|f| f.deletions).sum();
             Json(ScopedDiffResponse {
@@ -1137,7 +1163,20 @@ async fn session_diff_handler(
                     args.push(f.as_str());
                 }
                 match compute_scoped_diff(&state.tool_ctx.workspace_root, &args).await {
-                    Ok(files) => {
+                    Ok(mut files) => {
+                        // Include untracked files from last_turn_files that aren't already in the diff
+                        let existing_paths: std::collections::HashSet<String> =
+                            files.iter().map(|f| f.path.clone()).collect();
+                        for path in &s.last_turn_files {
+                            if !existing_paths.contains(path) {
+                                if let Some(diff_file) =
+                                    build_untracked_file_diff(&state.tool_ctx.workspace_root, path)
+                                {
+                                    files.push(diff_file);
+                                }
+                            }
+                        }
+
                         let total_additions: i32 = files.iter().map(|f| f.additions).sum();
                         let total_deletions: i32 = files.iter().map(|f| f.deletions).sum();
                         Json(ScopedDiffResponse {
@@ -1252,11 +1291,10 @@ async fn compute_scoped_diff(
     workspace: &StdPath,
     git_args: &[&str],
 ) -> Result<Vec<ScopedDiffFile>, String> {
-    let output = git_command(workspace)
-        .args(git_args)
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut cmd = git_command(workspace);
+    cmd.args(["-c", "core.quotepath=false"]);
+    cmd.args(git_args);
+    let output = cmd.output().await.map_err(|e| e.to_string())?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -1265,6 +1303,46 @@ async fn compute_scoped_diff(
 
     let unified = String::from_utf8_lossy(&output.stdout).to_string();
     Ok(parse_unified_diff(&unified))
+}
+
+/// Build a diff entry for an untracked (new) file.
+fn build_untracked_file_diff(workspace: &StdPath, rel_path: &str) -> Option<ScopedDiffFile> {
+    let full_path = workspace.join(rel_path);
+    // Ensure the path is within the workspace
+    let workspace_canonical = workspace.canonicalize().ok()?;
+    let file_canonical = full_path.canonicalize().ok()?;
+    if !file_canonical.starts_with(&workspace_canonical) {
+        return None;
+    }
+    if !file_canonical.is_file() {
+        return None;
+    }
+
+    // Read up to 64 KiB of content
+    let content = std::fs::read_to_string(&file_canonical).unwrap_or_else(|_| {
+        // Binary or non-UTF-8: emit a short notice
+        "Binary file".to_string()
+    });
+
+    let lines: Vec<&str> = content.lines().collect();
+    let line_count = lines.len();
+
+    // Build unified diff for new file
+    let mut diff = format!(
+        "diff --git a/{} b/{}\nnew file mode 100644\n--- /dev/null\n+++ b/{}\n@@ -0,0 +1,{} @@\n",
+        rel_path, rel_path, rel_path, line_count
+    );
+    for line in lines {
+        diff.push_str(&format!("+{}\n", line));
+    }
+
+    Some(ScopedDiffFile {
+        path: rel_path.to_string(),
+        status: "added".to_string(),
+        additions: line_count as i32,
+        deletions: 0,
+        diff,
+    })
 }
 
 /// Parse unified diff text into per-file ScopedDiffFile entries.
@@ -1303,16 +1381,33 @@ fn parse_unified_diff(unified: &str) -> Vec<ScopedDiffFile> {
                 f.status = "renamed".to_string();
             } else if line.starts_with("index ") {
                 // Skip index line
-            } else if line.starts_with("--- ") {
-                // Old file header
-            } else if line.starts_with("+++ ") {
-                // New file header - extract path for deleted files
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    let p = parts[1].strip_prefix("b/").unwrap_or(parts[1]);
-                    if p != "/dev/null" {
-                        f.path = p.to_string();
-                    }
+            } else if let Some(rest) = line.strip_prefix("--- ") {
+                // Old file header - extract path for deleted files (when +++ is /dev/null)
+                let p = if let Some(stripped) = rest.strip_prefix('"') {
+                    // Quoted path - find closing quote
+                    let end = stripped.find('"').unwrap_or(stripped.len());
+                    stripped[..end].to_string()
+                } else {
+                    // Unquoted - take entire rest of line (may contain spaces)
+                    rest.trim_end().to_string()
+                };
+                let p = p.strip_prefix("a/").unwrap_or(&p);
+                if p != "/dev/null" {
+                    f.path = p.to_string();
+                }
+            } else if let Some(rest) = line.strip_prefix("+++ ") {
+                // New file header - extract path
+                let p = if let Some(stripped) = rest.strip_prefix('"') {
+                    // Quoted path - find closing quote
+                    let end = stripped.find('"').unwrap_or(stripped.len());
+                    stripped[..end].to_string()
+                } else {
+                    // Unquoted - take entire rest of line (may contain spaces)
+                    rest.trim_end().to_string()
+                };
+                let p = p.strip_prefix("b/").unwrap_or(&p);
+                if p != "/dev/null" {
+                    f.path = p.to_string();
                 }
             } else if line.starts_with("@@ ") {
                 in_hunk = true;
@@ -3418,5 +3513,92 @@ mod tests {
         assert!(diff_json["files"].as_array().unwrap().is_empty());
 
         drop(server);
+    }
+
+    #[test]
+    fn test_parse_unified_diff_path_with_spaces() {
+        let diff = "diff --git a/my file with spaces.txt b/my file with spaces.txt\nnew file mode 100644\n--- /dev/null\n+++ b/my file with spaces.txt\n@@ -0,0 +1,2 @@\n+line one\n+line two\n";
+        let files = parse_unified_diff(diff);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "my file with spaces.txt");
+        assert_eq!(files[0].status, "added");
+        assert_eq!(files[0].additions, 2);
+    }
+
+    #[test]
+    fn test_parse_unified_diff_quoted_path() {
+        let diff = "diff --git \"a/my file.txt\" \"b/my file.txt\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/my file.txt\"\n@@ -0,0 +1,1 @@\n+content\n";
+        let files = parse_unified_diff(diff);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "my file.txt");
+    }
+
+    #[test]
+    fn test_parse_unified_diff_deleted_file_path() {
+        let diff = "diff --git a/old file.txt b/old file.txt\ndeleted file mode 100644\n--- a/old file.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-removed\n";
+        let files = parse_unified_diff(diff);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "old file.txt");
+        assert_eq!(files[0].status, "deleted");
+    }
+
+    #[tokio::test]
+    async fn test_untracked_file_in_uncommitted_diff() {
+        let tmp = std::env::temp_dir().join(format!("hypercode-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Initialize git repo (use git_command so it works even when GIT_DIR is set in the
+        // environment, e.g. in pre-commit hooks)
+        let mut cmd = git_command(&tmp);
+        cmd.args(["init"]);
+        let _ = cmd.output().await;
+
+        let mut cmd = git_command(&tmp);
+        cmd.args(["config", "user.email", "test@test.com"]);
+        let _ = cmd.output().await;
+
+        let mut cmd = git_command(&tmp);
+        cmd.args(["config", "user.name", "Test"]);
+        let _ = cmd.output().await;
+
+        // Create an untracked file
+        let untracked_path = tmp.join("new_untracked.txt");
+        std::fs::write(&untracked_path, "line one\nline two\n").unwrap();
+
+        let (server, test_server, token, _) = test_web_server(&tmp);
+
+        // Create a session first
+        let created = test_server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "title": "Test Session" }))
+            .await;
+        created.assert_status(StatusCode::CREATED);
+        let session: serde_json::Value = created.json();
+        let session_id = session["id"].as_str().unwrap();
+
+        let resp = test_server
+            .get(&format!(
+                "/api/sessions/{}/diff?scope=uncommitted",
+                session_id
+            ))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+        let diff_json: serde_json::Value = resp.json();
+        let files = diff_json["files"].as_array().unwrap();
+
+        // Find the untracked file
+        let found = files
+            .iter()
+            .find(|f| f["path"].as_str().unwrap() == "new_untracked.txt");
+        assert!(found.is_some(), "Untracked file not found in diff");
+        let f = found.unwrap();
+        assert_eq!(f["status"].as_str().unwrap(), "added");
+        assert!(f["additions"].as_i64().unwrap() >= 1);
+        assert!(!f["diff"].as_str().unwrap().is_empty());
+
+        drop(server);
+        std::fs::remove_dir_all(&tmp).ok();
     }
 }
