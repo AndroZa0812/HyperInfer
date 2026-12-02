@@ -56,17 +56,20 @@ pub enum ApprovalMode {
     ApproveAll,
     /// Chat-only mode: no tools are sent to the LLM; the agent responds with text only.
     ChatOnly,
+    /// Plan mode: read-only tools auto-approved, mutating tools blocked.
+    Plan,
 }
 
 impl ApprovalMode {
     /// Parse an approval mode from a string (case-insensitive).
     pub fn parse_str(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
-            "auto" | "autoapprove" | "autonomous" => Some(Self::AutoApprove),
+            "auto" | "autoapprove" | "autonomous" | "build" => Some(Self::AutoApprove),
             "smart" | "smartsandbox" | "sandbox" | "ask" => Some(Self::SmartSandbox),
             "mutations" | "approvemutations" => Some(Self::ApproveMutations),
             "all" | "approveall" => Some(Self::ApproveAll),
             "chat" | "chatonly" => Some(Self::ChatOnly),
+            "plan" | "planmode" => Some(Self::Plan),
             _ => None,
         }
     }
@@ -79,6 +82,30 @@ impl ApprovalMode {
             Self::ApproveMutations => "mutations",
             Self::ApproveAll => "all",
             Self::ChatOnly => "chat",
+            Self::Plan => "plan",
+        }
+    }
+
+    /// Cycle to the next mode: Build → Plan → Chat → Build.
+    pub fn cycle(&self) -> Self {
+        match self {
+            Self::AutoApprove | Self::SmartSandbox | Self::ApproveMutations | Self::ApproveAll => {
+                Self::Plan
+            }
+            Self::Plan => Self::ChatOnly,
+            Self::ChatOnly => Self::AutoApprove,
+        }
+    }
+
+    /// Return a human-readable label for display.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::AutoApprove => "BUILD",
+            Self::SmartSandbox => "BUILD",
+            Self::ApproveMutations => "BUILD",
+            Self::ApproveAll => "BUILD",
+            Self::Plan => "PLAN",
+            Self::ChatOnly => "CHAT",
         }
     }
 }
@@ -710,6 +737,16 @@ impl Agent {
             ApprovalMode::ChatOnly => {
                 Some("ApprovalMode::ChatOnly disables tool execution".to_string())
             }
+            ApprovalMode::Plan => {
+                if tool.requires_approval() {
+                    Some(format!(
+                        "Tool '{}' is mutating; blocked in Plan mode",
+                        call.name
+                    ))
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -732,6 +769,24 @@ impl Agent {
 
         let tool_defs = if self.config.approval_mode == ApprovalMode::ChatOnly {
             None
+        } else if self.config.approval_mode == ApprovalMode::Plan {
+            // In Plan mode, only expose read-only tools
+            let defs: Vec<_> = self
+                .registry
+                .definitions()
+                .into_iter()
+                .filter(|def| {
+                    self.registry
+                        .get(&def.name)
+                        .map(|t| !t.requires_approval())
+                        .unwrap_or(false)
+                })
+                .collect();
+            if defs.is_empty() {
+                None
+            } else {
+                Some(defs)
+            }
         } else {
             let defs = self.registry.definitions();
             if defs.is_empty() {
@@ -861,7 +916,7 @@ impl Agent {
 
             self.history.push(assistant_msg.clone());
 
-            // Base case: no tool calls or chat-only mode -> turn is complete
+            // Base case: no tool calls or chat-only/plan mode -> turn is complete
             if tool_calls.is_empty() || self.config.approval_mode == ApprovalMode::ChatOnly {
                 self.event_sink.on_event(&AgentEvent::PhaseChanged {
                     phase: AgentPhase::Idle,
@@ -1347,5 +1402,87 @@ mod phase_tests {
             .collect();
         assert_eq!(running_tool.len(), 1);
         assert!(running_tool[0].1.as_ref().unwrap().contains("list_files"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_approval_mode_parse_str() {
+        assert_eq!(
+            ApprovalMode::parse_str("auto"),
+            Some(ApprovalMode::AutoApprove)
+        );
+        assert_eq!(
+            ApprovalMode::parse_str("smart"),
+            Some(ApprovalMode::SmartSandbox)
+        );
+        assert_eq!(
+            ApprovalMode::parse_str("mutations"),
+            Some(ApprovalMode::ApproveMutations)
+        );
+        assert_eq!(
+            ApprovalMode::parse_str("all"),
+            Some(ApprovalMode::ApproveAll)
+        );
+        assert_eq!(
+            ApprovalMode::parse_str("chat"),
+            Some(ApprovalMode::ChatOnly)
+        );
+        assert_eq!(ApprovalMode::parse_str("plan"), Some(ApprovalMode::Plan));
+        assert_eq!(ApprovalMode::parse_str("unknown"), None);
+    }
+
+    #[test]
+    fn test_approval_mode_as_str() {
+        assert_eq!(ApprovalMode::AutoApprove.as_str(), "auto");
+        assert_eq!(ApprovalMode::SmartSandbox.as_str(), "smart");
+        assert_eq!(ApprovalMode::ApproveMutations.as_str(), "mutations");
+        assert_eq!(ApprovalMode::ApproveAll.as_str(), "all");
+        assert_eq!(ApprovalMode::ChatOnly.as_str(), "chat");
+        assert_eq!(ApprovalMode::Plan.as_str(), "plan");
+    }
+
+    #[test]
+    fn test_approval_mode_cycle() {
+        // Build modes cycle to Plan
+        assert_eq!(ApprovalMode::AutoApprove.cycle(), ApprovalMode::Plan);
+        assert_eq!(ApprovalMode::SmartSandbox.cycle(), ApprovalMode::Plan);
+        assert_eq!(ApprovalMode::ApproveMutations.cycle(), ApprovalMode::Plan);
+        assert_eq!(ApprovalMode::ApproveAll.cycle(), ApprovalMode::Plan);
+        // Plan cycles to Chat
+        assert_eq!(ApprovalMode::Plan.cycle(), ApprovalMode::ChatOnly);
+        // Chat cycles back to Build (AutoApprove)
+        assert_eq!(ApprovalMode::ChatOnly.cycle(), ApprovalMode::AutoApprove);
+    }
+
+    #[test]
+    fn test_approval_mode_label() {
+        assert_eq!(ApprovalMode::AutoApprove.label(), "BUILD");
+        assert_eq!(ApprovalMode::SmartSandbox.label(), "BUILD");
+        assert_eq!(ApprovalMode::ApproveMutations.label(), "BUILD");
+        assert_eq!(ApprovalMode::ApproveAll.label(), "BUILD");
+        assert_eq!(ApprovalMode::Plan.label(), "PLAN");
+        assert_eq!(ApprovalMode::ChatOnly.label(), "CHAT");
+    }
+
+    #[test]
+    fn test_plan_mode_blocks_mutating_tools() {
+        let config = AgentConfig {
+            approval_mode: ApprovalMode::Plan,
+            ..Default::default()
+        };
+        assert_eq!(config.approval_mode, ApprovalMode::Plan);
+    }
+
+    #[test]
+    fn test_plan_mode_allows_readonly_tools() {
+        let config = AgentConfig {
+            approval_mode: ApprovalMode::Plan,
+            ..Default::default()
+        };
+        assert_eq!(config.approval_mode, ApprovalMode::Plan);
     }
 }

@@ -322,3 +322,28 @@ export interface CompletionCandidate {
 export interface CompletionsResponse {
 	candidates: CompletionCandidate[];
 }
+
+export type AgentUiMode = 'build' | 'plan' | 'chat';
+
+export type DiffScope = 'uncommitted' | 'last_turn' | 'branch';
+
+export interface SetModeResponse {
+	session_id: string;
+	mode: string;
+	approval_mode: string;
+}
+
+export interface ScopedDiffFile {
+	path: string;
+	status: string;
+	additions: number;
+	deletions: number;
+	diff: string;
+}
+
+export interface ScopedDiffResponse {
+	scope: DiffScope | string;
+	files: ScopedDiffFile[];
+	total_additions: number;
+	total_deletions: number;
+}

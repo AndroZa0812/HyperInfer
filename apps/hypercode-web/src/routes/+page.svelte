@@ -2,12 +2,15 @@
 	import { onMount } from 'svelte';
 	import { webApi } from '#lib/api';
 	import type {
-	CompletionCandidate,
+		AgentUiMode,
+		CompletionCandidate,
 		DiscoveredModelInfo,
+		DiffScope,
 		GitDiffResponse,
 		McpServerView,
 		McpToolInfo,
 		PendingApprovalInfo,
+		ScopedDiffResponse,
 		SessionDetail,
 		SessionSummary,
 		SlashCommandInfo,
@@ -25,6 +28,7 @@
 	import McpPanel from '#lib/McpPanel.svelte';
 	import GatewayModal from '#lib/GatewayModal.svelte';
 	import RichMarkdown from '#lib/RichMarkdown.svelte';
+	import CommandPalette from '#lib/CommandPalette.svelte';
 	import type { GatewayStatus } from '#lib/types';
 
 	let theme = $state<'light' | 'dark'>('dark');
@@ -139,6 +143,22 @@
 	let gatewayModalOpen = $state(false);
 	let bannerDismissed = $state(false);
 
+	// Command palette state
+	let commandPaletteOpen = $state(false);
+
+	// Agent mode switcher state
+	let activeUiMode = $state<AgentUiMode>('build');
+
+	// Live diffs scope state
+	let diffScope = $state<DiffScope>('uncommitted');
+	let scopedDiff = $state<ScopedDiffResponse>({
+		scope: 'uncommitted',
+		files: [],
+		total_additions: 0,
+		total_deletions: 0
+	});
+	let selectedDiffFile = $state<string | null>(null);
+
 	function applyTheme(next: 'light' | 'dark') {
 		theme = next;
 		if (typeof document !== 'undefined') {
@@ -153,6 +173,12 @@
 
 	function toggleTheme() {
 		applyTheme(theme === 'dark' ? 'light' : 'dark');
+	}
+
+	function toUiMode(approvalMode: string | null | undefined): AgentUiMode {
+		if (approvalMode === 'chat' || approvalMode === 'chatonly') return 'chat';
+		if (approvalMode === 'plan') return 'plan';
+		return 'build';
 	}
 
 	onMount(async () => {
@@ -231,6 +257,7 @@
 			slashCommands = cmdsRes.commands;
 			activeModel = infoRes.model;
 			activeApprovalMode = infoRes.approval_mode;
+			activeUiMode = toUiMode(infoRes.approval_mode);
 			mcpServers = mcpRes.servers;
 			mcpCatalogMode = mcpRes.catalog_mode;
 			mcpLoadedSkills = mcpRes.loaded_skills;
@@ -293,7 +320,10 @@
 			subagents = detail.subagents;
 			pendingApprovals = detail.pending_approvals;
 			if (detail.model) activeModel = detail.model;
-			if (detail.approval_mode) activeApprovalMode = detail.approval_mode;
+			if (detail.approval_mode) {
+				activeApprovalMode = detail.approval_mode;
+				activeUiMode = toUiMode(detail.approval_mode);
+			}
 		} catch (e) {
 			console.error('Failed to load session', e);
 		}
@@ -301,7 +331,11 @@
 
 	async function refreshGitDiff() {
 		try {
-			gitDiff = await webApi.getGitDiff();
+			if (activeSessionId) {
+				scopedDiff = await webApi.getSessionDiff(activeSessionId, diffScope);
+			} else {
+				gitDiff = await webApi.getGitDiff();
+			}
 		} catch {
 			// ignore diff errors on non-git dirs
 		}
@@ -334,6 +368,37 @@
 		} finally {
 			modelsLoading = false;
 		}
+	}
+
+	async function handleModeChange(mode: AgentUiMode) {
+		if (!activeSessionId) return;
+		try {
+			const res = await webApi.setSessionMode(activeSessionId, mode);
+			activeUiMode = toUiMode(res.approval_mode);
+			activeApprovalMode = res.approval_mode;
+			if (info) info = { ...info, approval_mode: res.approval_mode };
+		} catch (e) {
+			console.error('Failed to switch mode', e);
+		}
+	}
+
+	async function handleToggleMcpServer(server: McpServerView) {
+		try {
+			if (server.status.state === 'connected') {
+				await webApi.unloadMcpServer(server.name);
+			} else {
+				await webApi.loadMcpServer(server.name);
+			}
+			await refreshMcp();
+			rightTab = 'mcp';
+		} catch (e) {
+			console.error('Failed to toggle MCP server', e);
+		}
+	}
+
+	async function handleRunSlashCommand(cmd: SlashCommandInfo) {
+		promptText = '/' + cmd.name;
+		await sendPrompt();
 	}
 
 	function applyPaletteSelection(cmd: SlashCommandInfo, executeImmediately = false) {
@@ -688,6 +753,19 @@
 	}
 </script>
 
+<svelte:window
+	onkeydown={(e) => {
+		if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+			e.preventDefault();
+			commandPaletteOpen = !commandPaletteOpen;
+		}
+		if (e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'p') {
+			e.preventDefault();
+			commandPaletteOpen = !commandPaletteOpen;
+		}
+	}}
+/>
+
 {#if checkingAuth}
 	<div class="min-h-screen flex items-center justify-center">
 		<p class="text-sm text-[var(--on-surface-variant)]">Connecting to HyperCode daemon...</p>
@@ -811,6 +889,16 @@
 					{/if}
 				</div>
 				<div class="flex items-center gap-3">
+					<button
+						type="button"
+						data-testid="command-palette-trigger"
+						class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--surface-container)] text-[var(--on-surface-variant)] text-xs font-medium hover:bg-[var(--surface-container-high)] transition-colors cursor-pointer"
+						onclick={() => { commandPaletteOpen = true; }}
+					>
+						<span class="material-symbols-outlined" style="font-size: 16px">search</span>
+						<span>Command Palette</span>
+						<kbd class="px-1.5 py-0.5 rounded bg-[var(--surface-container-high)] text-[10px] font-mono">Ctrl+K</kbd>
+					</button>
 					<ModelSelector
 						{models}
 						{activeModel}
@@ -1059,6 +1147,48 @@
 					</div>
 				{/if}
 
+				<div class="px-4 pt-3 flex items-center gap-2" data-testid="mode-switcher">
+					<button
+						type="button"
+						data-testid="mode-btn-build"
+						class="px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer {activeUiMode === 'build'
+							? 'bg-[var(--primary)] text-white'
+							: 'bg-[var(--surface-container)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-container-high)]'}"
+						onclick={() => handleModeChange('build')}
+					>
+						Build
+					</button>
+					<button
+						type="button"
+						data-testid="mode-btn-plan"
+						class="px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer {activeUiMode === 'plan'
+							? 'bg-[var(--primary)] text-white'
+							: 'bg-[var(--surface-container)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-container-high)]'}"
+						onclick={() => handleModeChange('plan')}
+					>
+						Plan
+					</button>
+					<button
+						type="button"
+						data-testid="mode-btn-chat"
+						class="px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer {activeUiMode === 'chat'
+							? 'bg-[var(--primary)] text-white'
+							: 'bg-[var(--surface-container)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-container-high)]'}"
+						onclick={() => handleModeChange('chat')}
+					>
+						Chat
+					</button>
+					<span
+						data-testid="active-mode-badge"
+						class="text-xs text-[var(--on-surface-variant)] ml-2"
+					>
+						Mode: {activeUiMode}
+					</span>
+					<span class="text-xs text-[var(--outline)] ml-auto">
+						<kbd class="px-1 py-0.5 rounded bg-[var(--surface-container)] text-[10px] font-mono">Shift+Tab</kbd>
+						cycle
+					</span>
+				</div>
 				<form
 					onsubmit={sendPrompt}
 					class="p-4 border-t border-[var(--ghost-border)] bg-[var(--surface-container-lowest)] flex gap-2 items-end"
@@ -1133,7 +1263,21 @@
 								}
 							}
 						} else {
-							if (e.key === 'Enter' && !e.shiftKey) {
+							if (e.key === 'Tab' && e.shiftKey) {
+								e.preventDefault();
+								if (!streaming) {
+									const modes: AgentUiMode[] = ['build', 'plan', 'chat'];
+									const idx = modes.indexOf(activeUiMode);
+									const next = modes[(idx + 1) % 3];
+									handleModeChange(next);
+								}
+							} else if (e.key === 'Tab' && !e.shiftKey && !commandPaletteOpen && promptText.trim() === '' && !streaming) {
+								e.preventDefault();
+								const modes: AgentUiMode[] = ['build', 'plan', 'chat'];
+								const idx = modes.indexOf(activeUiMode);
+								const next = modes[(idx + 1) % 3];
+								handleModeChange(next);
+							} else if (e.key === 'Enter' && !e.shiftKey) {
 								e.preventDefault();
 								sendPrompt();
 							}
@@ -1206,26 +1350,99 @@
 						<Button variant="ghost" size="sm" onclick={refreshGitDiff}>Refresh</Button>
 					</div>
 
-					{#if gitDiff.files.length === 0 && !gitDiff.diff}
+					<div class="flex gap-1 border-b border-[var(--ghost-border)]" data-testid="diff-scope-tabs">
+						<button
+							type="button"
+							data-testid="diff-scope-uncommitted"
+							class="flex-1 py-2 text-xs font-medium text-center cursor-pointer border-b-2 transition-colors {diffScope === 'uncommitted'
+								? 'border-[var(--primary)] text-[var(--primary)]'
+								: 'border-transparent text-[var(--on-surface-variant)]'}"
+							onclick={() => {
+								diffScope = 'uncommitted';
+								refreshGitDiff();
+							}}
+						>
+							Uncommitted
+						</button>
+						<button
+							type="button"
+							data-testid="diff-scope-last_turn"
+							class="flex-1 py-2 text-xs font-medium text-center cursor-pointer border-b-2 transition-colors {diffScope === 'last_turn'
+								? 'border-[var(--primary)] text-[var(--primary)]'
+								: 'border-transparent text-[var(--on-surface-variant)]'}"
+							onclick={() => {
+								diffScope = 'last_turn';
+								refreshGitDiff();
+							}}
+						>
+							Last Turn
+						</button>
+						<button
+							type="button"
+							data-testid="diff-scope-branch"
+							class="flex-1 py-2 text-xs font-medium text-center cursor-pointer border-b-2 transition-colors {diffScope === 'branch'
+								? 'border-[var(--primary)] text-[var(--primary)]'
+								: 'border-transparent text-[var(--on-surface-variant)]'}"
+							onclick={() => {
+								diffScope = 'branch';
+								refreshGitDiff();
+							}}
+						>
+							Branch
+						</button>
+					</div>
+
+					<div class="text-xs text-[var(--on-surface-variant)] py-2">
+						<span class="text-[var(--success)]">+{scopedDiff.total_additions}</span>
+						<span class="mx-1">/</span>
+						<span class="text-[var(--error)]">-{scopedDiff.total_deletions}</span>
+						<span class="mx-1">·</span>
+						<span>{scopedDiff.files.length} file(s)</span>
+					</div>
+
+					{#if scopedDiff.files.length === 0}
 						<p class="text-xs text-[var(--on-surface-variant)] py-6 text-center">
-							Working tree is clean.
+							No changes in this scope.
 						</p>
 					{:else}
-						<div class="space-y-1">
-							{#each gitDiff.files as f}
-								<div class="flex items-center justify-between px-2.5 py-1.5 rounded bg-[var(--surface-container-lowest)] text-xs font-mono">
+						<div class="space-y-1 mb-3" data-testid="diff-file-tree">
+							{#each scopedDiff.files as f}
+								<button
+									type="button"
+									data-testid="diff-file-item"
+									class="w-full flex items-center justify-between px-2.5 py-1.5 rounded bg-[var(--surface-container-lowest)] text-xs font-mono text-left cursor-pointer hover:bg-[var(--surface-container)] transition-colors"
+									onclick={() => {
+										selectedDiffFile = f.path;
+										const el = document.getElementById(`diff-file-${scopedDiff.files.indexOf(f)}`);
+										if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+									}}
+								>
 									<span class="truncate text-[var(--on-surface)]">{f.path}</span>
-									<Badge variant="neutral" label={f.status} />
+									<div class="flex items-center gap-1 shrink-0">
+										<span class="text-[var(--success)]">+{f.additions}</span>
+										<span class="text-[var(--error)]">-{f.deletions}</span>
+										<Badge variant="neutral" label={f.status} />
+									</div>
+								</button>
+							{/each}
+						</div>
+						<div class="space-y-3">
+							{#each scopedDiff.files as f, i}
+								<div
+									id={`diff-file-${i}`}
+									data-testid="diff-file-section"
+									data-file-path={f.path}
+									class="rounded-lg bg-[var(--surface-container-lowest)] p-2 overflow-x-auto font-mono text-[11px] leading-5"
+								>
+									<div class="px-1 py-1 font-semibold text-[var(--on-surface)] border-b border-[var(--ghost-border)] mb-1">
+										{f.path}
+									</div>
+									{#each f.diff.split('\n') as line}
+										<div class="px-1 whitespace-pre {diffLineClass(line)}">{line}</div>
+									{/each}
 								</div>
 							{/each}
 						</div>
-						{#if gitDiff.diff}
-							<div class="rounded-lg bg-[var(--surface-container-lowest)] p-2 overflow-x-auto font-mono text-[11px] leading-5">
-								{#each gitDiff.diff.split('\n') as line}
-									<div class="px-1 whitespace-pre {diffLineClass(line)}">{line}</div>
-								{/each}
-							</div>
-						{/if}
 					{/if}
 				{:else if rightTab === 'output'}
 					{#if commandLogs.length === 0}
@@ -1280,6 +1497,29 @@
 			</div>
 		</aside>
 	</div>
+
+	<CommandPalette
+		bind:open={commandPaletteOpen}
+		sessions={sessions}
+		activeSessionId={activeSessionId}
+		models={models}
+		activeModel={activeModel}
+		mcpServers={mcpServers}
+		slashCommands={slashCommands}
+		activeMode={activeUiMode}
+		onSelectSession={selectSession}
+		onNewSession={createNewSession}
+		onSelectModel={handleModelSelect}
+		onToggleMcpServer={handleToggleMcpServer}
+		onOpenSettings={() => {
+			settingsOpen = true;
+		}}
+		onOpenGateway={() => {
+			gatewayModalOpen = true;
+		}}
+		onRunSlashCommand={handleRunSlashCommand}
+		onSwitchMode={handleModeChange}
+	/>
 
 	<SettingsModal
 		bind:open={settingsOpen}

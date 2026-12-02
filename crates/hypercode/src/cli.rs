@@ -151,6 +151,7 @@ impl CliOptions {
                         "mutations" => ApprovalMode::ApproveMutations,
                         "all" => ApprovalMode::ApproveAll,
                         "chat" => ApprovalMode::ChatOnly,
+                        "plan" => ApprovalMode::Plan,
                         other => {
                             let msg = format!("Unknown --approval mode '{}'", other);
                             return Err(msg);
@@ -1196,6 +1197,11 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         loop {
             match crate::tui::read_interactive_line(&mut viewport) {
                 Ok(Some(input)) => {
+                    // Apply any mode changes made during input
+                    if agent.approval_mode() != viewport.approval_mode {
+                        agent.set_approval_mode(viewport.approval_mode);
+                    }
+
                     let trimmed = input.trim();
                     if trimmed.is_empty() {
                         continue;

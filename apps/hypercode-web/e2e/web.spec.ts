@@ -646,4 +646,143 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		expect(xssTriggered).toBe(false);
 		await expect(page.locator('[data-testid="rich-markdown"] script')).toHaveCount(0);
 	});
+
+	test('mode switcher: switch between Build, Plan, Chat modes and cycle with Shift+Tab', async ({
+		page
+	}) => {
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 15000 });
+
+		// Verify mode switcher is visible
+		await expect(page.getByTestId('mode-switcher')).toBeVisible();
+		await expect(page.getByTestId('active-mode-badge')).toBeVisible();
+
+		// Default mode should be Build
+		await expect(page.getByTestId('active-mode-badge')).toHaveText(/Mode: build/i);
+
+		// Switch to Plan mode
+		await page.getByTestId('mode-btn-plan').click();
+		await expect(page.getByTestId('active-mode-badge')).toHaveText(/Mode: plan/i, {
+			timeout: 5000
+		});
+
+		// Switch to Chat mode
+		await page.getByTestId('mode-btn-chat').click();
+		await expect(page.getByTestId('active-mode-badge')).toHaveText(/Mode: chat/i, {
+			timeout: 5000
+		});
+
+		// Cycle back to Build using Shift+Tab on empty composer
+		const composer = page.getByPlaceholder('Describe a task for HyperCode...');
+		await composer.click();
+		await composer.press('Shift+Tab');
+		await expect(page.getByTestId('active-mode-badge')).toHaveText(/Mode: build/i, {
+			timeout: 5000
+		});
+
+		// Verify message history is preserved (no messages were sent, so history should be empty)
+		await expect(page.getByText('Ask HyperCode to inspect, edit, or test files')).toBeVisible();
+	});
+
+	test('Ctrl+K command palette: open, search, navigate, execute, and close', async ({ page }) => {
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 15000 });
+
+		// Open command palette with Ctrl+K
+		await page.keyboard.press('Control+k');
+		await expect(page.getByTestId('command-palette')).toBeVisible({ timeout: 5000 });
+		await expect(page.getByTestId('command-palette-input')).toBeFocused();
+
+		// Type a fuzzy query to filter results
+		await page.getByTestId('command-palette-input').fill('plan');
+		await expect(page.getByTestId('command-palette-item')).toBeVisible({ timeout: 5000 });
+
+		// Verify filtered results contain Plan Mode
+		const planItem = page.getByTestId('command-palette-item').filter({ hasText: 'Plan Mode' });
+		await expect(planItem).toBeVisible();
+
+		// Navigate with ArrowDown and execute with Enter
+		await page.keyboard.press('ArrowDown');
+		await page.keyboard.press('Enter');
+
+		// Verify mode switched to Plan
+		await expect(page.getByTestId('active-mode-badge')).toHaveText(/Mode: plan/i, {
+			timeout: 5000
+		});
+
+		// Reopen palette and search for settings
+		await page.keyboard.press('Control+k');
+		await expect(page.getByTestId('command-palette')).toBeVisible({ timeout: 5000 });
+		await page.getByTestId('command-palette-input').fill('settings');
+
+		// Verify Settings option appears
+		const settingsItem = page.getByTestId('command-palette-item').filter({
+			hasText: 'Open Settings'
+		});
+		await expect(settingsItem).toBeVisible({ timeout: 5000 });
+
+		// Execute Open Settings
+		await page.keyboard.press('Enter');
+		await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible({ timeout: 5000 });
+
+		// Close settings modal
+		await page.getByRole('button', { name: 'Cancel' }).click();
+
+		// Reopen palette and close with Escape
+		await page.keyboard.press('Control+k');
+		await expect(page.getByTestId('command-palette')).toBeVisible({ timeout: 5000 });
+		await page.keyboard.press('Escape');
+		await expect(page.getByTestId('command-palette')).not.toBeVisible();
+	});
+
+	test('live diffs scope selector and file-tree navigator', async ({ page }) => {
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 15000 });
+
+		// Send a prompt to trigger a file change (write_file to notes.txt)
+		const composer = page.getByPlaceholder('Describe a task for HyperCode...');
+		await composer.fill('Update notes.txt');
+		await page.getByRole('button', { name: 'Send' }).click();
+
+		// Approve the tool execution
+		await expect(page.getByText('Approval Required')).toBeVisible({ timeout: 10000 });
+		await page.getByRole('button', { name: 'Approve' }).click();
+
+		// Wait for turn to complete
+		await expect(page.getByText('Done! I updated notes.txt for you.')).toBeVisible({
+			timeout: 15000
+		});
+
+		// Verify diff scope tabs are visible
+		await expect(page.getByTestId('diff-scope-tabs')).toBeVisible();
+		await expect(page.getByTestId('diff-scope-uncommitted')).toBeVisible();
+		await expect(page.getByTestId('diff-scope-last_turn')).toBeVisible();
+		await expect(page.getByTestId('diff-scope-branch')).toBeVisible();
+
+		// Switch to Last Turn scope
+		await page.getByTestId('diff-scope-last_turn').click();
+		await expect(page.getByTestId('diff-scope-last_turn')).toHaveClass(/active|bg-\[var\(--primary\)\]/);
+
+		// Switch to Branch scope
+		await page.getByTestId('diff-scope-branch').click();
+		await expect(page.getByTestId('diff-scope-branch')).toHaveClass(/active|bg-\[var\(--primary\)\]/);
+
+		// Switch back to Uncommitted scope
+		await page.getByTestId('diff-scope-uncommitted').click();
+		await expect(page.getByTestId('diff-scope-uncommitted')).toHaveClass(
+			/active|bg-\[var\(--primary\)\]/
+		);
+
+		// Verify file tree shows notes.txt in Uncommitted scope
+		await expect(page.getByTestId('diff-file-tree')).toBeVisible();
+		const notesFileItem = page.getByTestId('diff-file-item').filter({ hasText: 'notes.txt' });
+		await expect(notesFileItem).toBeVisible({ timeout: 5000 });
+
+		// Click on notes.txt in file tree
+		await notesFileItem.click();
+
+		// Verify diff section for notes.txt is visible
+		await expect(page.getByTestId('diff-file-section')).toBeVisible();
+		await expect(page.getByText('+added by hypercode web')).toBeVisible();
+	});
 });

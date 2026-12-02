@@ -69,7 +69,13 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "approval",
         aliases: &["approve"],
         description: "Show or set approval mode",
-        usage: "/approval [auto|smart|mutations|all|chat]",
+        usage: "/approval [auto|smart|mutations|all|chat|plan]",
+    },
+    SlashCommandSpec {
+        name: "mode",
+        aliases: &[],
+        description: "Cycle or set agent mode (build/plan/chat)",
+        usage: "/mode [build|plan|chat]",
     },
     SlashCommandSpec {
         name: "mcp",
@@ -95,6 +101,9 @@ pub enum ReplCommand {
         index: Option<usize>,
     },
     Approval {
+        mode: Option<ApprovalMode>,
+    },
+    Mode {
         mode: Option<ApprovalMode>,
     },
     Config(ConfigCommand),
@@ -206,6 +215,16 @@ impl ReplCommand {
                     }
                 } else {
                     ReplCommand::Approval { mode: None }
+                }
+            }
+            "mode" => {
+                if let Some(mode) = args {
+                    match ApprovalMode::parse_str(mode) {
+                        Some(m) => ReplCommand::Mode { mode: Some(m) },
+                        None => return Some(Err(format!("Invalid mode: {}", mode))),
+                    }
+                } else {
+                    ReplCommand::Mode { mode: None }
                 }
             }
             "clear" | "c" => ReplCommand::Clear,
@@ -389,6 +408,21 @@ pub async fn execute_repl_command(
                 Some(new_mode) => {
                     agent.set_approval_mode(new_mode);
                     format!("Approval mode set to: {}", new_mode.as_str())
+                }
+            };
+            (msg, false)
+        }
+        ReplCommand::Mode { mode } => {
+            let msg = match mode {
+                None => {
+                    let current = agent.approval_mode();
+                    let next = current.cycle();
+                    agent.set_approval_mode(next);
+                    format!("Mode: {} → {}", current.label(), next.label())
+                }
+                Some(new_mode) => {
+                    agent.set_approval_mode(new_mode);
+                    format!("Mode set to: {}", new_mode.label())
                 }
             };
             (msg, false)

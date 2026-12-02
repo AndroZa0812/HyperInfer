@@ -1,7 +1,9 @@
 import type {
+	AgentUiMode,
 	CommandsResponse,
 	CompletionsResponse,
 	ConnectGatewayRequest,
+	DiffScope,
 	GatewayStatus,
 	GitDiffResponse,
 	McpServerActionResponse,
@@ -11,6 +13,8 @@ import type {
 	McpToolInfo,
 	McpToolsResponse,
 	RedactedConfigView,
+	ScopedDiffResponse,
+	SetModeResponse,
 	SessionDetail,
 	SessionSummary,
 	SwitchModelResponse,
@@ -51,6 +55,17 @@ export const webApi = {
 			method: 'PUT',
 			body: JSON.stringify({ model })
 		}),
+
+	setSessionMode: (sessionId: string, mode: AgentUiMode) =>
+		fetchJson<SetModeResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/mode`, {
+			method: 'PUT',
+			body: JSON.stringify({ mode })
+		}),
+
+	getSessionDiff: (sessionId: string, scope: DiffScope = 'uncommitted') =>
+		fetchJson<ScopedDiffResponse>(
+			`/api/sessions/${encodeURIComponent(sessionId)}/diff?scope=${encodeURIComponent(scope)}`
+		),
 
 	getInfo: () => fetchJson<WebInfo>('/api/info'),
 
