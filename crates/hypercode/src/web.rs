@@ -140,6 +140,10 @@ pub struct WebChatMessage {
     pub timestamp: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_events: Vec<WebToolExecution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +153,12 @@ pub struct WebToolExecution {
     pub output: String,
     pub is_error: bool,
     pub timestamp: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,6 +177,12 @@ pub struct PendingApprovalInfo {
     pub tool_name: String,
     pub preview: String,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +241,12 @@ pub enum WebStreamEvent {
         tool_name: String,
         preview: String,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arguments: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_path: Option<String>,
     },
     ToolApprovalResolved {
         approval_id: String,
@@ -237,6 +259,12 @@ pub enum WebStreamEvent {
         arguments: String,
         output: String,
         is_error: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_path: Option<String>,
     },
     SubagentUpdate {
         id: String,
@@ -295,9 +323,25 @@ struct CreateSessionRequest {
     title: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileAttachmentInput {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageAttachmentInput {
+    pub name: String,
+    pub mime_type: String,
+    pub data_url: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct SendMessageRequest {
     prompt: String,
+    #[serde(default)]
+    attachments: Vec<FileAttachmentInput>,
+    #[serde(default)]
+    images: Vec<ImageAttachmentInput>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -404,6 +448,134 @@ pub(crate) struct WebSession {
 pub(crate) struct PendingApproval {
     info: PendingApprovalInfo,
     tx: oneshot::Sender<bool>,
+}
+
+/// Extract bash exit code from tool output.
+pub fn extract_bash_exit_code(tool_name: &str, output: &str, is_error: bool) -> Option<i32> {
+    if tool_name != "bash" && tool_name != "run_command" {
+        return None;
+    }
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix("Exit code: ") {
+            if let Some(code_str) = rest.split_whitespace().next() {
+                if let Ok(code) = code_str.parse::<i32>() {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    if is_error {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// Extract file path from tool arguments.
+pub fn extract_tool_file_path(tool_name: &str, arguments: &str) -> Option<String> {
+    let file_tools = ["write_file", "edit_file", "read_file", "list_files", "grep"];
+    if !file_tools.contains(&tool_name) {
+        return None;
+    }
+    let args: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+        return Some(path.to_string());
+    }
+    if let Some(path) = args.get("file_path").and_then(|v| v.as_str()) {
+        return Some(path.to_string());
+    }
+    None
+}
+
+/// Build a unified diff for file tool operations.
+pub fn build_tool_diff(
+    tool_name: &str,
+    arguments: &str,
+    workspace_root: &std::path::Path,
+) -> Option<String> {
+    let args: serde_json::Value = serde_json::from_str(arguments).ok()?;
+
+    if tool_name == "edit_file" {
+        let path = args.get("path")?.as_str()?.to_string();
+        let target = args.get("target")?.as_str()?.to_string();
+        let replacement = args.get("replacement")?.as_str()?.to_string();
+
+        let old_lines = target.lines().count();
+        let new_lines = replacement.lines().count();
+
+        let mut diff = format!("--- a/{}\n+++ b/{}\n", path, path);
+        diff.push_str(&format!("@@ -1,{} +1,{} @@\n", old_lines, new_lines));
+        for line in target.lines() {
+            diff.push_str(&format!("-{}\n", line));
+        }
+        for line in replacement.lines() {
+            diff.push_str(&format!("+{}\n", line));
+        }
+        return Some(diff);
+    }
+
+    if tool_name == "write_file" {
+        let path = args.get("path")?.as_str()?.to_string();
+        let content = args.get("content")?.as_str()?.to_string();
+
+        let tool_ctx = ToolContext::new(workspace_root);
+        let full_path = match tool_ctx.resolve_path(&path) {
+            Ok(p) => p,
+            Err(_) => return None,
+        };
+
+        let mut diff = format!("--- a/{}\n+++ b/{}\n", path, path);
+        let mut line_count = 0;
+        let max_lines = 400;
+
+        if full_path.exists() {
+            if let Ok(existing) = std::fs::read_to_string(&full_path) {
+                let old_lines = existing.lines().count();
+                let new_lines = content.lines().count();
+                diff.push_str(&format!("@@ -1,{} +1,{} @@\n", old_lines, new_lines));
+                for line in existing.lines() {
+                    if line_count >= max_lines {
+                        break;
+                    }
+                    diff.push_str(&format!("-{}\n", line));
+                    line_count += 1;
+                }
+                for line in content.lines() {
+                    if line_count >= max_lines {
+                        break;
+                    }
+                    diff.push_str(&format!("+{}\n", line));
+                    line_count += 1;
+                }
+            } else {
+                diff.push_str("@@ -0,0 +1 @@\n");
+                for line in content.lines() {
+                    if line_count >= max_lines {
+                        break;
+                    }
+                    diff.push_str(&format!("+{}\n", line));
+                    line_count += 1;
+                }
+            }
+        } else {
+            diff.push_str("@@ -0,0 +1 @@\n");
+            for line in content.lines() {
+                if line_count >= max_lines {
+                    break;
+                }
+                diff.push_str(&format!("+{}\n", line));
+                line_count += 1;
+            }
+        }
+
+        if line_count >= max_lines {
+            diff.push_str("... (diff truncated)\n");
+        }
+
+        return Some(diff);
+    }
+
+    None
 }
 
 pub(crate) struct WebState {
@@ -513,7 +685,11 @@ impl WebServer {
                 get(list_sessions_handler).post(create_session_handler),
             )
             .route("/api/sessions/{id}", get(get_session_handler))
-            .route("/api/sessions/{id}/messages", post(send_message_handler))
+            .route(
+                "/api/sessions/{id}/messages",
+                post(send_message_handler)
+                    .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+            )
             .route("/api/sessions/{id}/cancel", post(cancel_session_handler))
             .route(
                 "/api/approvals/{approval_id}",
@@ -560,6 +736,7 @@ impl WebServer {
                 "/api/mcp/tools",
                 get(crate::web_mcp::list_mcp_tools_handler),
             )
+            .route("/api/files", get(list_files_handler))
             .route("/api/gateway/status", get(gateway_status_handler))
             .route("/api/gateway/connect", post(gateway_connect_handler))
             .layer(middleware::from_fn_with_state(
@@ -649,6 +826,112 @@ async fn web_auth_middleware(
 
 async fn health_handler() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct FilesQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_files_handler(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<FilesQuery>,
+) -> impl IntoResponse {
+    let root = state.workspace_ctx.workspace_root.clone();
+    let q = query.q.clone();
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+
+    let files = tokio::task::spawn_blocking(move || {
+        let mut files = Vec::new();
+        let skip_dirs = [
+            ".git",
+            "node_modules",
+            "target",
+            ".svelte-kit",
+            "dist",
+            ".hypercode",
+            "build",
+            "__pycache__",
+        ];
+        let max_walk_entries = 5_000usize;
+        let collect_limit = limit.saturating_mul(4).max(200);
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk_dir(
+            path: &std::path::Path,
+            root: &std::path::Path,
+            depth: usize,
+            skip_dirs: &[&str],
+            results: &mut Vec<String>,
+            visited: &mut usize,
+            max_walk_entries: usize,
+            collect_limit: usize,
+        ) {
+            if depth > 6 || *visited > max_walk_entries || results.len() >= collect_limit {
+                return;
+            }
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    *visited += 1;
+                    if *visited > max_walk_entries || results.len() >= collect_limit {
+                        return;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if skip_dirs.contains(&name.as_str()) {
+                        continue;
+                    }
+                    let rel = entry
+                        .path()
+                        .strip_prefix(root)
+                        .unwrap_or(&entry.path())
+                        .to_string_lossy()
+                        .to_string();
+                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        walk_dir(
+                            &entry.path(),
+                            root,
+                            depth + 1,
+                            skip_dirs,
+                            results,
+                            visited,
+                            max_walk_entries,
+                            collect_limit,
+                        );
+                    } else {
+                        results.push(rel);
+                    }
+                }
+            }
+        }
+
+        let mut visited = 0usize;
+        walk_dir(
+            &root,
+            &root,
+            0,
+            &skip_dirs,
+            &mut files,
+            &mut visited,
+            max_walk_entries,
+            collect_limit,
+        );
+
+        if let Some(q) = &q {
+            let q_lower = q.to_lowercase();
+            files.retain(|f| f.to_lowercase().contains(&q_lower));
+        }
+
+        files.sort();
+        files.truncate(limit);
+        files
+    })
+    .await
+    .unwrap_or_default();
+
+    Json(serde_json::json!({ "files": files }))
 }
 
 async fn auth_handler(
@@ -1457,6 +1740,7 @@ struct WebEventSink {
     tx: mpsc::UnboundedSender<WebStreamEvent>,
     tool_events: Arc<std::sync::Mutex<Vec<WebToolExecution>>>,
     last_turn_files: Arc<std::sync::Mutex<Vec<String>>>,
+    workspace_root: std::path::PathBuf,
 }
 
 impl EventSink for WebEventSink {
@@ -1499,12 +1783,20 @@ impl EventSink for WebEventSink {
                 });
             }
             AgentEvent::ToolExecuted { tool_call, output } => {
+                let exit_code =
+                    extract_bash_exit_code(&tool_call.name, &output.content, output.is_error);
+                let file_path = extract_tool_file_path(&tool_call.name, &tool_call.arguments);
+                let diff =
+                    build_tool_diff(&tool_call.name, &tool_call.arguments, &self.workspace_root);
                 let exec = WebToolExecution {
                     tool_name: tool_call.name.clone(),
                     arguments: tool_call.arguments.clone(),
                     output: output.content.clone(),
                     is_error: output.is_error,
                     timestamp: Utc::now(),
+                    exit_code,
+                    diff: diff.clone(),
+                    file_path: file_path.clone(),
                 };
                 if let Ok(mut guard) = self.tool_events.lock() {
                     guard.push(exec.clone());
@@ -1514,6 +1806,9 @@ impl EventSink for WebEventSink {
                     arguments: exec.arguments.clone(),
                     output: exec.output.clone(),
                     is_error: exec.is_error,
+                    exit_code: exec.exit_code,
+                    diff,
+                    file_path,
                 });
 
                 // Track files modified by write_file and edit_file for last_turn diff
@@ -1558,12 +1853,22 @@ impl ApprovalHandler for WebApprovalHandler {
         let preview = format_tool_call_preview(call);
         let (resp_tx, resp_rx) = oneshot::channel();
 
+        let file_path = extract_tool_file_path(&call.name, &call.arguments);
+        let diff = build_tool_diff(
+            &call.name,
+            &call.arguments,
+            &self.state.workspace_ctx.workspace_root,
+        );
+
         let info = PendingApprovalInfo {
             approval_id: approval_id.clone(),
             session_id: self.session_id.clone(),
             tool_name: call.name.clone(),
             preview: preview.clone(),
             reason: reason.to_string(),
+            arguments: Some(call.arguments.clone()),
+            diff: diff.clone(),
+            file_path: file_path.clone(),
         };
 
         self.state
@@ -1577,11 +1882,185 @@ impl ApprovalHandler for WebApprovalHandler {
             tool_name: call.name.clone(),
             preview,
             reason: reason.to_string(),
+            arguments: Some(call.arguments.clone()),
+            diff,
+            file_path,
         });
 
         let approved = resp_rx.await.unwrap_or(false);
         self.state.approvals.write().await.remove(&approval_id);
         approved
+    }
+}
+
+/// Validate and load file and image attachments for a chat message.
+///
+/// Returns `(file_context_block, attached_paths, image_parts, image_names)`.
+type AttachmentResult = Result<
+    (
+        String,
+        Vec<String>,
+        Vec<hyperinfer_core::ContentPart>,
+        Vec<String>,
+    ),
+    String,
+>;
+
+/// The file context block is a string to prepend to the prompt.
+pub fn validate_and_load_attachments(
+    tool_ctx: &ToolContext,
+    attachments: &[FileAttachmentInput],
+    images: &[ImageAttachmentInput],
+) -> AttachmentResult {
+    let mut file_context = String::new();
+    let mut attached_paths = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+
+    // Validate file attachments
+    if attachments.len() > 10 {
+        return Err("Too many file attachments (max 10)".to_string());
+    }
+
+    for att in attachments {
+        if att.path.is_empty() {
+            return Err("File attachment path is empty".to_string());
+        }
+
+        // Resolve and validate path (rejects traversal, outside workspace, symlinks)
+        let resolved = tool_ctx
+            .resolve_path(&att.path)
+            .map_err(|e| format!("Invalid file path '{}': {}", att.path, e))?;
+
+        // Check file exists and is a file
+        let metadata = std::fs::metadata(&resolved)
+            .map_err(|e| format!("Cannot access file '{}': {}", att.path, e))?;
+
+        if !metadata.is_file() {
+            return Err(format!("'{}' is not a file", att.path));
+        }
+
+        // Check size (max 512KB)
+        if metadata.len() > 512 * 1024 {
+            return Err(format!(
+                "File '{}' exceeds 512KB limit ({} bytes)",
+                att.path,
+                metadata.len()
+            ));
+        }
+
+        // Read content
+        let content = std::fs::read_to_string(&resolved)
+            .map_err(|e| format!("Cannot read file '{}': {}", att.path, e))?;
+
+        // Deduplicate
+        if !seen_paths.insert(att.path.clone()) {
+            continue;
+        }
+
+        attached_paths.push(att.path.clone());
+        file_context.push_str(&format!(
+            "<attached_file path=\"{}\">\n{}\n</attached_file>\n",
+            att.path, content
+        ));
+    }
+
+    // Validate image attachments
+    let allowed_mimes = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+    let mut image_parts = Vec::new();
+    let mut image_names = Vec::new();
+
+    if images.len() > 4 {
+        return Err("Too many image attachments (max 4)".to_string());
+    }
+
+    for (i, img) in images.iter().enumerate() {
+        // Validate MIME type
+        if !allowed_mimes.contains(&img.mime_type.as_str()) {
+            return Err(format!(
+                "Image {} has unsupported MIME type '{}'. Allowed: {}",
+                i + 1,
+                img.mime_type,
+                allowed_mimes.join(", ")
+            ));
+        }
+
+        // Validate data URL prefix
+        let expected_prefix = format!("data:{};base64,", img.mime_type);
+        if !img.data_url.starts_with(&expected_prefix) {
+            return Err(format!(
+                "Image {} data URL must start with '{}'",
+                i + 1,
+                expected_prefix
+            ));
+        }
+
+        // Extract base64 payload
+        let payload = &img.data_url[expected_prefix.len()..];
+
+        // Check non-empty
+        if payload.is_empty() {
+            return Err(format!("Image {} has empty base64 payload", i + 1));
+        }
+
+        // Fast pre-check on raw payload size (base64 is ~4/3 of decoded)
+        if payload.len() > 7 * 1024 * 1024 {
+            return Err(format!(
+                "Image {} exceeds 5MB limit ({} bytes)",
+                i + 1,
+                payload.len()
+            ));
+        }
+
+        // Compute decoded size: strip whitespace, then (non_ws_len / 4) * 3 - padding
+        let non_ws_len = payload.chars().filter(|c| !c.is_whitespace()).count();
+        if non_ws_len == 0 {
+            return Err(format!("Image {} has empty base64 payload", i + 1));
+        }
+        let padding = payload.chars().rev().take_while(|c| *c == '=').count();
+        let decoded_size = ((non_ws_len / 4) * 3) - padding;
+        if decoded_size > 5 * 1024 * 1024 {
+            return Err(format!(
+                "Image {} exceeds 5MB limit ({} decoded bytes)",
+                i + 1,
+                decoded_size
+            ));
+        }
+
+        // Validate base64 characters
+        for ch in payload.chars() {
+            if !ch.is_ascii_alphanumeric()
+                && ch != '+'
+                && ch != '/'
+                && ch != '='
+                && !ch.is_whitespace()
+            {
+                return Err(format!(
+                    "Image {} contains invalid base64 character '{}'",
+                    i + 1,
+                    ch
+                ));
+            }
+        }
+
+        image_names.push(format!("image_{}.{}", i + 1, mime_to_ext(&img.mime_type)));
+        image_parts.push(hyperinfer_core::ContentPart::ImageUrl {
+            image_url: hyperinfer_core::ImageUrl {
+                url: img.data_url.clone(),
+                detail: None,
+            },
+        });
+    }
+
+    Ok((file_context, attached_paths, image_parts, image_names))
+}
+
+fn mime_to_ext(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "bin",
     }
 }
 
@@ -1591,115 +2070,135 @@ async fn send_message_handler(
     Json(body): Json<SendMessageRequest>,
 ) -> Response {
     let prompt = body.prompt.trim().to_string();
-    if prompt.is_empty() {
+    if prompt.is_empty() && body.attachments.is_empty() && body.images.is_empty() {
         return (StatusCode::BAD_REQUEST, "Prompt must not be empty").into_response();
     }
 
-    // Intercept slash commands before they reach the LLM
-    if let Some(cmd_res) = parse_repl_command(&prompt) {
-        let session_arc = match state.sessions.read().await.get(&id).cloned() {
-            Some(arc) => arc,
-            None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
-        };
-        let mut session = session_arc.lock().await;
+    // Intercept slash commands before they reach the LLM (only when no attachments)
+    if body.attachments.is_empty() && body.images.is_empty() {
+        if let Some(cmd_res) = parse_repl_command(&prompt) {
+            let session_arc = match state.sessions.read().await.get(&id).cloned() {
+                Some(arc) => arc,
+                None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
+            };
+            let mut session = session_arc.lock().await;
 
-        let command = prompt
-            .split_whitespace()
-            .next()
-            .unwrap_or(&prompt)
-            .to_string();
-        let is_clear = matches!(
-            cmd_res.as_ref().ok(),
-            Some(ReplCommand::Reset | ReplCommand::Clear)
-        );
-        let is_quit = matches!(cmd_res.as_ref().ok(), Some(ReplCommand::Quit));
+            let command = prompt
+                .split_whitespace()
+                .next()
+                .unwrap_or(&prompt)
+                .to_string();
+            let is_clear = matches!(
+                cmd_res.as_ref().ok(),
+                Some(ReplCommand::Reset | ReplCommand::Clear)
+            );
+            let is_quit = matches!(cmd_res.as_ref().ok(), Some(ReplCommand::Quit));
 
-        let (output, is_error, tokens_before, tokens_after) = match cmd_res {
-            Ok(ReplCommand::Compact) => {
-                let before = session.agent.estimated_tokens();
-                let (msg, _) = execute_repl_command(
-                    &mut session.agent,
-                    ReplCommand::Compact,
-                    &state.sandbox_label,
-                )
-                .await;
-                let after = session.agent.estimated_tokens();
-                (msg, false, Some(before), Some(after))
+            let (output, is_error, tokens_before, tokens_after) = match cmd_res {
+                Ok(ReplCommand::Compact) => {
+                    let before = session.agent.estimated_tokens();
+                    let (msg, _) = execute_repl_command(
+                        &mut session.agent,
+                        ReplCommand::Compact,
+                        &state.sandbox_label,
+                    )
+                    .await;
+                    let after = session.agent.estimated_tokens();
+                    (msg, false, Some(before), Some(after))
+                }
+                Ok(cmd) => {
+                    let (msg, _) =
+                        execute_repl_command(&mut session.agent, cmd, &state.sandbox_label).await;
+                    (msg, false, None, None)
+                }
+                Err(err_msg) => (err_msg, true, None, None),
+            };
+
+            // For web, /quit does not clear history; return a friendly message instead
+            let final_output = if is_quit {
+                "Web sessions stay active in the browser; start a New Session or close the tab to leave.".to_string()
+            } else {
+                output
+            };
+
+            if is_clear {
+                session.messages.clear();
+                session.command_logs.clear();
+            } else {
+                session.messages.push(WebChatMessage {
+                    id: Uuid::new_v4().to_string(),
+                    role: "user".to_string(),
+                    content: prompt.clone(),
+                    timestamp: Utc::now(),
+                    tool_events: Vec::new(),
+                    attachments: Vec::new(),
+                    image_names: Vec::new(),
+                });
+                session.messages.push(WebChatMessage {
+                    id: Uuid::new_v4().to_string(),
+                    role: "command".to_string(),
+                    content: final_output.clone(),
+                    timestamp: Utc::now(),
+                    tool_events: Vec::new(),
+                    attachments: Vec::new(),
+                    image_names: Vec::new(),
+                });
             }
-            Ok(cmd) => {
-                let (msg, _) =
-                    execute_repl_command(&mut session.agent, cmd, &state.sandbox_label).await;
-                (msg, false, None, None)
+            drop(session);
+
+            // Build SSE response with CommandResult event
+            let mut body = String::new();
+            let session_for_event = session_arc.lock().await;
+            let model_str = session_for_event.agent.model().to_string();
+            let approval_str = format!("{:?}", session_for_event.agent.approval_mode());
+            drop(session_for_event);
+            let event = WebStreamEvent::CommandResult {
+                command,
+                output: final_output,
+                is_error,
+                cleared: is_clear,
+                model: Some(model_str),
+                approval_mode: Some(approval_str),
+                tokens_before,
+                tokens_after,
+            };
+            let json = serde_json::to_string(&event).unwrap_or_default();
+            body.push_str(&format!("data: {}\n\n", json));
+
+            // If compaction occurred, also emit ContextCompacted
+            if let (Some(before), Some(after)) = (tokens_before, tokens_after) {
+                if before > after {
+                    let compact_event = WebStreamEvent::ContextCompacted {
+                        tokens_before: before,
+                        tokens_after: after,
+                    };
+                    let json = serde_json::to_string(&compact_event).unwrap_or_default();
+                    body.push_str(&format!("data: {}\n\n", json));
+                }
             }
-            Err(err_msg) => (err_msg, true, None, None),
-        };
 
-        // For web, /quit does not clear history; return a friendly message instead
-        let final_output = if is_quit {
-            "Web sessions stay active in the browser; start a New Session or close the tab to leave.".to_string()
-        } else {
-            output
-        };
-
-        if is_clear {
-            session.messages.clear();
-            session.command_logs.clear();
-        } else {
-            session.messages.push(WebChatMessage {
-                id: Uuid::new_v4().to_string(),
-                role: "user".to_string(),
-                content: prompt.clone(),
-                timestamp: Utc::now(),
-                tool_events: Vec::new(),
-            });
-            session.messages.push(WebChatMessage {
-                id: Uuid::new_v4().to_string(),
-                role: "command".to_string(),
-                content: final_output.clone(),
-                timestamp: Utc::now(),
-                tool_events: Vec::new(),
-            });
+            return (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                body,
+            )
+                .into_response();
         }
-        drop(session);
-
-        // Build SSE response with CommandResult event
-        let mut body = String::new();
-        let session_for_event = session_arc.lock().await;
-        let model_str = session_for_event.agent.model().to_string();
-        let approval_str = format!("{:?}", session_for_event.agent.approval_mode());
-        drop(session_for_event);
-        let event = WebStreamEvent::CommandResult {
-            command,
-            output: final_output,
-            is_error,
-            cleared: is_clear,
-            model: Some(model_str),
-            approval_mode: Some(approval_str),
-            tokens_before,
-            tokens_after,
-        };
-        let json = serde_json::to_string(&event).unwrap_or_default();
-        body.push_str(&format!("data: {}\n\n", json));
-
-        // If compaction occurred, also emit ContextCompacted
-        if let (Some(before), Some(after)) = (tokens_before, tokens_after) {
-            if before > after {
-                let compact_event = WebStreamEvent::ContextCompacted {
-                    tokens_before: before,
-                    tokens_after: after,
-                };
-                let json = serde_json::to_string(&compact_event).unwrap_or_default();
-                body.push_str(&format!("data: {}\n\n", json));
-            }
-        }
-
-        return (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/event-stream")],
-            body,
-        )
-            .into_response();
     }
+
+    // Validate and load attachments
+    let (file_context, attached_paths, image_parts, image_names) =
+        match validate_and_load_attachments(&state.tool_ctx, &body.attachments, &body.images) {
+            Ok(result) => result,
+            Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+        };
+
+    // Build effective prompt with file context
+    let effective_prompt = if file_context.is_empty() {
+        prompt.clone()
+    } else {
+        format!("{}\n\n{}", file_context, prompt)
+    };
 
     let session_arc = match state.sessions.read().await.get(&id).cloned() {
         Some(arc) => arc,
@@ -1713,7 +2212,12 @@ async fn send_message_handler(
     tokio::spawn(async move {
         let mut session = session_arc.lock().await;
         if session.title == "New Session" {
-            let short: String = prompt.chars().take(60).collect();
+            let title_source = if prompt.is_empty() {
+                "Attached files".to_string()
+            } else {
+                prompt.clone()
+            };
+            let short: String = title_source.chars().take(60).collect();
             session.title = short;
         }
         session.running = true;
@@ -1722,9 +2226,11 @@ async fn send_message_handler(
         session.messages.push(WebChatMessage {
             id: Uuid::new_v4().to_string(),
             role: "user".to_string(),
-            content: prompt.clone(),
+            content: effective_prompt.clone(),
             timestamp: Utc::now(),
             tool_events: Vec::new(),
+            attachments: attached_paths,
+            image_names,
         });
 
         let cancel = CancellationToken::new();
@@ -1736,6 +2242,7 @@ async fn send_message_handler(
             tx: tx.clone(),
             tool_events: tool_events.clone(),
             last_turn_files: last_turn_files.clone(),
+            workspace_root: state.workspace_ctx.workspace_root.clone(),
         });
         session.agent.set_approval_handler(WebApprovalHandler {
             state: state_clone,
@@ -1745,13 +2252,26 @@ async fn send_message_handler(
 
         let _ = tx.send(WebStreamEvent::TurnStarted {
             session_id: session_id.clone(),
-            prompt: prompt.clone(),
+            prompt: effective_prompt.clone(),
         });
 
-        let outcome = session
-            .agent
-            .run_turn_with_cancel(prompt.clone(), cancel)
-            .await;
+        let outcome = if image_parts.is_empty() {
+            session
+                .agent
+                .run_turn_with_cancel(effective_prompt.clone(), cancel)
+                .await
+        } else {
+            let parts = vec![hyperinfer_core::ContentPart::Text {
+                text: effective_prompt.clone(),
+            }]
+            .into_iter()
+            .chain(image_parts)
+            .collect();
+            session
+                .agent
+                .run_turn_with_parts_and_cancel(effective_prompt.clone(), parts, cancel)
+                .await
+        };
         session.running = false;
         session.active_cancel = None;
         // Release per-turn channel senders so the SSE stream closes cleanly.
@@ -1777,6 +2297,8 @@ async fn send_message_handler(
                     content: final_response.clone(),
                     timestamp: Utc::now(),
                     tool_events: captured_tools.clone(),
+                    attachments: Vec::new(),
+                    image_names: Vec::new(),
                 });
                 let _ = tx.send(WebStreamEvent::TurnCompleted {
                     final_response: final_response.clone(),
@@ -2818,6 +3340,8 @@ mod tests {
             content: "hello".to_string(),
             timestamp: Utc::now(),
             tool_events: vec![],
+            attachments: Vec::new(),
+            image_names: Vec::new(),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"role\":\"user\""));

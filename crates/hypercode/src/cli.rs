@@ -468,6 +468,31 @@ pub fn format_tool_call_preview(call: &ToolCall) -> String {
                 format!("bash: `{}`", cmd)
             }
         }
+        "read_file" => {
+            let path = parsed
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<unknown>");
+            let start = parsed.get("start_line").and_then(|v| v.as_i64());
+            let end = parsed.get("end_line").and_then(|v| v.as_i64());
+            match (start, end) {
+                (Some(s), Some(e)) => format!("read_file `{}` (lines {}-{})", path, s, e),
+                (Some(s), None) => format!("read_file `{}` (from line {})", path, s),
+                _ => format!("read_file `{}`", path),
+            }
+        }
+        "grep" => {
+            let pattern = parsed
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<unknown>");
+            let path = parsed.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            format!("grep `{}` in `{}`", pattern, path)
+        }
+        "list_files" => {
+            let path = parsed.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            format!("list_files `{}`", path)
+        }
         _ => format!("{}({})", call.name, call.arguments),
     }
 }

@@ -4,8 +4,11 @@ import type {
 	CompletionsResponse,
 	ConnectGatewayRequest,
 	DiffScope,
+	FileAttachmentInput,
+	FilesListResponse,
 	GatewayStatus,
 	GitDiffResponse,
+	ImageAttachmentInput,
 	McpServerActionResponse,
 	McpServerConfigInput,
 	McpServersResponse,
@@ -155,16 +158,33 @@ export const webApi = {
 				: '/api/mcp/tools'
 		),
 
+	listFiles: (q?: string, limit?: number) => {
+		const params = new URLSearchParams();
+		if (q) params.set('q', q);
+		if (limit !== undefined) params.set('limit', String(limit));
+		const qs = params.toString();
+		return fetchJson<FilesListResponse>(qs ? `/api/files?${qs}` : '/api/files');
+	},
+
 	async streamMessage(
 		sessionId: string,
 		prompt: string,
-		onEvent: (ev: WebStreamEvent) => void
+		onEvent: (ev: WebStreamEvent) => void,
+		options?: { attachments?: FileAttachmentInput[]; images?: ImageAttachmentInput[] }
 	): Promise<void> {
 		const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
 			method: 'POST',
 			credentials: 'include',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ prompt })
+			body: JSON.stringify({
+				prompt,
+				attachments: options?.attachments ?? [],
+				images: (options?.images ?? []).map(({ name, mime_type, data_url }) => ({
+					name,
+					mime_type,
+					data_url
+				}))
+			})
 		});
 		if (!res.ok || !res.body) {
 			const text = await res.text().catch(() => res.statusText);

@@ -3,10 +3,10 @@
 	import { webApi } from '#lib/api';
 	import type {
 		AgentUiMode,
-		CompletionCandidate,
 		DiscoveredModelInfo,
 		DiffScope,
 		GitDiffResponse,
+		ImageAttachmentInput,
 		McpServerView,
 		McpToolInfo,
 		PendingApprovalInfo,
@@ -29,6 +29,8 @@
 	import GatewayModal from '#lib/GatewayModal.svelte';
 	import RichMarkdown from '#lib/RichMarkdown.svelte';
 	import CommandPalette from '#lib/CommandPalette.svelte';
+	import ToolCallCard from '#lib/ToolCallCard.svelte';
+	import Composer from '#lib/Composer.svelte';
 	import type { GatewayStatus } from '#lib/types';
 
 	let theme = $state<'light' | 'dark'>('dark');
@@ -50,7 +52,6 @@
 	let subagents = $state<SubagentStatusEntry[]>([]);
 	let pendingApprovals = $state<PendingApprovalInfo[]>([]);
 
-	let promptText = $state('');
 	let streaming = $state(false);
 	let streamingDelta = $state('');
 	let currentStep = $state(0);
@@ -85,48 +86,48 @@
 
 	// Slash command palette state
 	let slashCommands = $state<SlashCommandInfo[]>([]);
-	let paletteDismissed = $state(false);
-	let paletteSelectedIndex = $state(0);
-
-	// Server-backed completions (slash command args, @file refs)
-	let completionCandidates = $state<CompletionCandidate[]>([]);
-	let completionSelectedIndex = $state(0);
-	let completionDismissed = $state(false);
-	let completionReqId = 0;
-	let completionTimer: ReturnType<typeof setTimeout> | null = null;
-	let completionSourceText = '';
-	let completionSourceCursor: number | null = null;
-	let composerEl = $state<HTMLTextAreaElement | null>(null);
 
 	// Live session settings (updated by /model, /approval, /compact commands)
 	let activeApprovalMode = $state<string | null>(null);
 	let lastCompacted = $state<{ before: number; after: number } | null>(null);
 
-	// Derived: detect when user is typing a slash command
-	let paletteQuery = $derived(
-		promptText.startsWith('/') && !/\s/.test(promptText) ? promptText.slice(1).toLowerCase() : null
-	);
+	// Tool execution tracking
+	let activeToolEvents = $state<WebToolExecution[]>([]);
 
-	// Derived: filter commands matching the query
-	let filteredCommands = $derived(
-		paletteQuery !== null && !paletteDismissed
-			? slashCommands.filter(
-					(cmd) =>
-						cmd.name.toLowerCase().startsWith(paletteQuery!) ||
-						cmd.aliases.some((a) => a.toLowerCase().startsWith(paletteQuery!))
-			  )
-			: []
-	);
+	// Transcript scroll management
+	let transcriptEl = $state<HTMLDivElement | null>(null);
+	let autoScrollLocked = $state(true);
+	let showJumpToLatest = $state(false);
 
-	// Derived: is the palette currently open?
-	let paletteOpen = $derived(
-		paletteQuery !== null && !paletteDismissed && filteredCommands.length > 0 && !streaming
-	);
+	function handleTranscriptScroll() {
+		if (!transcriptEl) return;
+		const distanceFromBottom =
+			transcriptEl.scrollHeight - transcriptEl.scrollTop - transcriptEl.clientHeight;
+		const nearBottom = distanceFromBottom <= 48;
+		autoScrollLocked = nearBottom;
+		showJumpToLatest = !nearBottom;
+	}
 
-	// Derived: is the completion popover currently open?
-	let completionOpen = $derived(
-		!paletteOpen && !completionDismissed && completionCandidates.length > 0 && !streaming
-	);
+	function jumpToLatest() {
+		autoScrollLocked = true;
+		showJumpToLatest = false;
+		transcriptEl?.scrollTo({ top: transcriptEl.scrollHeight, behavior: 'smooth' });
+	}
+
+	$effect(() => {
+		// Subscribe to transcript updates
+		const _len = messages.length;
+		const _delta = streamingDelta;
+		const _tools = activeToolEvents.length;
+		const _approvals = pendingApprovals.length;
+		void _len;
+		void _delta;
+		void _tools;
+		void _approvals;
+		if (autoScrollLocked && transcriptEl) {
+			transcriptEl.scrollTop = transcriptEl.scrollHeight;
+		}
+	});
 
 	let rightTab = $state<'diffs' | 'output' | 'subagents' | 'mcp'>('diffs');
 	let gitDiff = $state<GitDiffResponse>({ branch: null, files: [], diff: '' });
@@ -397,110 +398,7 @@
 	}
 
 	async function handleRunSlashCommand(cmd: SlashCommandInfo) {
-		promptText = '/' + cmd.name;
-		await sendPrompt();
-	}
-
-	function applyPaletteSelection(cmd: SlashCommandInfo, executeImmediately = false) {
-		const takesArgs = cmd.usage.includes('[');
-		if (executeImmediately && !takesArgs) {
-			promptText = '/' + cmd.name;
-			paletteDismissed = true;
-			sendPrompt();
-		} else {
-			promptText = '/' + cmd.name + (takesArgs ? ' ' : '');
-			paletteDismissed = true;
-			// If we just inserted a command with a trailing space, trigger arg completions
-			if (takesArgs) {
-				scheduleCompletions(promptText, promptText.length, true);
-			}
-		}
-	}
-
-	function shouldFetchCompletions(text: string, cursorUtf16: number): boolean {
-		const before = text.slice(0, cursorUtf16);
-		// @file reference anywhere
-		if (/(?:^|\s)@[^\s]*$/.test(before)) {
-			return true;
-		}
-		// Slash command arguments
-		if (before.trimStart().startsWith('/') && /\s/.test(before.trimStart())) {
-			return true;
-		}
-		return false;
-	}
-
-	function scheduleCompletions(text: string, cursorUtf16?: number, immediate = false) {
-		if (completionTimer !== null) {
-			clearTimeout(completionTimer);
-			completionTimer = null;
-		}
-		const pos = cursorUtf16 ?? composerEl?.selectionStart ?? text.length;
-		const reqId = ++completionReqId;
-		if (streaming || !shouldFetchCompletions(text, pos)) {
-			completionCandidates = [];
-			completionSourceText = '';
-			completionSourceCursor = null;
-			return;
-		}
-		const cursorChars = Array.from(text.slice(0, pos)).length;
-		const doFetch = () => {
-			webApi
-				.getCompletions(text, cursorChars, activeSessionId ?? undefined)
-				.then((res) => {
-					if (reqId === completionReqId) {
-						completionCandidates = res.candidates;
-						completionSourceText = text;
-						completionSourceCursor = pos;
-						completionSelectedIndex = 0;
-					}
-				})
-				.catch(() => {
-					if (reqId === completionReqId) {
-						completionCandidates = [];
-					}
-				});
-		};
-		if (immediate) {
-			doFetch();
-		} else {
-			completionCandidates = [];
-			completionTimer = setTimeout(doFetch, 30);
-		}
-	}
-
-	function handleComposerCursorChange() {
-		const pos = composerEl?.selectionStart ?? promptText.length;
-		if (pos !== completionSourceCursor && (completionCandidates.length > 0 || completionTimer !== null)) {
-			scheduleCompletions(promptText, pos);
-		}
-	}
-
-	function applyCompletionCandidate(cand: CompletionCandidate) {
-		const currentCursor = composerEl?.selectionStart ?? promptText.length;
-		if (completionSourceText !== promptText || completionSourceCursor !== currentCursor) {
-			completionCandidates = [];
-			completionDismissed = true;
-			completionSourceText = '';
-			completionSourceCursor = null;
-			return;
-		}
-		const chars = Array.from(promptText);
-		const start = Math.min(Math.max(cand.replace_start, 0), chars.length);
-		const end = Math.min(Math.max(cand.replace_end, start), chars.length);
-		const nextText = chars.slice(0, start).join('') + cand.value + chars.slice(end).join('');
-		const nextCursorUtf16 = (chars.slice(0, start).join('') + cand.value).length;
-		promptText = nextText;
-		requestAnimationFrame(() => {
-			composerEl?.focus();
-			composerEl?.setSelectionRange(nextCursorUtf16, nextCursorUtf16);
-		});
-		if (cand.kind === 'directory' || cand.value.endsWith('/') || cand.value.endsWith(' ')) {
-			scheduleCompletions(nextText, nextCursorUtf16, true);
-		} else {
-			completionCandidates = [];
-			completionDismissed = true;
-		}
+		await handleComposerSend({ prompt: '/' + cmd.name, files: [], images: [] });
 	}
 
 	async function refreshGatewayStatus() {
@@ -511,25 +409,15 @@
 		}
 	}
 
-	async function sendPrompt(e?: Event) {
-		if (e) e.preventDefault();
-		const text = promptText.trim();
-		if (!text || streaming) return;
+	async function handleComposerSend(payload: { prompt: string; files: string[]; images: ImageAttachmentInput[] }) {
+		const text = payload.prompt.trim();
+		if ((!text && payload.files.length === 0 && payload.images.length === 0) || streaming) return;
 
 		if (!activeSessionId) {
 			await createNewSession();
 		}
 		const sid = activeSessionId!;
 
-		promptText = '';
-		completionCandidates = [];
-		completionReqId++;
-		if (completionTimer !== null) {
-			clearTimeout(completionTimer);
-			completionTimer = null;
-		}
-		completionSourceText = '';
-		completionSourceCursor = null;
 		streamError = '';
 		streaming = true;
 		streamingDelta = '';
@@ -539,6 +427,7 @@
 		phaseStartedAt = Date.now();
 		elapsedSeconds = 0;
 		activeToolRun = null;
+		activeToolEvents = [];
 
 		messages = [
 			...messages,
@@ -546,6 +435,8 @@
 				id: `local-${Date.now()}`,
 				role: 'user',
 				content: text,
+				attachments: payload.files,
+				image_names: payload.images.map((i) => i.name),
 				timestamp: new Date().toISOString()
 			}
 		];
@@ -587,7 +478,10 @@
 								session_id: sid,
 								tool_name: ev.tool_name,
 								preview: ev.preview,
-								reason: ev.reason
+								reason: ev.reason,
+								arguments: ev.arguments,
+								diff: ev.diff,
+								file_path: ev.file_path
 							}
 						];
 						activePhase = 'awaiting_approval';
@@ -606,8 +500,12 @@
 							arguments: ev.arguments,
 							output: ev.output,
 							is_error: ev.is_error,
+							exit_code: ev.exit_code,
+							diff: ev.diff,
+							file_path: ev.file_path,
 							timestamp: new Date().toISOString()
 						};
+						activeToolEvents = [...activeToolEvents, exec];
 						commandLogs = [...commandLogs, exec];
 						refreshGitDiff();
 						break;
@@ -686,9 +584,11 @@
 								id: `asst-${Date.now()}`,
 								role: 'assistant',
 								content: ev.final_response,
+								tool_events: [...activeToolEvents],
 								timestamp: new Date().toISOString()
 							}
 						];
+						activeToolEvents = [];
 						streamingDelta = '';
 						lastUsage = {
 							input: ev.input_tokens,
@@ -711,7 +611,7 @@
 						streamError = ev.message;
 						break;
 				}
-			});
+			}, { attachments: payload.files.map((path) => ({ path })), images: payload.images });
 		} catch (err) {
 			streamError = err instanceof Error ? err.message : 'Streaming failed';
 		} finally {
@@ -865,7 +765,7 @@
 		</aside>
 
 		<!-- Center Pane: Streaming Chat & Tool Approvals -->
-		<main class="flex-1 flex flex-col min-w-0">
+		<main class="flex-1 flex flex-col min-w-0 min-h-0">
 			<header class="px-6 py-3 border-b border-[var(--ghost-border)] flex items-center justify-between bg-[var(--surface-container-lowest)]">
 				<div class="flex items-center gap-3">
 					<h1 class="text-sm font-semibold text-[var(--on-surface)]">Interactive Agent</h1>
@@ -980,318 +880,211 @@
 				</div>
 			{/if}
 
-			<div class="flex-1 overflow-y-auto p-6 space-y-4">
-				{#if messages.length === 0 && !streaming}
-					<div class="h-full flex items-center justify-center">
-						<p class="text-sm text-[var(--on-surface-variant)]">
-							Ask HyperCode to inspect, edit, or test files in your local workspace.
-						</p>
-					</div>
-				{/if}
-
-				{#each messages as msg}
-					{#if msg.role === 'command'}
-						<div class="flex justify-start">
-							<div
-								class="max-w-2xl rounded-xl px-4 py-3 text-sm font-mono {msg.is_error
-									? 'bg-[var(--error-container)]/20 border border-[var(--error)]/40 text-[var(--error)]'
-									: 'bg-[var(--surface-container-lowest)] border border-[var(--primary)]/30 text-[var(--on-surface)]'}"
-							>
-								<div class="flex items-center gap-2 mb-1">
-									<Badge variant="info" label={msg.command ?? 'command'} />
-									{#if msg.is_error}
-										<Badge variant="error" label="error" />
-									{/if}
-								</div>
-								<div class="whitespace-pre-wrap break-words text-xs">{msg.content}</div>
-							</div>
-						</div>
-					{:else}
-						<div class="flex {msg.role === 'user' ? 'justify-end' : 'justify-start'}">
-							<div
-								class="max-w-2xl rounded-xl px-4 py-3 text-sm {msg.role === 'user'
-									? 'bg-[var(--primary)]/15 text-[var(--on-surface)]'
-									: 'bg-[var(--surface-container-lowest)] border border-[var(--ghost-border)] text-[var(--on-surface)]'}"
-							>
-								<p class="text-[10px] uppercase tracking-wider text-[var(--on-surface-variant)] mb-1">
-									{msg.role}
-								</p>
-								{#if msg.role === 'assistant'}
-									<RichMarkdown content={msg.content} {theme} />
-								{:else}
-									<div class="whitespace-pre-wrap break-words font-sans">{msg.content}</div>
-								{/if}
-							</div>
-						</div>
-					{/if}
-				{/each}
-
-				{#if streamingDelta}
-					<div class="flex justify-start">
-						<div class="max-w-2xl rounded-xl px-4 py-3 text-sm bg-[var(--surface-container-lowest)] border border-[var(--primary)]/40 text-[var(--on-surface)]">
-							<p class="text-[10px] uppercase tracking-wider text-[var(--primary)] mb-1">
-								assistant (streaming)
-							</p>
-							<RichMarkdown content={streamingDelta} streaming={true} {theme} />
-						</div>
-					</div>
-				{/if}
-
-				{#if streaming}
-					<div data-testid="live-activity-bar" class="flex items-center gap-2 px-4 py-2 text-xs text-[var(--on-surface-variant)] bg-[var(--surface-container-lowest)] border-t border-[var(--ghost-border)]">
-						<span class="relative flex h-1.5 w-1.5">
-							<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--primary)] opacity-75"></span>
-							<span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-[var(--primary)]"></span>
-						</span>
-						<span>{activePhaseLabel || 'Waiting for model...'}</span>
-						<span class="font-mono">{formatElapsed(elapsedSeconds)}</span>
-					</div>
-				{/if}
-
-				{#each pendingApprovals as req}
-					<Card variant="outlined" padding="sm" class="border-[var(--warning)]">
-						<div class="space-y-3">
-							<div class="flex items-center justify-between gap-2">
-								<div class="flex items-center gap-2">
-									<Badge variant="warning" label="Approval Required" />
-									<span class="font-mono text-xs font-semibold text-[var(--on-surface)]">
-										{req.tool_name}
-									</span>
-								</div>
-								<span class="text-xs text-[var(--on-surface-variant)]">{req.reason}</span>
-							</div>
-							<pre class="p-2.5 rounded-lg bg-[var(--surface-container-low)] text-xs font-mono text-[var(--on-surface)] overflow-x-auto whitespace-pre-wrap">{req.preview}</pre>
-							<div class="flex justify-end gap-2">
-								<Button
-									variant="secondary"
-									size="sm"
-									onclick={() => decideApproval(req.approval_id, false)}
-								>
-									Deny
-								</Button>
-								<Button
-									size="sm"
-									onclick={() => decideApproval(req.approval_id, true)}
-								>
-									Approve
-								</Button>
-							</div>
-						</div>
-					</Card>
-				{/each}
-
-				{#if streamError}
-					<div class="p-3 rounded-lg bg-[var(--error-container)]/30 text-xs text-[var(--error)]">
-						{streamError}
-					</div>
-				{/if}
-			</div>
-
-			<div class="relative">
-				{#if paletteOpen}
-					<div
-						role="listbox"
-						aria-label="Slash commands"
-						data-testid="slash-command-palette"
-						class="absolute bottom-full left-0 right-0 mb-2 bg-[var(--surface-container)] border border-[var(--ghost-border)] rounded-xl shadow-lg max-h-64 overflow-y-auto z-10"
-					>
-						{#each filteredCommands as cmd, i}
-							<button
-								type="button"
-								role="option"
-								aria-selected={i === paletteSelectedIndex}
-								onclick={() => applyPaletteSelection(cmd, true)}
-								class="w-full text-left px-4 py-3 text-sm cursor-pointer transition-colors {i === paletteSelectedIndex
-									? 'bg-[var(--primary)]/15 text-[var(--primary)]'
-									: 'text-[var(--on-surface)] hover:bg-[var(--surface-container-low)]'}"
-							>
-								<div class="flex items-center gap-2">
-									<span class="font-mono font-semibold">/{cmd.name}</span>
-									{#if cmd.aliases.length > 0}
-										<span class="text-xs text-[var(--on-surface-variant)]">({cmd.aliases.join(', ')})</span>
-									{/if}
-								</div>
-								<p class="text-xs text-[var(--on-surface-variant)] mt-0.5">{cmd.description}</p>
-								<p class="text-xs font-mono text-[var(--outline)] mt-0.5">{cmd.usage}</p>
-							</button>
-						{/each}
-					</div>
-				{/if}
-
-				{#if completionOpen}
-					<div
-						role="listbox"
-						aria-label="Completions"
-						data-testid="completion-popover"
-						class="absolute bottom-full left-0 right-0 mb-2 bg-[var(--surface-container)] border border-[var(--ghost-border)] rounded-xl shadow-lg max-h-64 overflow-y-auto z-10"
-					>
-						{#each completionCandidates as cand, i}
-							<button
-								type="button"
-								role="option"
-								aria-selected={i === completionSelectedIndex}
-								onclick={() => applyCompletionCandidate(cand)}
-								class="w-full text-left px-4 py-3 text-sm cursor-pointer transition-colors {i === completionSelectedIndex
-									? 'bg-[var(--primary)]/15 text-[var(--primary)]'
-									: 'text-[var(--on-surface)] hover:bg-[var(--surface-container-low)]'}"
-							>
-								<div class="flex items-center gap-2">
-									<span class="font-mono font-semibold">{cand.label}</span>
-									<span class="text-xs text-[var(--on-surface-variant)] bg-[var(--surface-container-low)] px-1.5 py-0.5 rounded">{cand.kind}</span>
-								</div>
-								{#if cand.description}
-									<p class="text-xs text-[var(--on-surface-variant)] mt-0.5">{cand.description}</p>
-								{/if}
-							</button>
-						{/each}
-					</div>
-				{/if}
-
-				<div class="px-4 pt-3 flex items-center gap-2" data-testid="mode-switcher">
-					<button
-						type="button"
-						data-testid="mode-btn-build"
-						class="px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer {activeUiMode === 'build'
-							? 'bg-[var(--primary)] text-white'
-							: 'bg-[var(--surface-container)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-container-high)]'}"
-						onclick={() => handleModeChange('build')}
-					>
-						Build
-					</button>
-					<button
-						type="button"
-						data-testid="mode-btn-plan"
-						class="px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer {activeUiMode === 'plan'
-							? 'bg-[var(--primary)] text-white'
-							: 'bg-[var(--surface-container)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-container-high)]'}"
-						onclick={() => handleModeChange('plan')}
-					>
-						Plan
-					</button>
-					<button
-						type="button"
-						data-testid="mode-btn-chat"
-						class="px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer {activeUiMode === 'chat'
-							? 'bg-[var(--primary)] text-white'
-							: 'bg-[var(--surface-container)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-container-high)]'}"
-						onclick={() => handleModeChange('chat')}
-					>
-						Chat
-					</button>
-					<span
-						data-testid="active-mode-badge"
-						class="text-xs text-[var(--on-surface-variant)] ml-2"
-					>
-						Mode: {activeUiMode}
-					</span>
-					<span class="text-xs text-[var(--outline)] ml-auto">
-						<kbd class="px-1 py-0.5 rounded bg-[var(--surface-container)] text-[10px] font-mono">Shift+Tab</kbd>
-						cycle
-					</span>
-				</div>
-				<form
-					onsubmit={sendPrompt}
-					class="p-4 border-t border-[var(--ghost-border)] bg-[var(--surface-container-lowest)] flex gap-2 items-end"
+			<div class="relative flex-1 min-h-0 flex flex-col">
+				<div
+					bind:this={transcriptEl}
+					data-testid="chat-transcript"
+					onscroll={handleTranscriptScroll}
+					class="flex-1 overflow-y-auto p-6 space-y-4"
 				>
-				<textarea
-					bind:this={composerEl}
-					bind:value={promptText}
-					rows="2"
-					placeholder="Describe a task for HyperCode..."
-					disabled={streaming}
-					onclick={() => handleComposerCursorChange()}
-					onkeyup={(e) => {
-						if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End' || e.key === 'PageUp' || e.key === 'PageDown' || ((!completionOpen && !paletteOpen) && (e.key === 'ArrowUp' || e.key === 'ArrowDown'))) {
-							handleComposerCursorChange();
-						}
-					}}
-					oninput={() => {
-						paletteDismissed = false;
-						paletteSelectedIndex = 0;
-						completionDismissed = false;
-						scheduleCompletions(promptText);
-					}}
-					onkeydown={(e) => {
-						if (paletteOpen) {
-							if (e.key === 'ArrowDown') {
-								e.preventDefault();
-								paletteSelectedIndex = (paletteSelectedIndex + 1) % filteredCommands.length;
-							} else if (e.key === 'ArrowUp') {
-								e.preventDefault();
-								paletteSelectedIndex = (paletteSelectedIndex - 1 + filteredCommands.length) % filteredCommands.length;
-							} else if (e.key === 'Tab') {
-								e.preventDefault();
-								applyPaletteSelection(filteredCommands[paletteSelectedIndex], false);
-							} else if (e.key === 'Escape') {
-								e.preventDefault();
-								paletteDismissed = true;
-							} else if (e.key === 'Enter' && !e.shiftKey) {
-								e.preventDefault();
-								const typed = promptText.trim().slice(1).toLowerCase();
-								const isExact = filteredCommands.some(
-									(c) => c.name === typed || c.aliases.includes(typed)
-								);
-								if (isExact) {
-									sendPrompt();
-								} else {
-									applyPaletteSelection(filteredCommands[paletteSelectedIndex], true);
-								}
-							}
-						} else if (completionOpen) {
-							if (e.key === 'ArrowDown') {
-								e.preventDefault();
-								completionSelectedIndex = (completionSelectedIndex + 1) % completionCandidates.length;
-							} else if (e.key === 'ArrowUp') {
-								e.preventDefault();
-								completionSelectedIndex = (completionSelectedIndex - 1 + completionCandidates.length) % completionCandidates.length;
-							} else if (e.key === 'Tab') {
-								e.preventDefault();
-								applyCompletionCandidate(completionCandidates[completionSelectedIndex]);
-							} else if (e.key === 'Escape') {
-								e.preventDefault();
-								completionDismissed = true;
-							} else if (e.key === 'Enter' && !e.shiftKey) {
-								e.preventDefault();
-								const cand = completionCandidates[completionSelectedIndex];
-								const chars = Array.from(promptText);
-								const currentToken = chars.slice(cand.replace_start, cand.replace_end).join('');
-								if (promptText.trimStart().startsWith('/') && currentToken === cand.value) {
-									completionCandidates = [];
-									sendPrompt();
-								} else {
-									applyCompletionCandidate(cand);
-								}
-							}
-						} else {
-							if (e.key === 'Tab' && e.shiftKey) {
-								e.preventDefault();
-								if (!streaming) {
-									const modes: AgentUiMode[] = ['build', 'plan', 'chat'];
-									const idx = modes.indexOf(activeUiMode);
-									const next = modes[(idx + 1) % 3];
-									handleModeChange(next);
-								}
-							} else if (e.key === 'Tab' && !e.shiftKey && !commandPaletteOpen && promptText.trim() === '' && !streaming) {
-								e.preventDefault();
-								const modes: AgentUiMode[] = ['build', 'plan', 'chat'];
-								const idx = modes.indexOf(activeUiMode);
-								const next = modes[(idx + 1) % 3];
-								handleModeChange(next);
-							} else if (e.key === 'Enter' && !e.shiftKey) {
-								e.preventDefault();
-								sendPrompt();
-							}
-						}
-					}}
-					class="flex-1 px-4 py-2.5 bg-[var(--surface-container-low)] text-[var(--on-surface)] placeholder:text-[var(--outline)] rounded-lg border-b-2 border-b-[var(--outline-variant)] focus:border-b-[var(--primary)] outline-none text-sm resize-none"
-				></textarea>
-					{#if streaming}
-						<Button variant="secondary" onclick={cancelTurn}>Cancel</Button>
-					{:else}
-						<Button type="submit" disabled={!promptText.trim()}>Send</Button>
+					{#if messages.length === 0 && !streaming}
+						<div class="h-full flex items-center justify-center">
+							<p class="text-sm text-[var(--on-surface-variant)]">
+								Ask HyperCode to inspect, edit, or test files in your local workspace.
+							</p>
+						</div>
 					{/if}
-				</form>
+
+					{#each messages as msg}
+						{#if msg.role === 'command'}
+							<div class="flex justify-start">
+								<div
+									class="max-w-2xl rounded-xl px-4 py-3 text-sm font-mono {msg.is_error
+										? 'bg-[var(--error-container)]/20 border border-[var(--error)]/40 text-[var(--error)]'
+										: 'bg-[var(--surface-container-lowest)] border border-[var(--primary)]/30 text-[var(--on-surface)]'}"
+								>
+									<div class="flex items-center gap-2 mb-1">
+										<Badge variant="info" label={msg.command ?? 'command'} />
+										{#if msg.is_error}
+											<Badge variant="error" label="error" />
+										{/if}
+									</div>
+									<div class="whitespace-pre-wrap break-words text-xs">{msg.content}</div>
+								</div>
+							</div>
+						{:else}
+							<div class="flex {msg.role === 'user' ? 'justify-end' : 'justify-start'}">
+								<div
+									class="max-w-2xl rounded-xl px-4 py-3 text-sm {msg.role === 'user'
+										? 'bg-[var(--primary)]/15 text-[var(--on-surface)]'
+										: 'bg-[var(--surface-container-lowest)] border border-[var(--ghost-border)] text-[var(--on-surface)]'}"
+								>
+									<p class="text-[10px] uppercase tracking-wider text-[var(--on-surface-variant)] mb-1">
+										{msg.role}
+									</p>
+									{#if msg.role === 'user' && (msg.attachments?.length || msg.image_names?.length)}
+										<div class="flex flex-wrap gap-1.5 mb-2">
+											{#each msg.attachments ?? [] as path}
+												<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--surface-container)] text-[10px] font-mono text-[var(--on-surface-variant)]">
+													<span class="material-symbols-outlined" style="font-size: 12px">attach_file</span>
+													<span class="truncate max-w-[120px]">{path}</span>
+												</span>
+											{/each}
+											{#each msg.image_names ?? [] as name}
+												<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--surface-container)] text-[10px] font-mono text-[var(--on-surface-variant)]">
+													<span class="material-symbols-outlined" style="font-size: 12px">image</span>
+													<span class="truncate max-w-[120px]">{name}</span>
+												</span>
+											{/each}
+										</div>
+									{/if}
+									{#if msg.role === 'assistant' && msg.tool_events?.length}
+										<div class="space-y-2 mb-2">
+											{#each msg.tool_events as ev}
+												<ToolCallCard
+													toolName={ev.tool_name}
+													argumentsJson={ev.arguments}
+													output={ev.output}
+													isError={ev.is_error}
+													exitCode={ev.exit_code}
+													diff={ev.diff}
+													filePath={ev.file_path}
+												/>
+											{/each}
+										</div>
+									{/if}
+									{#if msg.role === 'assistant'}
+										<RichMarkdown content={msg.content} {theme} />
+									{:else}
+										<div class="whitespace-pre-wrap break-words font-sans">{msg.content}</div>
+									{/if}
+								</div>
+							</div>
+						{/if}
+					{/each}
+
+					{#if activeToolEvents.length > 0}
+						<div class="space-y-2 max-w-2xl">
+							{#each activeToolEvents as ev}
+								<ToolCallCard
+									toolName={ev.tool_name}
+									argumentsJson={ev.arguments}
+									output={ev.output}
+									isError={ev.is_error}
+									exitCode={ev.exit_code}
+									diff={ev.diff}
+									filePath={ev.file_path}
+								/>
+							{/each}
+						</div>
+					{/if}
+
+					{#if streamingDelta}
+						<div class="flex justify-start">
+							<div class="max-w-2xl rounded-xl px-4 py-3 text-sm bg-[var(--surface-container-lowest)] border border-[var(--primary)]/40 text-[var(--on-surface)]">
+								<p class="text-[10px] uppercase tracking-wider text-[var(--primary)] mb-1">
+									assistant (streaming)
+								</p>
+								<RichMarkdown content={streamingDelta} streaming={true} {theme} />
+							</div>
+						</div>
+					{/if}
+
+					{#if streaming}
+						<div data-testid="live-activity-bar" class="flex items-center gap-2 px-4 py-2 text-xs text-[var(--on-surface-variant)] bg-[var(--surface-container-lowest)] border-t border-[var(--ghost-border)]">
+							<span class="relative flex h-1.5 w-1.5">
+								<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--primary)] opacity-75"></span>
+								<span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-[var(--primary)]"></span>
+							</span>
+							<span>{activePhaseLabel || 'Waiting for model...'}</span>
+							<span class="font-mono">{formatElapsed(elapsedSeconds)}</span>
+						</div>
+					{/if}
+
+					{#each pendingApprovals as req}
+						<ToolCallCard
+							toolName={req.tool_name}
+							argumentsJson={req.arguments ?? ''}
+							diff={req.diff}
+							filePath={req.file_path}
+							approval={{ approval_id: req.approval_id, reason: req.reason, preview: req.preview }}
+							onApprove={(id) => decideApproval(id, true)}
+							onDeny={(id) => decideApproval(id, false)}
+						/>
+					{/each}
+
+					{#if streamError}
+						<div class="p-3 rounded-lg bg-[var(--error-container)]/30 text-xs text-[var(--error)]">
+							{streamError}
+						</div>
+					{/if}
+				</div>
+
+				{#if showJumpToLatest}
+					<button
+						type="button"
+						data-testid="jump-to-latest"
+						onclick={jumpToLatest}
+						class="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full bg-[var(--primary)] text-white text-xs font-medium shadow-lg hover:opacity-90 transition-opacity cursor-pointer flex items-center gap-1.5"
+					>
+						<span>Jump to latest ↓</span>
+					</button>
+				{/if}
 			</div>
+
+			<div class="px-4 pt-3 flex items-center gap-2" data-testid="mode-switcher">
+				<button
+					type="button"
+					data-testid="mode-btn-build"
+					class="px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer {activeUiMode === 'build'
+						? 'bg-[var(--primary)] text-white'
+						: 'bg-[var(--surface-container)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-container-high)]'}"
+					onclick={() => handleModeChange('build')}
+				>
+					Build
+				</button>
+				<button
+					type="button"
+					data-testid="mode-btn-plan"
+					class="px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer {activeUiMode === 'plan'
+						? 'bg-[var(--primary)] text-white'
+						: 'bg-[var(--surface-container)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-container-high)]'}"
+					onclick={() => handleModeChange('plan')}
+				>
+					Plan
+				</button>
+				<button
+					type="button"
+					data-testid="mode-btn-chat"
+					class="px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer {activeUiMode === 'chat'
+						? 'bg-[var(--primary)] text-white'
+						: 'bg-[var(--surface-container)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-container-high)]'}"
+					onclick={() => handleModeChange('chat')}
+				>
+					Chat
+				</button>
+				<span
+					data-testid="active-mode-badge"
+					class="text-xs text-[var(--on-surface-variant)] ml-2"
+				>
+					Mode: {activeUiMode}
+				</span>
+				<span class="text-xs text-[var(--outline)] ml-auto">
+					<kbd class="px-1 py-0.5 rounded bg-[var(--surface-container)] text-[10px] font-mono">Shift+Tab</kbd>
+					cycle
+				</span>
+			</div>
+
+			<Composer
+				{streaming}
+				{slashCommands}
+				{activeSessionId}
+				{activeUiMode}
+				{commandPaletteOpen}
+				onModeChange={handleModeChange}
+				onSend={handleComposerSend}
+				onCancel={cancelTurn}
+			/>
 		</main>
 
 		<!-- Right Inspector Drawer: Live Diffs, Command Output, Subagents -->
@@ -1451,20 +1244,15 @@
 						</p>
 					{:else}
 						{#each commandLogs as log}
-							<Card variant="outlined" padding="sm">
-								<div class="space-y-1.5">
-									<div class="flex items-center justify-between gap-2">
-										<span class="font-mono text-xs font-semibold text-[var(--on-surface)]">
-											{log.tool_name}
-										</span>
-										<Badge
-											variant={log.is_error ? 'error' : 'success'}
-											label={log.is_error ? 'error' : 'ok'}
-										/>
-									</div>
-									<pre class="text-[11px] font-mono text-[var(--on-surface-variant)] bg-[var(--surface-container-low)] p-2 rounded overflow-x-auto whitespace-pre-wrap">{log.output}</pre>
-								</div>
-							</Card>
+							<ToolCallCard
+								toolName={log.tool_name}
+								argumentsJson={log.arguments}
+								output={log.output}
+								isError={log.is_error}
+								exitCode={log.exit_code}
+								diff={log.diff}
+								filePath={log.file_path}
+							/>
 						{/each}
 					{/if}
 				{:else if rightTab === 'subagents'}
