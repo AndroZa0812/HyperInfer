@@ -64,6 +64,7 @@
 	let completionReqId = 0;
 	let completionTimer: ReturnType<typeof setTimeout> | null = null;
 	let completionSourceText = '';
+	let completionSourceCursor: number | null = null;
 	let composerEl = $state<HTMLTextAreaElement | null>(null);
 
 	// Live session settings (updated by /model, /approval, /compact commands)
@@ -343,12 +344,14 @@
 			completionTimer = null;
 		}
 		const pos = cursorUtf16 ?? composerEl?.selectionStart ?? text.length;
+		const reqId = ++completionReqId;
 		if (streaming || !shouldFetchCompletions(text, pos)) {
 			completionCandidates = [];
+			completionSourceText = '';
+			completionSourceCursor = null;
 			return;
 		}
 		const cursorChars = Array.from(text.slice(0, pos)).length;
-		const reqId = ++completionReqId;
 		const doFetch = () => {
 			webApi
 				.getCompletions(text, cursorChars, activeSessionId ?? undefined)
@@ -356,6 +359,7 @@
 					if (reqId === completionReqId) {
 						completionCandidates = res.candidates;
 						completionSourceText = text;
+						completionSourceCursor = pos;
 						completionSelectedIndex = 0;
 					}
 				})
@@ -373,8 +377,20 @@
 		}
 	}
 
+	function handleComposerCursorChange() {
+		const pos = composerEl?.selectionStart ?? promptText.length;
+		if (pos !== completionSourceCursor && (completionCandidates.length > 0 || completionTimer !== null)) {
+			scheduleCompletions(promptText, pos);
+		}
+	}
+
 	function applyCompletionCandidate(cand: CompletionCandidate) {
-		if (completionSourceText !== promptText) {
+		const currentCursor = composerEl?.selectionStart ?? promptText.length;
+		if (completionSourceText !== promptText || completionSourceCursor !== currentCursor) {
+			completionCandidates = [];
+			completionDismissed = true;
+			completionSourceText = '';
+			completionSourceCursor = null;
 			return;
 		}
 		const chars = Array.from(promptText);
@@ -415,6 +431,13 @@
 
 		promptText = '';
 		completionCandidates = [];
+		completionReqId++;
+		if (completionTimer !== null) {
+			clearTimeout(completionTimer);
+			completionTimer = null;
+		}
+		completionSourceText = '';
+		completionSourceCursor = null;
 		streamError = '';
 		streaming = true;
 		streamingDelta = '';
@@ -952,6 +975,12 @@
 					rows="2"
 					placeholder="Describe a task for HyperCode..."
 					disabled={streaming}
+					onclick={() => handleComposerCursorChange()}
+					onkeyup={(e) => {
+						if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End' || e.key === 'PageUp' || e.key === 'PageDown' || ((!completionOpen && !paletteOpen) && (e.key === 'ArrowUp' || e.key === 'ArrowDown'))) {
+							handleComposerCursorChange();
+						}
+					}}
 					oninput={() => {
 						paletteDismissed = false;
 						paletteSelectedIndex = 0;
