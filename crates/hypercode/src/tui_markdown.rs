@@ -1,46 +1,17 @@
 //! Clean terminal Markdown rendering with Mermaid diagram indicators and LaTeX math.
 
-const LATEX_TOKENS: &[(&str, &str)] = &[
-    ("\\alpha", "α"),
-    ("\\beta", "β"),
-    ("\\gamma", "γ"),
-    ("\\delta", "δ"),
-    ("\\theta", "θ"),
-    ("\\lambda", "λ"),
-    ("\\pi", "π"),
-    ("\\sigma", "σ"),
-    ("\\omega", "ω"),
-    ("\\sum", "∑"),
-    ("\\prod", "∏"),
-    ("\\int", "∫"),
-    ("\\sqrt", "√"),
-    ("\\infty", "∞"),
-    ("\\pm", "±"),
-    ("\\times", "×"),
-    ("\\div", "÷"),
-    ("\\cdot", "·"),
-    ("\\leq", "≤"),
-    ("\\le", "≤"),
-    ("\\geq", "≥"),
-    ("\\ge", "≥"),
-    ("\\neq", "≠"),
-    ("\\ne", "≠"),
-    ("\\approx", "≈"),
-    ("\\rightarrow", "→"),
-    ("\\to", "→"),
-    ("\\leftarrow", "←"),
-    ("\\Rightarrow", "⇒"),
-    ("^2", "²"),
-    ("^3", "³"),
-    ("^n", "ⁿ"),
-];
-
 pub fn format_latex_for_terminal(expr: &str) -> String {
-    let mut result = expr.to_string();
-    for (token, replacement) in LATEX_TOKENS {
-        result = result.replace(token, replacement);
+    unicodeit::replace(expr).trim().to_string()
+}
+
+pub fn render_display_math_for_terminal(expr: &str) -> String {
+    if expr.trim().is_empty() {
+        return String::new();
     }
-    result.trim().to_string()
+    match std::panic::catch_unwind(|| term_maths::render(expr).to_string()) {
+        Ok(rendered) if !rendered.trim().is_empty() => rendered.trim_end_matches('\n').to_string(),
+        _ => format_latex_for_terminal(expr),
+    }
 }
 
 pub fn format_inline_markdown(line: &str) -> String {
@@ -82,7 +53,14 @@ pub fn format_inline_markdown(line: &str) -> String {
         if chars[i] == '$' && i + 1 < len && !chars[i + 1].is_whitespace() {
             if let Some(e) = chars[i + 1..].iter().position(|&c| c == '$') {
                 let expr: String = chars[i + 1..i + 1 + e].iter().collect();
-                if !expr.is_empty() && !expr.ends_with(' ') {
+                if !(expr.is_empty()
+                    || expr.ends_with(' ')
+                    || (chars[i + 1].is_ascii_digit()
+                        && !expr.contains('\\')
+                        && !expr.contains('^')
+                        && !expr.contains('_')
+                        && !expr.contains('=')))
+                {
                     result.push_str("\x1b[36m");
                     result.push_str(&format_latex_for_terminal(&expr));
                     result.push_str("\x1b[0m");
@@ -129,17 +107,31 @@ pub fn render_markdown_for_terminal(markdown: &str, width: u16) -> String {
             }
             if lang.eq_ignore_ascii_case("mermaid") {
                 let kind = detect_mermaid_kind(&code_lines);
-                output.push_str(&format!(
-                    "\x1b[1;35m┌─ ◈ Mermaid Diagram ({}) ──\x1b[0m\n",
-                    kind
-                ));
-                for cl in code_lines.iter().take(8) {
-                    output.push_str(&format!("\x1b[35m│\x1b[0m  {}\n", cl.trim()));
+                let source = code_lines.join("\n");
+                match mermaid_text::render_with_width(&source, Some(width.max(40) as usize)) {
+                    Ok(diagram) if !diagram.trim().is_empty() => {
+                        output.push_str(&format!("\x1b[1;35m┌─ ◈ Mermaid ({}) ──\x1b[0m\n", kind));
+                        for dl in diagram.lines() {
+                            output.push_str(&format!("\x1b[35m│\x1b[0m  {}\n", dl));
+                        }
+                        output.push_str("\x1b[90m└────────\x1b[0m\n");
+                    }
+                    _ => {
+                        output.push_str(&format!(
+                            "\x1b[1;35m┌─ ◈ Mermaid Diagram ({}) ──\x1b[0m\n",
+                            kind
+                        ));
+                        for cl in code_lines.iter().take(8) {
+                            output.push_str(&format!("\x1b[35m│\x1b[0m  {}\n", cl.trim()));
+                        }
+                        if code_lines.len() > 8 {
+                            output.push_str("\x1b[35m│\x1b[0m  ...\n");
+                        }
+                        output.push_str(
+                            "\x1b[90m└─ (Interactive SVG diagram available in WebUI)\x1b[0m\n",
+                        );
+                    }
                 }
-                if code_lines.len() > 8 {
-                    output.push_str("\x1b[35m│\x1b[0m  ...\n");
-                }
-                output.push_str("\x1b[90m└─ (Interactive SVG diagram available in WebUI)\x1b[0m\n");
             } else {
                 let badge = if lang.is_empty() { "text" } else { lang };
                 output.push_str(&format!("\x1b[1;36m┌─ {} ──\x1b[0m\n", badge));
@@ -170,11 +162,14 @@ pub fn render_markdown_for_terminal(markdown: &str, width: u16) -> String {
                 }
                 expr_lines.join("\n").trim().to_string()
             };
-            output.push_str(&format!(
-                "\x1b[36m  ⟨math⟩ \x1b[1m{}\x1b[0m\n",
-                format_latex_for_terminal(&expr)
-            ));
-            i += 1;
+            let rendered = render_display_math_for_terminal(&expr);
+            for line in rendered.lines() {
+                output.push_str(&format!("\x1b[36m  {}\x1b[0m\n", line));
+            }
+            // Only advance for single-line case; multi-line already advanced past closing $$
+            if trimmed.ends_with("$$") && trimmed.len() > 4 {
+                i += 1;
+            }
             continue;
         }
         if trimmed.starts_with('|')
@@ -320,12 +315,75 @@ mod tests {
     fn test_format_latex_for_terminal() {
         assert_eq!(format_latex_for_terminal("\\alpha + \\beta"), "α + β");
         assert_eq!(format_latex_for_terminal("x^2 + y^2"), "x² + y²");
+        // unicodeit converts subscripts to Unicode subscript characters
         assert_eq!(
             format_latex_for_terminal("\\sum_{i=1}^{\\infty}"),
-            "∑_{i=1}^{∞}"
+            "∑ᵢ₌₁^{∞}"
         );
         assert_eq!(format_latex_for_terminal("a \\leq b"), "a ≤ b");
         assert_eq!(format_latex_for_terminal("f: A \\rightarrow B"), "f: A → B");
+    }
+
+    #[test]
+    fn test_render_display_math_for_terminal() {
+        // term-maths renders fractions as multi-line 2D Unicode
+        let rendered = render_display_math_for_terminal("\\frac{a}{b}");
+        assert!(!rendered.is_empty());
+        assert!(rendered.contains('a'));
+        assert!(rendered.contains('b'));
+        // Should contain a horizontal line (fraction bar)
+        assert!(rendered.contains('─') || rendered.contains('-'));
+        // Must be multi-line 2D output
+        assert!(rendered.lines().count() >= 2);
+
+        // Sum with limits
+        let rendered = render_display_math_for_terminal("\\sum_{i=1}^{n} i");
+        assert!(!rendered.is_empty());
+        assert!(rendered.contains('∑'));
+
+        // Fallback on incomplete LaTeX
+        let rendered = render_display_math_for_terminal("\\frac{a}{");
+        assert!(!rendered.is_empty());
+        // Should fall back to unicodeit output
+        assert!(rendered.contains("a"));
+    }
+
+    #[test]
+    fn test_inline_latex_with_currency_protection() {
+        // Inline LaTeX should work
+        let rendered = format_inline_markdown("Energy: $E = mc^2$");
+        assert!(rendered.contains("E = mc²"));
+
+        // Greek letters
+        let rendered = format_inline_markdown("$\\alpha + \\beta \\leq \\gamma$");
+        assert!(rendered.contains("α + β ≤ γ"));
+
+        // Currency should NOT be treated as math
+        let rendered = format_inline_markdown("Price: $100");
+        assert!(rendered.contains("$100"));
+
+        let rendered = format_inline_markdown("Cost: $50");
+        assert!(rendered.contains("$50"));
+
+        // Multiple prices on same line
+        let rendered = format_inline_markdown("Price: $100 and $50");
+        assert!(rendered.contains("$100"));
+        assert!(rendered.contains("$50"));
+
+        // Price range
+        let rendered = format_inline_markdown("Range: $100-$50");
+        assert!(rendered.contains("$100"));
+        assert!(rendered.contains("$50"));
+
+        // But math with digits should still work
+        let rendered = format_inline_markdown("$2x^2 = 8$");
+        assert!(rendered.contains("2x² = 8"));
+
+        let rendered = format_inline_markdown("$1 + 2 = 3$");
+        assert!(rendered.contains("1 + 2 = 3"));
+
+        let rendered = format_inline_markdown("$2\\pi$");
+        assert!(rendered.contains("2π"));
     }
 
     #[test]
@@ -349,12 +407,63 @@ mod tests {
         let rendered = render_markdown_for_terminal(md, 80);
         assert!(rendered.contains("\x1b[1;36m┌─ python ──\x1b[0m"));
         assert!(rendered.contains("\x1b[90m│\x1b[0m # comment"));
-        assert!(rendered.contains("\x1b[1;35m┌─ ◈ Mermaid Diagram (flowchart) ──\x1b[0m"));
-        assert!(rendered.contains("Interactive SVG diagram available in WebUI"));
+        // Mermaid should now render as actual diagram
+        assert!(rendered.contains("\x1b[1;35m┌─ ◈ Mermaid (flowchart) ──\x1b[0m"));
+        assert!(rendered.contains("A"));
+        assert!(rendered.contains("B"));
         assert!(rendered.contains("├───┼───┤"));
         assert!(rendered.contains("\x1b[1mA\x1b[0m"));
         assert!(rendered.contains("│ 1 │ 2 │"));
-        assert!(rendered.contains("\x1b[36m  ⟨math⟩ \x1b[1mE = mc²\x1b[0m"));
+        // Display math should render via term-maths
+        assert!(rendered.contains("E = mc²"));
+    }
+
+    #[test]
+    fn test_mermaid_rendering() {
+        let md = "```mermaid\nflowchart LR\n A[Start] --> B[End]\n```";
+        let rendered = render_markdown_for_terminal(md, 80);
+        // Should render as actual diagram with box-drawing characters
+        assert!(rendered.contains("\x1b[1;35m┌─ ◈ Mermaid (flowchart) ──\x1b[0m"));
+        assert!(rendered.contains("Start"));
+        assert!(rendered.contains("End"));
+        // Check for box/arrow characters inside the diagram body (not just outer border)
+        // Strip the │ prefix from each line and check inner content
+        let inner_lines: Vec<&str> = rendered
+            .lines()
+            .filter(|l| l.contains("│"))
+            .map(|l| l.split("│").nth(1).unwrap_or(""))
+            .collect();
+        let inner = inner_lines.join("\n");
+        let has_inner_box_chars = inner.contains('┌')
+            || inner.contains('┐')
+            || inner.contains('└')
+            || inner.contains('┘')
+            || inner.contains('▶')
+            || inner.contains('→')
+            || inner.contains('>')
+            || inner.contains('─');
+        assert!(
+            has_inner_box_chars,
+            "Diagram body should contain box/arrow characters"
+        );
+    }
+
+    #[test]
+    fn test_mermaid_fallback_on_invalid() {
+        let md = "```mermaid\nnot valid mermaid syntax at all\n```";
+        let rendered = render_markdown_for_terminal(md, 80);
+        // Should fall back to showing raw source
+        assert!(rendered.contains("\x1b[1;35m┌─ ◈ Mermaid Diagram (diagram) ──\x1b[0m"));
+        assert!(rendered.contains("not valid mermaid syntax at all"));
+    }
+
+    #[test]
+    fn test_display_math_multiline_no_skip() {
+        // Test actual multi-line display math block (not single-line $$...$$)
+        let md = "$$\n\\frac{a}{b}\n$$\nThis line should appear\n$$x^2$$";
+        let rendered = render_markdown_for_terminal(md, 80);
+        assert!(rendered.contains("This line should appear"));
+        assert!(rendered.contains("x²"));
     }
 
     #[test]

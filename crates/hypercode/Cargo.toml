@@ -31,6 +31,9 @@ tokio = { version = "1.52", features = ["full"] }
 tokio-util = "0.7"
 toml = "0.8"
 tracing = "0.1"
+mermaid-text = "0.58.0"
+term-maths = { version = "1.0.0", default-features = false, features = ["pulldown-latex"] }
+unicodeit = "0.2.2"
 url = "2"
 uuid = { version = "1.23", features = ["v4", "serde"] }
 
