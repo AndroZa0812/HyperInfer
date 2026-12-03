@@ -83,6 +83,18 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
         description: "Manage MCP servers and deferred tool discovery",
         usage: "/mcp [list|add|remove|load|unload|status|reload|enable|disable|tools|inspect|catalog-mode]",
     },
+    SlashCommandSpec {
+        name: "resume",
+        aliases: &[],
+        description: "List or resume a saved session",
+        usage: "/resume [id|prefix|latest]",
+    },
+    SlashCommandSpec {
+        name: "init",
+        aliases: &[],
+        description: "Inspect workspace and generate/update AGENTS.md",
+        usage: "/init [--force]",
+    },
 ];
 
 /// Parsed REPL slash command.
@@ -108,6 +120,12 @@ pub enum ReplCommand {
     },
     Config(ConfigCommand),
     Mcp(crate::mcp::McpSubcommand),
+    Resume {
+        target: Option<String>,
+    },
+    Init {
+        force: bool,
+    },
 }
 
 /// Parse a user input line if it starts with `/`.
@@ -235,6 +253,14 @@ impl ReplCommand {
                 Ok(sub) => ReplCommand::Mcp(sub),
                 Err(e) => return Some(Err(e)),
             },
+            "resume" => {
+                let target = args.map(|s| s.to_string());
+                ReplCommand::Resume { target }
+            }
+            "init" => {
+                let force = args == Some("--force");
+                ReplCommand::Init { force }
+            }
             _ => return Some(Err(format!("Unknown command: /{}", cmd_name))),
         };
 
@@ -443,6 +469,95 @@ pub async fn execute_repl_command(
         ReplCommand::Mcp(sub) => {
             let result = crate::mcp::execute_mcp_subcommand(agent, sub).await;
             (result, false)
+        }
+        ReplCommand::Resume { target } => {
+            let store = agent.session_store().cloned().map(Ok).unwrap_or_else(|| {
+                crate::session::SessionStore::open_default().map(std::sync::Arc::new)
+            });
+            let store = match store {
+                Ok(s) => s,
+                Err(e) => return (format!("Failed to open session store: {}", e), false),
+            };
+            let ws = agent.workspace_root().to_string_lossy().to_string();
+
+            if target.is_none() {
+                let sessions = match store.list_sessions(Some(&ws), Some(15)) {
+                    Ok(s) if !s.is_empty() => s,
+                    _ => match store.list_sessions(None, Some(15)) {
+                        Ok(s) => s,
+                        Err(e) => return (format!("Failed to list sessions: {}", e), false),
+                    },
+                };
+                if sessions.is_empty() {
+                    return ("No saved sessions found.".to_string(), false);
+                }
+                let mut msg = "Recent sessions:\n".to_string();
+                for s in &sessions {
+                    let id_prefix = &s.id[..8.min(s.id.len())];
+                    let status = s.status.as_str();
+                    msg.push_str(&format!(
+                        "  {} | {} | {} | {} msgs | {}\n",
+                        id_prefix,
+                        s.updated_at.format("%Y-%m-%d %H:%M"),
+                        status,
+                        s.message_count,
+                        s.prompt_preview
+                    ));
+                }
+                msg.push_str("Use /resume <id> to resume a session.");
+                return (msg, false);
+            }
+
+            let target = target.unwrap();
+            let session = match store.find_by_prefix(&target, Some(&ws)) {
+                Ok(Some(s)) => s,
+                Ok(None) => match store.find_by_prefix(&target, None) {
+                    Ok(Some(s)) => s,
+                    Ok(None) => return (format!("No session found matching '{}'", target), false),
+                    Err(e) => return (format!("Failed to find session: {}", e), false),
+                },
+                Err(e) => return (format!("Failed to find session: {}", e), false),
+            };
+
+            match agent.resume_from_store(&store, &session.id) {
+                Ok(step) => {
+                    agent.set_session_store(Some(store), Some(session.id.clone()));
+                    let id_prefix = &session.id[..8.min(session.id.len())];
+                    (
+                        format!(
+                            "Resumed session {} (step {}, {} messages)",
+                            id_prefix,
+                            step,
+                            agent.history().len()
+                        ),
+                        false,
+                    )
+                }
+                Err(e) => (format!("Failed to resume session: {}", e), false),
+            }
+        }
+        ReplCommand::Init { force } => {
+            let msg =
+                match crate::init::generate_project_instructions(agent.workspace_root(), force) {
+                    Ok(result) => {
+                        let status = if result.created { "created" } else { "updated" };
+                        let stacks = if result.detected_stacks.is_empty() {
+                            "none".to_string()
+                        } else {
+                            result.detected_stacks.join(", ")
+                        };
+                        let cmds = result.commands.join("; ");
+                        format!(
+                            "AGENTS.md {} at {}\nStacks: {}\nCommands: {}",
+                            status,
+                            result.path.display(),
+                            stacks,
+                            cmds
+                        )
+                    }
+                    Err(e) => format!("Failed to generate AGENTS.md: {}", e),
+                };
+            (msg, false)
         }
     }
 }
@@ -734,5 +849,49 @@ mod tests {
 
         let results = filter_commands("approval");
         assert!(results.iter().any(|s| s.name == "approval"));
+    }
+
+    #[test]
+    fn test_parse_resume() {
+        assert!(matches!(
+            parse_repl_command("/resume").unwrap().unwrap(),
+            ReplCommand::Resume { target: None }
+        ));
+    }
+
+    #[test]
+    fn test_parse_resume_latest() {
+        assert!(matches!(
+            parse_repl_command("/resume latest").unwrap().unwrap(),
+            ReplCommand::Resume {
+                target: Some(t)
+            } if t == "latest"
+        ));
+    }
+
+    #[test]
+    fn test_parse_resume_id() {
+        assert!(matches!(
+            parse_repl_command("/resume abc123").unwrap().unwrap(),
+            ReplCommand::Resume {
+                target: Some(t)
+            } if t == "abc123"
+        ));
+    }
+
+    #[test]
+    fn test_parse_init() {
+        assert!(matches!(
+            parse_repl_command("/init").unwrap().unwrap(),
+            ReplCommand::Init { force: false }
+        ));
+    }
+
+    #[test]
+    fn test_parse_init_force() {
+        assert!(matches!(
+            parse_repl_command("/init --force").unwrap().unwrap(),
+            ReplCommand::Init { force: true }
+        ));
     }
 }

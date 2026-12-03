@@ -15,6 +15,7 @@ import type {
 	McpServerView,
 	McpToolInfo,
 	McpToolsResponse,
+	OnboardingProbeResponse,
 	RedactedConfigView,
 	ScopedDiffResponse,
 	SetModeResponse,
@@ -165,6 +166,8 @@ export const webApi = {
 		const qs = params.toString();
 		return fetchJson<FilesListResponse>(qs ? `/api/files?${qs}` : '/api/files');
 	},
+
+	probeOnboarding: () => fetchJson<OnboardingProbeResponse>('/api/onboarding/probe'),
 
 	async streamMessage(
 		sessionId: string,

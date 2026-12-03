@@ -37,6 +37,7 @@ unicodeit = "0.2.2"
 url = "2"
 uuid = { version = "1.23", features = ["v4", "serde"] }
 subtle = "2.5"
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = "3"

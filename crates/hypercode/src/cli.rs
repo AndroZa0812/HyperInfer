@@ -64,6 +64,7 @@ pub struct CliOptions {
     pub models_provider: Option<String>,
     pub models_search: Option<String>,
     pub login_command: Option<LoginCommand>,
+    pub resume: Option<String>,
 }
 
 impl Default for CliOptions {
@@ -96,6 +97,7 @@ impl Default for CliOptions {
             models_provider: None,
             models_search: None,
             login_command: None,
+            resume: None,
         }
     }
 }
@@ -108,7 +110,7 @@ impl CliOptions {
         S: Into<String>,
     {
         let mut opts = Self::default();
-        let mut iter = args.into_iter().map(Into::into);
+        let mut iter = args.into_iter().map(Into::into).peekable();
 
         while let Some(arg) = iter.next() {
             match arg.as_str() {
@@ -229,6 +231,13 @@ impl CliOptions {
                 }
                 "--use-rtk" => {
                     opts.use_rtk = true;
+                }
+                "--resume" => {
+                    if iter.peek().is_some_and(|next| !next.starts_with('-')) {
+                        opts.resume = Some(iter.next().unwrap().to_string());
+                    } else {
+                        opts.resume = Some("latest".to_string());
+                    }
                 }
                 other if other.starts_with('-') => {
                     return Err(format!("Unknown flag: '{}'. Use --help for usage.", other));
@@ -369,6 +378,7 @@ OPTIONS:
         --a2a-token <TOKEN>    Bearer token for A2A auth (or set HYPERCODE_A2A_TOKEN)
         --a2a-stdio              Start an A2A JSON-RPC 2.0 server over stdin/stdout
         --use-rtk                Wrap bash commands with rtk (requires rtk on PATH)
+        --resume [id]            Resume a previous session (default: latest)
     -h, --help                   Show this help message
 
 CONFIG SUBCOMMANDS:
@@ -1196,6 +1206,66 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
     .with_approval_handler(TerminalApprovalHandler)
     .with_event_sink(event_sink.clone());
 
+    // Session store: best-effort open, attach to agent
+    let store = match crate::session::SessionStore::open_default() {
+        Ok(s) => Some(std::sync::Arc::new(s)),
+        Err(e) => {
+            eprintln!("Warning: could not open session store: {}", e);
+            None
+        }
+    };
+
+    if let Some(ref target) = opts.resume {
+        if let Some(ref store) = store {
+            let ws = agent.workspace_root().to_string_lossy().to_string();
+            let session = match store.find_by_prefix(target, Some(&ws)) {
+                Ok(Some(s)) => Some(s),
+                Ok(None) => match store.find_by_prefix(target, None) {
+                    Ok(Some(s)) => Some(s),
+                    Ok(None) => {
+                        eprintln!("No session found matching '{}'", target);
+                        None
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to find session: {}", e);
+                        None
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Failed to find session: {}", e);
+                    None
+                }
+            };
+            if let Some(session) = session {
+                match agent.resume_from_store(store, &session.id) {
+                    Ok(step) => {
+                        agent.set_session_store(Some(store.clone()), Some(session.id.clone()));
+                        let id_prefix = &session.id[..8.min(session.id.len())];
+                        eprintln!(
+                            "Resumed session {} (step {}, {} messages)",
+                            id_prefix,
+                            step,
+                            agent.history().len()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to resume session: {}", e);
+                        agent.set_session_store(
+                            Some(store.clone()),
+                            Some(uuid::Uuid::new_v4().to_string()),
+                        );
+                    }
+                }
+            } else {
+                agent
+                    .set_session_store(Some(store.clone()), Some(uuid::Uuid::new_v4().to_string()));
+            }
+        }
+    } else if let Some(ref store) = store {
+        let new_id = uuid::Uuid::new_v4().to_string();
+        agent.set_session_store(Some(store.clone()), Some(new_id));
+    }
+
     // Single-shot mode (`hypercode -p "..."`)
     if let Some(prompt) = opts.prompt {
         let outcome = agent
@@ -1507,5 +1577,17 @@ mod tests {
         // Test default a2a_bind
         let opts_default = CliOptions::parse_from(["--a2a-port", "41241"]).unwrap();
         assert_eq!(opts_default.a2a_bind, "127.0.0.1");
+    }
+
+    #[test]
+    fn test_parse_resume_default() {
+        let opts = CliOptions::parse_from(["--resume"]).unwrap();
+        assert_eq!(opts.resume, Some("latest".to_string()));
+    }
+
+    #[test]
+    fn test_parse_resume_with_id() {
+        let opts = CliOptions::parse_from(["--resume", "abc123"]).unwrap();
+        assert_eq!(opts.resume, Some("abc123".to_string()));
     }
 }

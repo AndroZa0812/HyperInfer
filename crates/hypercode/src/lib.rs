@@ -6,7 +6,10 @@ pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod gateway;
+pub mod init;
 pub mod models;
+pub mod probe;
+pub mod session;
 
 pub use config::{
     build_client_from_effective, mask_secret, normalize_endpoint_url, resolve_effective_config,
@@ -18,6 +21,7 @@ pub use gateway::{
     default_role_presets, redact_sensitive_text, redact_trajectory_payload, GatewayClient,
     GatewayModelEntry, GatewayStatus, RolePreset, TrajectorySyncEvent, TrajectorySyncPayload,
 };
+pub use init::{generate_project_instructions, InitResult};
 pub use models::{
     discover_models, discover_models_detailed, discover_models_from_config, filter_models,
     format_discovered_models_numbered, format_model_list, handle_models_command,
@@ -72,9 +76,17 @@ pub use output_filter::{
     FilterOutcome, FilterStats, OutputFilter, OutputFilterConfig, SessionFilterSnapshot,
     SessionFilterStats,
 };
+pub use probe::{
+    default_local_probe_targets, probe_local_runtimes, DetectedRuntime, OnboardingProbeResponse,
+    ProbeTarget,
+};
 pub use sandbox::{
     validate_sandbox_name, CommandExecution, CommandRunner, HostRunner, OpenShellRunner,
     SandboxPolicy, SENSITIVE_ENV_VARS,
+};
+pub use session::{
+    default_sessions_db_path, ParkedApproval, PersistedSession, SessionError, SessionListEntry,
+    SessionStatus, SessionStepRecord, SessionStore,
 };
 pub use tool::{Tool, ToolContext, ToolOutput, ToolRegistry};
 pub use tools::{
@@ -93,6 +105,9 @@ mod web_cards_tests;
 #[cfg(test)]
 #[path = "a2a_tests.rs"]
 mod a2a_tests;
+
+#[cfg(test)]
+mod web_session_tests;
 
 #[cfg(test)]
 mod tests {

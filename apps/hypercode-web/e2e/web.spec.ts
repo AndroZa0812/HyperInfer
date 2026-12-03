@@ -1059,4 +1059,105 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		// Pill should disappear after scrolling to bottom
 		await expect(page.getByTestId('jump-to-latest')).not.toBeVisible({ timeout: 5000 });
 	});
+
+	test('date-grouped searchable session history sidebar', async ({ page }) => {
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible();
+
+		// Create multiple sessions with different timestamps
+		const now = Date.now();
+		const today = new Date(now);
+		const yesterday = new Date(now - 86400000);
+		const threeDaysAgo = new Date(now - 3 * 86400000);
+		const twentyDaysAgo = new Date(now - 20 * 86400000);
+
+		const sessions = [
+			{ id: 'sess-today', title: 'Today Session', created_at: today.toISOString(), message_count: 5, running: false },
+			{ id: 'sess-yesterday', title: 'Yesterday Session', created_at: yesterday.toISOString(), message_count: 3, running: false },
+			{ id: 'sess-3days', title: 'Three Days Ago', created_at: threeDaysAgo.toISOString(), message_count: 8, running: false },
+			{ id: 'sess-20days', title: 'Old Session', created_at: twentyDaysAgo.toISOString(), message_count: 12, running: false }
+		];
+
+		// Mock the sessions endpoint
+		await page.route('http://localhost:3219/api/sessions', (route) => {
+			route.fulfill({
+				status: 200,
+				body: JSON.stringify(sessions),
+				headers: { 'Content-Type': 'application/json' }
+			});
+		});
+
+		// Reload to pick up mocked sessions
+		await page.reload();
+		await expect(page.getByText('Interactive Agent')).toBeVisible();
+
+		// Verify all 4 group headings appear
+		await expect(page.getByTestId('session-group-heading').filter({ hasText: 'Today' })).toBeVisible();
+		await expect(page.getByTestId('session-group-heading').filter({ hasText: 'Yesterday' })).toBeVisible();
+		await expect(page.getByTestId('session-group-heading').filter({ hasText: 'Last 7 days' })).toBeVisible();
+		await expect(page.getByTestId('session-group-heading').filter({ hasText: 'Older' })).toBeVisible();
+
+		// Verify all 4 sessions are visible
+		await expect(page.getByTestId('session-item').filter({ hasText: 'Today Session' })).toBeVisible();
+		await expect(page.getByTestId('session-item').filter({ hasText: 'Yesterday Session' })).toBeVisible();
+		await expect(page.getByTestId('session-item').filter({ hasText: 'Three Days Ago' })).toBeVisible();
+		await expect(page.getByTestId('session-item').filter({ hasText: 'Old Session' })).toBeVisible();
+
+		// Search for "Today" - should filter to only Today Session
+		await page.getByTestId('session-search-input').fill('Today');
+		await expect(page.getByTestId('session-item').filter({ hasText: 'Today Session' })).toBeVisible();
+		await expect(page.getByTestId('session-item').filter({ hasText: 'Yesterday Session' })).not.toBeVisible();
+		await expect(page.getByTestId('session-item').filter({ hasText: 'Three Days Ago' })).not.toBeVisible();
+		await expect(page.getByTestId('session-item').filter({ hasText: 'Old Session' })).not.toBeVisible();
+
+		// Clear search - all should be visible again
+		await page.getByTestId('session-search-input').fill('');
+		await expect(page.getByTestId('session-item').filter({ hasText: 'Today Session' })).toBeVisible();
+		await expect(page.getByTestId('session-item').filter({ hasText: 'Yesterday Session' })).toBeVisible();
+		await expect(page.getByTestId('session-item').filter({ hasText: 'Three Days Ago' })).toBeVisible();
+		await expect(page.getByTestId('session-item').filter({ hasText: 'Old Session' })).toBeVisible();
+	});
+
+	test('first-run 3-choice onboarding modal with local runtime auto-probe', async ({ page }) => {
+		// Mock the onboarding probe to return no configured provider and a reachable local runtime
+		await page.route('http://localhost:3219/api/onboarding/probe', (route) => {
+			route.fulfill({
+				status: 200,
+				body: JSON.stringify({
+					runtimes: [
+						{
+							name: 'llama-server',
+							kind: 'llama',
+							base_url: 'http://127.0.0.1:9931',
+							reachable: true,
+							models: ['local-coder-27b'],
+							latency_ms: 45
+						}
+					],
+					any_provider_configured: false
+				}),
+				headers: { 'Content-Type': 'application/json' }
+			});
+		});
+
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible();
+
+		// Verify onboarding modal opens
+		await expect(page.getByTestId('onboarding-modal')).toBeVisible({ timeout: 10000 });
+
+		// Verify all 3 choices are present
+		await expect(page.getByTestId('onboarding-choice-local')).toBeVisible();
+		await expect(page.getByTestId('onboarding-choice-cloud')).toBeVisible();
+		await expect(page.getByTestId('onboarding-choice-gateway')).toBeVisible();
+
+		// Verify the probed runtime is shown
+		await expect(page.getByText('llama-server')).toBeVisible();
+		await expect(page.getByText('http://127.0.0.1:9931')).toBeVisible();
+		await expect(page.getByText('local-coder-27b')).toBeVisible();
+
+		// Dismiss the modal
+		await page.getByTestId('onboarding-dismiss').click();
+		await expect(page.getByTestId('onboarding-modal')).not.toBeVisible();
+	});
 });
