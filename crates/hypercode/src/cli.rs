@@ -51,6 +51,8 @@ pub struct CliOptions {
     pub local_url: Option<String>,
     pub max_steps: usize,
     pub a2a_port: Option<u16>,
+    pub a2a_bind: String,
+    pub a2a_token: Option<String>,
     pub a2a_stdio: bool,
     pub web_port: Option<u16>,
     pub web_token: Option<String>,
@@ -81,6 +83,8 @@ impl Default for CliOptions {
             local_url: std::env::var("HYPERCODE_LOCAL_URL").ok(),
             max_steps: 50,
             a2a_port: None,
+            a2a_bind: "127.0.0.1".to_string(),
+            a2a_token: std::env::var("HYPERCODE_A2A_TOKEN").ok(),
             a2a_stdio: false,
             web_port: None,
             web_token: std::env::var("HYPERCODE_WEB_TOKEN").ok(),
@@ -186,6 +190,17 @@ impl CliOptions {
                     opts.a2a_port = Some(
                         raw.parse::<u16>()
                             .map_err(|_| format!("Invalid --a2a-port value: '{}'", raw))?,
+                    );
+                }
+                "--a2a-bind" => {
+                    opts.a2a_bind = iter
+                        .next()
+                        .ok_or_else(|| "Missing value for --a2a-bind".to_string())?;
+                }
+                "--a2a-token" => {
+                    opts.a2a_token = Some(
+                        iter.next()
+                            .ok_or_else(|| "Missing value for --a2a-token".to_string())?,
                     );
                 }
                 "--a2a-stdio" => {
@@ -350,6 +365,8 @@ OPTIONS:
         --local-url <URL>        OpenAI-compatible local endpoint (e.g. http://localhost:11434)
         --max-steps <N>          Max ReAct tool-calling iterations per turn (default: 50)
         --a2a-port <PORT>        Start an A2A HTTP/SSE JSON-RPC server on 127.0.0.1:<PORT>
+        --a2a-bind <ADDR>      Bind address for A2A server (default: 127.0.0.1)
+        --a2a-token <TOKEN>    Bearer token for A2A auth (or set HYPERCODE_A2A_TOKEN)
         --a2a-stdio              Start an A2A JSON-RPC 2.0 server over stdin/stdout
         --use-rtk                Wrap bash commands with rtk (requires rtk on PATH)
     -h, --help                   Show this help message
@@ -381,6 +398,7 @@ ENVIRONMENT VARIABLES:
     HYPERCODE_USE_RTK            Enable rtk wrapping (1 or true)
     HYPERCODE_EDITOR_MODEL       Default editor model
     HYPERCODE_COMPACTION_MODEL   Default compaction model
+    HYPERCODE_A2A_TOKEN          Bearer token for A2A HTTP server authentication
 
 REPL COMMANDS:
     /compact                     Summarize older conversation turns to free context tokens
@@ -1132,19 +1150,35 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
     }
 
     if let Some(port) = opts.a2a_port {
-        let bind_addr = format!("127.0.0.1:{}", port);
+        let ip = crate::a2a::validate_a2a_bind_and_auth(&opts.a2a_bind, opts.a2a_token.as_deref())?;
+        let socket_addr = std::net::SocketAddr::new(ip, port);
+        let bind_addr = socket_addr.to_string();
         let url = format!("http://{}", bind_addr);
+        let auth_enabled = opts
+            .a2a_token
+            .as_deref()
+            .map(|t| !t.trim().is_empty())
+            .unwrap_or(false);
+        let auth_status = if auth_enabled {
+            "bearer"
+        } else {
+            "disabled (loopback only)"
+        };
         println!(
-            "HyperCode A2A server listening on {} (AgentCard: {}/.well-known/agent.json)",
-            url, url
+            "HyperCode A2A server listening on {} (auth: {}, AgentCard: {}/.well-known/agent.json)",
+            url, auth_status, url
         );
-        let server = A2aServer::new(
+        let server = A2aServer::new_with_config(
             url,
             agent_config,
             client,
             ToolRegistry::with_default_coding_tools(),
             tool_ctx,
             ws_context,
+            crate::a2a::A2aServerConfig {
+                bearer_token: opts.a2a_token,
+                ..Default::default()
+            },
         );
         return server.serve_http(&bind_addr).await;
     }
@@ -1443,5 +1477,35 @@ mod tests {
         assert!(output.contains("[redacted]"));
         assert!(!output.contains("sk-list-test"));
         assert!(!output.contains("999"));
+    }
+
+    #[test]
+    fn test_cli_a2a_bind_and_token_flags() {
+        let result = crate::a2a::validate_a2a_bind_and_auth("0.0.0.0", None);
+        assert!(result.is_err());
+
+        let result = crate::a2a::validate_a2a_bind_and_auth("127.0.0.1", None);
+        assert!(result.is_ok());
+
+        let result = crate::a2a::validate_a2a_bind_and_auth("0.0.0.0", Some("my-token"));
+        assert!(result.is_ok());
+
+        // Test CLI flag parsing
+        let opts = CliOptions::parse_from([
+            "--a2a-port",
+            "41241",
+            "--a2a-bind",
+            "0.0.0.0",
+            "--a2a-token",
+            "tok123",
+        ])
+        .unwrap();
+        assert_eq!(opts.a2a_port, Some(41241));
+        assert_eq!(opts.a2a_bind, "0.0.0.0");
+        assert_eq!(opts.a2a_token, Some("tok123".to_string()));
+
+        // Test default a2a_bind
+        let opts_default = CliOptions::parse_from(["--a2a-port", "41241"]).unwrap();
+        assert_eq!(opts_default.a2a_bind, "127.0.0.1");
     }
 }

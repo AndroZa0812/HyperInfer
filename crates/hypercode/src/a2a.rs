@@ -24,9 +24,12 @@ use hyperinfer_core::ToolCall;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::fmt;
+use std::net::IpAddr;
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{broadcast, oneshot, Mutex, Notify, RwLock};
+use tokio::sync::{broadcast, oneshot, Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use uuid::Uuid;
 
 // ── A2A Protocol Types ───────────────────────────────────────────────────────
@@ -60,6 +63,8 @@ pub struct AgentCard {
     pub default_input_modes: Vec<String>,
     pub default_output_modes: Vec<String>,
     pub skills: Vec<AgentSkill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<AgentAuthentication>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
 }
@@ -240,12 +245,260 @@ pub struct TaskSendParams {
     #[serde(default)]
     pub session_id: Option<String>,
     pub message: Message,
+    #[serde(default)]
+    pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskIdParams {
     pub id: String,
+}
+
+/// Authentication scheme advertised in the Agent Card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAuthentication {
+    pub schemes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<String>,
+}
+
+/// Validation limits for incoming task parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskValidationLimits {
+    pub max_parts: usize,
+    pub max_payload_bytes: usize,
+    pub max_metadata_keys: usize,
+    pub max_metadata_key_len: usize,
+    pub max_metadata_value_len: usize,
+    pub max_id_len: usize,
+}
+
+impl Default for TaskValidationLimits {
+    fn default() -> Self {
+        Self {
+            max_parts: 64,
+            max_payload_bytes: 256 * 1024,
+            max_metadata_keys: 32,
+            max_metadata_key_len: 128,
+            max_metadata_value_len: 4096,
+            max_id_len: 128,
+        }
+    }
+}
+
+/// Configuration for the A2A server.
+#[derive(Clone)]
+pub struct A2aServerConfig {
+    pub bearer_token: Option<String>,
+    pub validation: TaskValidationLimits,
+    pub max_body_bytes: usize,
+    pub max_active_tasks: usize,
+}
+
+impl Default for A2aServerConfig {
+    fn default() -> Self {
+        Self {
+            bearer_token: None,
+            validation: TaskValidationLimits::default(),
+            max_body_bytes: 2 * 1024 * 1024,
+            max_active_tasks: 32,
+        }
+    }
+}
+
+impl fmt::Debug for A2aServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("A2aServerConfig")
+            .field(
+                "bearer_token",
+                &self
+                    .bearer_token
+                    .as_ref()
+                    .map(|_| "[REDACTED]")
+                    .unwrap_or("None"),
+            )
+            .field("validation", &self.validation)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("max_active_tasks", &self.max_active_tasks)
+            .finish()
+    }
+}
+
+/// Parse a bind address string into an IP address.
+pub fn parse_bind_ip(bind: &str) -> Result<IpAddr, String> {
+    if bind == "localhost" {
+        return Ok(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    }
+    bind.parse::<IpAddr>().map_err(|e| {
+        format!(
+            "Invalid bind address '{}': {}. Use an IP address or 'localhost'.",
+            bind, e
+        )
+    })
+}
+
+/// Validate that a non-loopback bind address has bearer token auth configured.
+pub fn validate_a2a_bind_and_auth(bind: &str, token: Option<&str>) -> Result<IpAddr, String> {
+    let ip = parse_bind_ip(bind)?;
+    if !ip.is_loopback() {
+        let has_token = token.map(|t| !t.trim().is_empty()).unwrap_or(false);
+        if !has_token {
+            return Err(format!(
+                "Binding A2A server to non-loopback address '{}' requires bearer token authentication. \
+                 Provide --a2a-token or set HYPERCODE_A2A_TOKEN.",
+                bind
+            ));
+        }
+    }
+    Ok(ip)
+}
+
+/// Verify a Bearer token from an Authorization header using constant-time comparison.
+pub fn verify_bearer_token(expected: &str, auth_header: Option<&str>) -> bool {
+    let header = match auth_header {
+        Some(h) => h,
+        None => return false,
+    };
+    let lower = header.to_ascii_lowercase();
+    if !lower.starts_with("bearer ") {
+        return false;
+    }
+    let provided = &header[7..];
+    provided.as_bytes().ct_eq(expected.as_bytes()).into()
+}
+
+/// Validate an identifier (task ID, session ID) against length and character constraints.
+pub fn validate_identifier(field: &str, value: &str, max_len: usize) -> Result<(), (i32, String)> {
+    if value.is_empty() {
+        return Err((-32602, format!("{} must not be empty", field)));
+    }
+    if value.len() > max_len {
+        return Err((
+            -32602,
+            format!(
+                "{} must be at most {} characters, got {}",
+                field,
+                max_len,
+                value.len()
+            ),
+        ));
+    }
+    for c in value.chars() {
+        if !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.') {
+            return Err((
+                -32602,
+                format!(
+                    "{} contains invalid character '{}'; allowed: alphanumeric, '-', '_', '.'",
+                    field, c
+                ),
+            ));
+        }
+    }
+    if value.contains("..") {
+        return Err((
+            -32602,
+            format!("{} must not contain '..' (path traversal)", field),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate TaskSendParams against configured limits.
+pub fn validate_task_send_params(
+    params: &TaskSendParams,
+    limits: &TaskValidationLimits,
+) -> Result<(), (i32, String)> {
+    if let Some(ref id) = params.id {
+        validate_identifier("id", id, limits.max_id_len)?;
+    }
+    if let Some(ref session_id) = params.session_id {
+        validate_identifier("sessionId", session_id, limits.max_id_len)?;
+    }
+    if params.message.parts.is_empty() {
+        return Err((-32602, "message.parts must not be empty".to_string()));
+    }
+    if params.message.parts.len() > limits.max_parts {
+        return Err((
+            -32602,
+            format!(
+                "message.parts has {} items, exceeds limit of {}",
+                params.message.parts.len(),
+                limits.max_parts
+            ),
+        ));
+    }
+    let mut total_bytes: usize = 0;
+    for part in &params.message.parts {
+        match part {
+            Part::Text { text } => {
+                total_bytes = total_bytes.saturating_add(text.len());
+            }
+            Part::Data { data, .. } => {
+                let size = serde_json::to_vec(data).map(|v| v.len()).unwrap_or(0);
+                total_bytes = total_bytes.saturating_add(size);
+            }
+        }
+    }
+    if total_bytes > limits.max_payload_bytes {
+        return Err((
+            -32602,
+            format!(
+                "message payload is {} bytes, exceeds limit of {}",
+                total_bytes, limits.max_payload_bytes
+            ),
+        ));
+    }
+    if let Some(ref map) = params.metadata {
+        if map.len() > limits.max_metadata_keys {
+            return Err((
+                -32602,
+                format!(
+                    "metadata has {} keys, exceeds limit of {}",
+                    map.len(),
+                    limits.max_metadata_keys
+                ),
+            ));
+        }
+        for (k, v) in map {
+            if k.is_empty() {
+                return Err((-32602, "metadata key must not be empty".to_string()));
+            }
+            if k.len() > limits.max_metadata_key_len {
+                return Err((
+                    -32602,
+                    format!(
+                        "metadata key length {} exceeds limit of {}",
+                        k.len(),
+                        limits.max_metadata_key_len
+                    ),
+                ));
+            }
+            for c in k.chars() {
+                if c.is_control() {
+                    return Err((
+                        -32602,
+                        format!("metadata key '{}' contains control character", k),
+                    ));
+                }
+            }
+            let value_bytes = v
+                .as_str()
+                .map(|s| s.len())
+                .unwrap_or_else(|| serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0));
+            if value_bytes > limits.max_metadata_value_len {
+                return Err((
+                    -32602,
+                    format!(
+                        "metadata value for key '{}' is {} bytes, exceeds limit of {}",
+                        k, value_bytes, limits.max_metadata_value_len
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 // ── Task Execution & Approval Plumbing ───────────────────────────────────────
@@ -257,6 +510,7 @@ struct TaskRecord {
     pending_approval: Option<oneshot::Sender<bool>>,
     abort_handle: Option<tokio::task::AbortHandle>,
     cancel_token: tokio_util::sync::CancellationToken,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl TaskRecord {
@@ -279,6 +533,7 @@ impl TaskRecord {
             pending_approval: None,
             abort_handle: None,
             cancel_token: tokio_util::sync::CancellationToken::new(),
+            _permit: None,
         }
     }
 
@@ -300,6 +555,10 @@ impl TaskRecord {
                 is_final,
             }));
         self.state_notify.notify_waiters();
+    }
+
+    fn release_permit(&mut self) {
+        self._permit = None;
     }
 
     fn push_artifact(&mut self, name: impl Into<String>, parts: Vec<Part>) {
@@ -450,6 +709,7 @@ fn parse_approval_reply(msg: &Message) -> bool {
 #[derive(Clone)]
 pub struct A2aServer {
     pub card: AgentCard,
+    config: A2aServerConfig,
     agent_config: AgentConfig,
     backend: Arc<dyn ChatBackend>,
     registry: ToolRegistry,
@@ -457,6 +717,7 @@ pub struct A2aServer {
     ws_context: WorkspaceContext,
     sessions: Arc<RwLock<HashMap<String, Arc<Mutex<Agent>>>>>,
     tasks: Arc<RwLock<HashMap<String, Arc<Mutex<TaskRecord>>>>>,
+    active_tasks: Arc<Semaphore>,
 }
 
 impl A2aServer {
@@ -468,6 +729,32 @@ impl A2aServer {
         tool_ctx: ToolContext,
         ws_context: WorkspaceContext,
     ) -> Self {
+        Self::new_with_config(
+            url,
+            agent_config,
+            backend,
+            registry,
+            tool_ctx,
+            ws_context,
+            A2aServerConfig::default(),
+        )
+    }
+
+    pub fn new_with_config(
+        url: impl Into<String>,
+        agent_config: AgentConfig,
+        backend: Arc<dyn ChatBackend>,
+        registry: ToolRegistry,
+        tool_ctx: ToolContext,
+        ws_context: WorkspaceContext,
+        config: A2aServerConfig,
+    ) -> Self {
+        let bearer_token = config
+            .bearer_token
+            .as_ref()
+            .filter(|t| !t.trim().is_empty())
+            .cloned();
+
         let card = AgentCard {
             name: "HyperCode".to_string(),
             description: "Provider-agnostic coding agent harness built on HyperInfer".to_string(),
@@ -509,6 +796,10 @@ impl A2aServer {
                     ],
                 },
             ],
+            authentication: bearer_token.as_ref().map(|_| AgentAuthentication {
+                schemes: vec!["Bearer".to_string()],
+                credentials: None,
+            }),
             metadata: Some(serde_json::json!({
                 "model": agent_config.model,
                 "workspace": ws_context.workspace_root,
@@ -517,8 +808,13 @@ impl A2aServer {
             })),
         };
 
+        let max_active_tasks = config.max_active_tasks;
+        let mut normalized_config = config;
+        normalized_config.bearer_token = bearer_token;
+
         Self {
             card,
+            config: normalized_config,
             agent_config,
             backend,
             registry,
@@ -526,6 +822,7 @@ impl A2aServer {
             ws_context,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             tasks: Arc::new(RwLock::new(HashMap::new())),
+            active_tasks: Arc::new(Semaphore::new(max_active_tasks)),
         }
     }
 
@@ -554,6 +851,9 @@ impl A2aServer {
         &self,
         params: TaskSendParams,
     ) -> Result<Arc<Mutex<TaskRecord>>, (i32, String)> {
+        // Validate params against configured limits
+        validate_task_send_params(&params, &self.config.validation)?;
+
         let task_id = params
             .id
             .clone()
@@ -588,8 +888,21 @@ impl A2aServer {
             ));
         }
 
+        // Enforce active-task concurrency cap for new tasks
+        let permit = match self.active_tasks.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                return Err((
+                    -32029,
+                    "Too many active tasks; server capacity reached".to_string(),
+                ));
+            }
+        };
+
         let prompt = params.message.text_content();
         if prompt.trim().is_empty() {
+            // Release the permit since we're not starting a task
+            drop(permit);
             return Err((-32602, "Message text cannot be empty".to_string()));
         }
 
@@ -597,11 +910,9 @@ impl A2aServer {
             .session_id
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let record_arc = Arc::new(Mutex::new(TaskRecord::new(
-            task_id.clone(),
-            Some(session_id.clone()),
-            params.message,
-        )));
+        let mut record = TaskRecord::new(task_id.clone(), Some(session_id.clone()), params.message);
+        record._permit = Some(permit);
+        let record_arc = Arc::new(Mutex::new(record));
 
         self.tasks
             .write()
@@ -663,6 +974,7 @@ impl A2aServer {
                         Some(Message::agent_text(res.final_response)),
                         true,
                     );
+                    rec.release_permit();
                 }
                 Err(err) => {
                     rec.set_status(
@@ -670,6 +982,7 @@ impl A2aServer {
                         Some(Message::agent_text(err.to_string())),
                         true,
                     );
+                    rec.release_permit();
                 }
             }
         });
@@ -726,6 +1039,11 @@ impl A2aServer {
                         return JsonRpcResponse::err(id, -32602, format!("Invalid params: {}", e));
                     }
                 };
+                if let Err((code, msg)) =
+                    validate_identifier("id", &params.id, self.config.validation.max_id_len)
+                {
+                    return JsonRpcResponse::err(id, code, msg);
+                }
                 let rec_opt = self.tasks.read().await.get(&params.id).cloned();
                 match rec_opt {
                     Some(rec_arc) => {
@@ -744,6 +1062,11 @@ impl A2aServer {
                         return JsonRpcResponse::err(id, -32602, format!("Invalid params: {}", e));
                     }
                 };
+                if let Err((code, msg)) =
+                    validate_identifier("id", &params.id, self.config.validation.max_id_len)
+                {
+                    return JsonRpcResponse::err(id, code, msg);
+                }
                 let rec_opt = self.tasks.read().await.get(&params.id).cloned();
                 match rec_opt {
                     Some(rec_arc) => {
@@ -764,6 +1087,7 @@ impl A2aServer {
                                 Some(Message::agent_text("Task canceled by client")),
                                 true,
                             );
+                            rec.release_permit();
                         }
                         JsonRpcResponse::ok(id, serde_json::to_value(&rec.task).unwrap())
                     }
@@ -778,17 +1102,78 @@ impl A2aServer {
 
     /// Build an `axum::Router` serving `GET /.well-known/agent.json` and `POST /`.
     pub fn router(self) -> Router {
-        Router::new()
+        let bearer_token = self.config.bearer_token.clone();
+        let max_body = self.config.max_body_bytes;
+        let router = Router::new()
             .route("/.well-known/agent.json", get(http_agent_card))
             .route("/", post(http_rpc_handler))
-            .with_state(self)
+            .layer(axum::extract::DefaultBodyLimit::max(max_body))
+            .with_state(self);
+
+        if bearer_token.is_some() {
+            router.layer(axum::middleware::from_fn(
+                move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
+                    let token = bearer_token.clone();
+                    async move {
+                        if req.method() == axum::http::Method::GET
+                            && req.uri().path() == "/.well-known/agent.json"
+                        {
+                            return next.run(req).await;
+                        }
+                        let auth = req
+                            .headers()
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|h| h.to_str().ok());
+                        if let Some(ref expected) = token {
+                            if !verify_bearer_token(expected, auth) {
+                                let body = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": null,
+                                    "error": {
+                                        "code": -32001,
+                                        "message": "Unauthorized: invalid or missing Bearer token"
+                                    }
+                                });
+                                return (
+                                    StatusCode::UNAUTHORIZED,
+                                    [("WWW-Authenticate", "Bearer")],
+                                    Json(body),
+                                )
+                                    .into_response();
+                            }
+                        }
+                        next.run(req).await
+                    }
+                },
+            ))
+        } else {
+            router
+        }
     }
 
     /// Run the HTTP/SSE A2A server bound to `bind_addr` (e.g. `127.0.0.1:41241`).
     pub async fn serve_http(self, bind_addr: &str) -> Result<(), String> {
-        let listener = tokio::net::TcpListener::bind(bind_addr)
+        let parts: Vec<&str> = bind_addr.rsplitn(2, ':').collect();
+        if parts.len() != 2 {
+            return Err(format!(
+                "Invalid bind address '{}': expected host:port",
+                bind_addr
+            ));
+        }
+        let host = parts[1];
+        let port = parts[0];
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        let ip = validate_a2a_bind_and_auth(host, self.config.bearer_token.as_deref())?;
+        let port: u16 = port
+            .parse()
+            .map_err(|_| format!("Invalid port '{}' in bind address '{}'", port, bind_addr))?;
+        let full_addr = std::net::SocketAddr::new(ip, port).to_string();
+        let listener = tokio::net::TcpListener::bind(&full_addr)
             .await
-            .map_err(|e| format!("Failed to bind A2A HTTP server on '{}': {}", bind_addr, e))?;
+            .map_err(|e| format!("Failed to bind A2A HTTP server on '{}': {}", full_addr, e))?;
         axum::serve(listener, self.router())
             .await
             .map_err(|e| format!("A2A HTTP server error: {}", e))
@@ -914,11 +1299,12 @@ async fn http_rpc_handler(
         let record_arc = match server.start_or_resume_task(params).await {
             Ok(r) => r,
             Err((code, msg)) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(JsonRpcResponse::err(id, code, msg)),
-                )
-                    .into_response();
+                let status = if code == -32029 {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return (status, Json(JsonRpcResponse::err(id, code, msg))).into_response();
             }
         };
 
@@ -949,5 +1335,11 @@ async fn http_rpc_handler(
             .into_response();
     }
 
-    Json(server.handle_rpc(req).await).into_response()
+    let resp = server.handle_rpc(req).await;
+    if let Some(ref err) = resp.error {
+        if err.code == -32029 {
+            return (StatusCode::TOO_MANY_REQUESTS, Json(resp)).into_response();
+        }
+    }
+    (StatusCode::OK, Json(resp)).into_response()
 }
