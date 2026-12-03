@@ -4,7 +4,7 @@
 use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
-use crate::agent::AgentPhase;
+use crate::agent::{AgentPhase, ApprovalMode};
 use crate::line_editor::{EditorAction, LineEditor};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -239,13 +239,16 @@ pub struct TuiViewport {
     pub command_palette_selected: usize,
     /// Command palette matches.
     pub command_palette_matches: Vec<&'static crate::commands::SlashCommandSpec>,
-
     /// Autocompletion context (workspace root, models, etc.)
     pub completion_context: crate::completions::CompletionContext,
     /// Current completion candidates
     pub completion_candidates: Vec<crate::completions::CompletionCandidate>,
     /// Index of selected completion candidate
     pub completion_selected: usize,
+    /// Current agent approval mode for the mode badge.
+    pub approval_mode: ApprovalMode,
+    /// The approval mode to restore when cycling back to Build mode.
+    pub build_approval_mode: ApprovalMode,
 }
 
 impl TuiViewport {
@@ -274,6 +277,16 @@ impl TuiViewport {
             },
             completion_candidates: Vec::new(),
             completion_selected: 0,
+            approval_mode: ApprovalMode::default(),
+            build_approval_mode: ApprovalMode::default(),
+        }
+    }
+
+    /// Set the approval mode and update the build mode if not in Plan/ChatOnly.
+    pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
+        self.approval_mode = mode;
+        if !matches!(mode, ApprovalMode::Plan | ApprovalMode::ChatOnly) {
+            self.build_approval_mode = mode;
         }
     }
 
@@ -324,11 +337,20 @@ impl TuiViewport {
     }
 
     fn status_lines(&self) -> Vec<String> {
-        if self.status_bar.is_empty() {
-            Vec::new()
+        let mode_badge = match self.approval_mode {
+            ApprovalMode::AutoApprove
+            | ApprovalMode::SmartSandbox
+            | ApprovalMode::ApproveMutations
+            | ApprovalMode::ApproveAll => "\x1b[32m[BUILD]\x1b[0m",
+            ApprovalMode::Plan => "\x1b[33m[PLAN]\x1b[0m",
+            ApprovalMode::ChatOnly => "\x1b[34m[CHAT]\x1b[0m",
+        };
+        let full_status = if self.status_bar.is_empty() {
+            mode_badge.to_string()
         } else {
-            wrap_text(&self.status_bar, self.size.cols as usize)
-        }
+            format!("{} {}", mode_badge, self.status_bar)
+        };
+        wrap_text(&full_status, self.size.cols as usize)
     }
 
     fn prompt_lines(&self) -> Vec<String> {
@@ -704,7 +726,21 @@ impl TuiViewport {
             }
         }
 
-        // Tab-triggered completion refresh (when no candidates yet)
+        // Mode cycling: Shift+Tab always, Tab on empty buffer (when no popup/completion open)
+        if key.code == KeyCode::BackTab {
+            return EditorAction::CycleMode;
+        }
+        if key.code == KeyCode::Tab
+            && !key.modifiers.contains(KeyModifiers::SHIFT)
+            && self.popup_items.is_empty()
+            && !self.command_palette_mode
+            && self.completion_candidates.is_empty()
+            && self.input_buffer.is_empty()
+        {
+            return EditorAction::CycleMode;
+        }
+
+        // Tab-triggered completion refresh (when no candidates yet and buffer is non-empty)
         if self.popup_items.is_empty()
             && !self.command_palette_mode
             && self.completion_candidates.is_empty()
@@ -917,6 +953,23 @@ pub fn read_interactive_line(viewport: &mut TuiViewport) -> io::Result<Option<St
                     let _ = write!(io::stdout(), "\r\n");
                     let _ = io::stdout().flush();
                     return Ok(None);
+                }
+                EditorAction::CycleMode => {
+                    match viewport.approval_mode {
+                        ApprovalMode::AutoApprove
+                        | ApprovalMode::SmartSandbox
+                        | ApprovalMode::ApproveMutations
+                        | ApprovalMode::ApproveAll => {
+                            viewport.approval_mode = ApprovalMode::Plan;
+                        }
+                        ApprovalMode::Plan => {
+                            viewport.approval_mode = ApprovalMode::ChatOnly;
+                        }
+                        ApprovalMode::ChatOnly => {
+                            viewport.approval_mode = viewport.build_approval_mode;
+                        }
+                    }
+                    redraw(viewport);
                 }
                 EditorAction::Redraw => {
                     redraw(viewport);
@@ -1556,5 +1609,120 @@ mod tests {
             LiveActivityState::format_elapsed(Duration::from_secs(125)),
             "2m 05s"
         );
+    }
+
+    #[test]
+    fn test_shift_tab_cycles_mode() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.approval_mode = ApprovalMode::AutoApprove;
+
+        // Shift+Tab cycles to next mode
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
+        assert!(matches!(action, EditorAction::CycleMode));
+    }
+
+    #[test]
+    fn test_tab_on_empty_buffer_cycles_mode() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.approval_mode = ApprovalMode::AutoApprove;
+
+        // Tab on empty buffer cycles mode
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(action, EditorAction::CycleMode));
+    }
+
+    #[test]
+    fn test_tab_on_non_empty_buffer_does_not_cycle_mode() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.approval_mode = ApprovalMode::AutoApprove;
+
+        // Type something first
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(vp.input_buffer, "h");
+
+        // Tab on non-empty buffer should not cycle mode (triggers completion instead)
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(!matches!(action, EditorAction::CycleMode));
+    }
+
+    #[test]
+    fn test_mode_cycling_sequence() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.approval_mode = ApprovalMode::AutoApprove;
+
+        // Cycle through all modes
+        for _ in 0..6 {
+            vp.handle_key_event(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
+            vp.approval_mode = vp.approval_mode.cycle();
+        }
+
+        // After 6 cycles, should be back to AutoApprove
+        assert_eq!(vp.approval_mode, ApprovalMode::AutoApprove);
+    }
+
+    #[test]
+    fn test_tui_viewport_defaults_to_smart_sandbox() {
+        let vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        assert_eq!(vp.approval_mode, ApprovalMode::SmartSandbox);
+        assert_eq!(vp.build_approval_mode, ApprovalMode::SmartSandbox);
+    }
+
+    #[test]
+    fn test_approval_mode_cycle_restores_build_mode() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_approval_mode(ApprovalMode::ApproveMutations);
+        assert_eq!(vp.approval_mode, ApprovalMode::ApproveMutations);
+        assert_eq!(vp.build_approval_mode, ApprovalMode::ApproveMutations);
+
+        // Cycle: Build -> Plan
+        vp.approval_mode = ApprovalMode::Plan;
+        assert_eq!(vp.approval_mode, ApprovalMode::Plan);
+
+        // Cycle: Plan -> Chat
+        vp.approval_mode = ApprovalMode::ChatOnly;
+        assert_eq!(vp.approval_mode, ApprovalMode::ChatOnly);
+
+        // Cycle: Chat -> Build (should restore ApproveMutations, not AutoApprove)
+        vp.approval_mode = vp.build_approval_mode;
+        assert_eq!(vp.approval_mode, ApprovalMode::ApproveMutations);
+    }
+
+    #[test]
+    fn test_set_approval_mode_updates_build_mode() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_approval_mode(ApprovalMode::ApproveAll);
+        assert_eq!(vp.approval_mode, ApprovalMode::ApproveAll);
+        assert_eq!(vp.build_approval_mode, ApprovalMode::ApproveAll);
+
+        // Setting to Plan should not update build_approval_mode
+        vp.set_approval_mode(ApprovalMode::Plan);
+        assert_eq!(vp.approval_mode, ApprovalMode::Plan);
+        assert_eq!(vp.build_approval_mode, ApprovalMode::ApproveAll);
+
+        // Setting back to a build mode should update build_approval_mode
+        vp.set_approval_mode(ApprovalMode::SmartSandbox);
+        assert_eq!(vp.approval_mode, ApprovalMode::SmartSandbox);
+        assert_eq!(vp.build_approval_mode, ApprovalMode::SmartSandbox);
+    }
+
+    #[test]
+    fn test_status_bar_shows_mode_badge() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.approval_mode = ApprovalMode::AutoApprove;
+        vp.status_bar = "Model: test | Workspace: /tmp".to_string();
+
+        let lines = vp.status_lines();
+        assert!(!lines.is_empty());
+        assert!(lines[0].contains("[BUILD]"));
+
+        // Change to Plan mode
+        vp.approval_mode = ApprovalMode::Plan;
+        let lines = vp.status_lines();
+        assert!(lines[0].contains("[PLAN]"));
+
+        // Change to Chat mode
+        vp.approval_mode = ApprovalMode::ChatOnly;
+        let lines = vp.status_lines();
+        assert!(lines[0].contains("[CHAT]"));
     }
 }

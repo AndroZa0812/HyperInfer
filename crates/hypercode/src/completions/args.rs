@@ -166,7 +166,16 @@ pub(super) fn complete_slash_args(
         }
         "approval" => {
             if arg_idx == 0 {
-                let modes = ["auto", "ask", "smart", "mutations", "all", "chat"];
+                let modes = [
+                    "auto",
+                    "ask",
+                    "smart",
+                    "mutations",
+                    "all",
+                    "build",
+                    "plan",
+                    "chat",
+                ];
                 candidates = arg_candidates(
                     &modes,
                     arg_query,
@@ -220,7 +229,16 @@ pub(super) fn complete_slash_args(
                 let key = tokens.get(2).map(|t| &t.text);
                 if prev.as_ref().map(|s| s.as_str()) == Some("set") {
                     if key.as_ref().map(|s| s.as_str()) == Some("approval_mode") {
-                        let modes = ["auto", "ask", "smart", "mutations", "all", "chat"];
+                        let modes = [
+                            "auto",
+                            "ask",
+                            "smart",
+                            "mutations",
+                            "all",
+                            "build",
+                            "plan",
+                            "chat",
+                        ];
                         candidates = arg_candidates(
                             &modes,
                             arg_query,

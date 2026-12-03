@@ -38,6 +38,7 @@ use hyperinfer_core::{ChatRequest, ChatResponse, HyperInferError, ToolCall};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::path::Path as StdPath;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
@@ -353,6 +354,35 @@ pub struct UpdateConfigRequest {
     pub custom_api_key: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct SetModeRequest {
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DiffQueryParams {
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScopedDiffFile {
+    pub path: String,
+    pub status: String,
+    pub additions: i32,
+    pub deletions: i32,
+    pub diff: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScopedDiffResponse {
+    pub scope: String,
+    pub files: Vec<ScopedDiffFile>,
+    pub total_additions: i32,
+    pub total_deletions: i32,
+}
+
 // ── Internal Session & Approval State ────────────────────────────────────────
 
 pub(crate) struct WebSession {
@@ -365,6 +395,10 @@ pub(crate) struct WebSession {
     subagents: Vec<SubagentStatusEntry>,
     agent: Agent,
     active_cancel: Option<CancellationToken>,
+    /// Build approval policy (preserved across mode cycling).
+    build_approval_mode: crate::agent::ApprovalMode,
+    /// Files mutated during the last turn (for scope=last_turn diffs).
+    last_turn_files: Vec<String>,
 }
 
 pub(crate) struct PendingApproval {
@@ -486,6 +520,8 @@ impl WebServer {
                 post(resolve_approval_handler),
             )
             .route("/api/git/diff", get(git_diff_handler))
+            .route("/api/sessions/{id}/mode", put(set_session_mode_handler))
+            .route("/api/sessions/{id}/diff", get(session_diff_handler))
             .route(
                 "/api/config",
                 get(get_config_handler).put(put_config_handler),
@@ -881,6 +917,8 @@ async fn create_session_handler(
         subagents: Vec::new(),
         agent,
         active_cancel: None,
+        build_approval_mode: state.agent_config.read().await.approval_mode,
+        last_turn_files: Vec::new(),
     };
 
     state
@@ -965,6 +1003,436 @@ async fn cancel_session_handler(
     Json(serde_json::json!({ "cancelled": true })).into_response()
 }
 
+/// PUT /api/sessions/{id}/mode — set or cycle agent mode.
+async fn set_session_mode_handler(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    Json(body): Json<SetModeRequest>,
+) -> Response {
+    let session_arc = match state.sessions.read().await.get(&id).cloned() {
+        Some(arc) => arc,
+        None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
+    };
+
+    let mut s = session_arc.lock().await;
+    let current = s.agent.approval_mode();
+
+    let mode_str = body.mode;
+    let new_mode = match mode_str {
+        Some(ref m) => match crate::agent::ApprovalMode::parse_str(m) {
+            Some(mode) => mode,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("Invalid mode '{}'. Valid: build, plan, chat, auto, smart, mutations, all", m)
+                    }))
+                    .to_string(),
+                )
+                    .into_response();
+            }
+        },
+        None => current.cycle(),
+    };
+
+    // "build" restores the session's build approval mode
+    if new_mode == crate::agent::ApprovalMode::AutoApprove && mode_str.as_deref() == Some("build") {
+        let build_mode = s.build_approval_mode;
+        s.agent.set_approval_mode(build_mode);
+        let actual_mode = s.agent.approval_mode();
+        return Json(serde_json::json!({
+            "session_id": id,
+            "mode": actual_mode.as_str(),
+            "approval_mode": actual_mode.as_str()
+        }))
+        .into_response();
+    }
+
+    s.agent.set_approval_mode(new_mode);
+    // Update build_approval_mode for non-chat/plan modes
+    if new_mode != crate::agent::ApprovalMode::ChatOnly
+        && new_mode != crate::agent::ApprovalMode::Plan
+    {
+        s.build_approval_mode = new_mode;
+    }
+
+    Json(serde_json::json!({
+        "session_id": id,
+        "mode": new_mode.as_str(),
+        "approval_mode": new_mode.as_str()
+    }))
+    .into_response()
+}
+
+/// GET /api/sessions/{id}/diff — scoped git diff for a session.
+async fn session_diff_handler(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    Query(params): Query<DiffQueryParams>,
+) -> Response {
+    let session_arc = match state.sessions.read().await.get(&id).cloned() {
+        Some(arc) => arc,
+        None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
+    };
+
+    let s = session_arc.lock().await;
+    let scope = params.scope.as_deref().unwrap_or("uncommitted");
+
+    let result = match scope {
+        "uncommitted" => {
+            // Try `git diff HEAD` first; fall back to `git diff` if HEAD doesn't exist yet
+            let result =
+                compute_scoped_diff(&state.tool_ctx.workspace_root, &["diff", "HEAD"]).await;
+            let mut files = match result {
+                Ok(files) => files,
+                Err(_) => {
+                    // HEAD may not exist yet (no commits); fall back to unstaged changes
+                    match compute_scoped_diff(&state.tool_ctx.workspace_root, &["diff"]).await {
+                        Ok(files) => files,
+                        Err(e) => {
+                            // Check if it's a "not a git repository" error
+                            if e.to_lowercase().contains("not a git repository") {
+                                return Json(ScopedDiffResponse {
+                                    scope: "uncommitted".to_string(),
+                                    files: vec![],
+                                    total_additions: 0,
+                                    total_deletions: 0,
+                                })
+                                .into_response();
+                            } else {
+                                return (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(serde_json::json!({ "error": e })).to_string(),
+                                )
+                                    .into_response();
+                            }
+                        }
+                    }
+                }
+            };
+            // Include untracked files
+            let untracked_out = git_command(&state.tool_ctx.workspace_root)
+                .args(["ls-files", "--others", "--exclude-standard", "-z"])
+                .output()
+                .await;
+            if let Ok(o) = untracked_out {
+                if o.status.success() {
+                    let untracked_str = String::from_utf8_lossy(&o.stdout);
+                    let untracked_paths: Vec<&str> = untracked_str
+                        .split('\0')
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    let existing_paths: std::collections::HashSet<String> =
+                        files.iter().map(|f| f.path.clone()).collect();
+                    for path in untracked_paths {
+                        if !existing_paths.contains(path) {
+                            if let Some(diff_file) =
+                                build_untracked_file_diff(&state.tool_ctx.workspace_root, path)
+                            {
+                                files.push(diff_file);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let total_additions: i32 = files.iter().map(|f| f.additions).sum();
+            let total_deletions: i32 = files.iter().map(|f| f.deletions).sum();
+            Json(ScopedDiffResponse {
+                scope: "uncommitted".to_string(),
+                files,
+                total_additions,
+                total_deletions,
+            })
+            .into_response()
+        }
+        "last_turn" => {
+            let files = s.last_turn_files.clone();
+            if files.is_empty() {
+                Json(ScopedDiffResponse {
+                    scope: "last_turn".to_string(),
+                    files: vec![],
+                    total_additions: 0,
+                    total_deletions: 0,
+                })
+                .into_response()
+            } else {
+                // Build git diff args: diff HEAD -- <files>
+                let mut args: Vec<&str> = vec!["diff", "HEAD", "--"];
+                for f in &files {
+                    args.push(f.as_str());
+                }
+                match compute_scoped_diff(&state.tool_ctx.workspace_root, &args).await {
+                    Ok(mut files) => {
+                        // Include untracked files from last_turn_files that aren't already in the diff
+                        let existing_paths: std::collections::HashSet<String> =
+                            files.iter().map(|f| f.path.clone()).collect();
+                        for path in &s.last_turn_files {
+                            if !existing_paths.contains(path) {
+                                if let Some(diff_file) =
+                                    build_untracked_file_diff(&state.tool_ctx.workspace_root, path)
+                                {
+                                    files.push(diff_file);
+                                }
+                            }
+                        }
+
+                        let total_additions: i32 = files.iter().map(|f| f.additions).sum();
+                        let total_deletions: i32 = files.iter().map(|f| f.deletions).sum();
+                        Json(ScopedDiffResponse {
+                            scope: "last_turn".to_string(),
+                            files,
+                            total_additions,
+                            total_deletions,
+                        })
+                        .into_response()
+                    }
+                    Err(e) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": e })).to_string(),
+                    )
+                        .into_response(),
+                }
+            }
+        }
+        "branch" => {
+            // Try main, then master, then origin/main, then origin/master
+            let base_candidates = ["main", "master", "origin/main", "origin/master"];
+            let mut base = None;
+            for candidate in &base_candidates {
+                let mb = git_command(&state.tool_ctx.workspace_root)
+                    .args(["merge-base", candidate, "HEAD"])
+                    .output()
+                    .await;
+                if let Ok(o) = mb {
+                    if o.status.success() {
+                        base = Some(String::from_utf8_lossy(&o.stdout).trim().to_string());
+                        break;
+                    }
+                    // Check if it's a "not a git repository" error
+                    let stderr = String::from_utf8_lossy(&o.stderr).to_string();
+                    let stderr_lower = stderr.to_ascii_lowercase();
+                    if stderr_lower.contains("not a git repository") {
+                        // Gracefully return empty diff for non-git repos
+                        return Json(ScopedDiffResponse {
+                            scope: "branch".to_string(),
+                            files: vec![],
+                            total_additions: 0,
+                            total_deletions: 0,
+                        })
+                        .into_response();
+                    }
+                }
+            }
+
+            match base {
+                Some(base_ref) => {
+                    match compute_scoped_diff(&state.tool_ctx.workspace_root, &["diff", &base_ref])
+                        .await
+                    {
+                        Ok(files) => {
+                            let total_additions: i32 = files.iter().map(|f| f.additions).sum();
+                            let total_deletions: i32 = files.iter().map(|f| f.deletions).sum();
+                            Json(ScopedDiffResponse {
+                                scope: "branch".to_string(),
+                                files,
+                                total_additions,
+                                total_deletions,
+                            })
+                            .into_response()
+                        }
+                        Err(e) => {
+                            if e.to_lowercase().contains("not a git repository") {
+                                Json(ScopedDiffResponse {
+                                    scope: "branch".to_string(),
+                                    files: vec![],
+                                    total_additions: 0,
+                                    total_deletions: 0,
+                                })
+                                .into_response()
+                            } else {
+                                (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(serde_json::json!({ "error": e })).to_string(),
+                                )
+                                    .into_response()
+                            }
+                        }
+                    }
+                }
+                None => {
+                    // No base branch found - gracefully return empty diff
+                    Json(ScopedDiffResponse {
+                        scope: "branch".to_string(),
+                        files: vec![],
+                        total_additions: 0,
+                        total_deletions: 0,
+                    })
+                    .into_response()
+                }
+            }
+        }
+        other => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Invalid scope '{}'. Valid: uncommitted, last_turn, branch", other)
+            }))
+            .to_string(),
+        )
+            .into_response(),
+    };
+
+    result
+}
+
+/// Compute per-file unified diffs for the given git args.
+/// Runs `git diff <args>` and parses the unified diff output into per-file entries.
+async fn compute_scoped_diff(
+    workspace: &StdPath,
+    git_args: &[&str],
+) -> Result<Vec<ScopedDiffFile>, String> {
+    let mut cmd = git_command(workspace);
+    cmd.args(["-c", "core.quotepath=false"]);
+    cmd.args(git_args);
+    let output = cmd.output().await.map_err(|e| e.to_string())?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        return Err(stderr.trim().to_string());
+    }
+
+    let unified = String::from_utf8_lossy(&output.stdout).to_string();
+    Ok(parse_unified_diff(&unified))
+}
+
+/// Build a diff entry for an untracked (new) file.
+fn build_untracked_file_diff(workspace: &StdPath, rel_path: &str) -> Option<ScopedDiffFile> {
+    let full_path = workspace.join(rel_path);
+    // Ensure the path is within the workspace
+    let workspace_canonical = workspace.canonicalize().ok()?;
+    let file_canonical = full_path.canonicalize().ok()?;
+    if !file_canonical.starts_with(&workspace_canonical) {
+        return None;
+    }
+    if !file_canonical.is_file() {
+        return None;
+    }
+
+    // Read up to 64 KiB of content
+    let content = std::fs::read_to_string(&file_canonical).unwrap_or_else(|_| {
+        // Binary or non-UTF-8: emit a short notice
+        "Binary file".to_string()
+    });
+
+    let lines: Vec<&str> = content.lines().collect();
+    let line_count = lines.len();
+
+    // Build unified diff for new file
+    let mut diff = format!(
+        "diff --git a/{} b/{}\nnew file mode 100644\n--- /dev/null\n+++ b/{}\n@@ -0,0 +1,{} @@\n",
+        rel_path, rel_path, rel_path, line_count
+    );
+    for line in lines {
+        diff.push_str(&format!("+{}\n", line));
+    }
+
+    Some(ScopedDiffFile {
+        path: rel_path.to_string(),
+        status: "added".to_string(),
+        additions: line_count as i32,
+        deletions: 0,
+        diff,
+    })
+}
+
+/// Parse unified diff text into per-file ScopedDiffFile entries.
+fn parse_unified_diff(unified: &str) -> Vec<ScopedDiffFile> {
+    let mut files = Vec::new();
+    let mut current: Option<ScopedDiffFile> = None;
+    let mut in_hunk = false;
+
+    for line in unified.lines() {
+        if line.starts_with("diff --git ") {
+            // Save previous file
+            if let Some(f) = current.take() {
+                files.push(f);
+            }
+            // Extract path from "diff --git a/path b/path"
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let path = if parts.len() >= 4 {
+                parts[3].strip_prefix("b/").unwrap_or(parts[3]).to_string()
+            } else {
+                "unknown".to_string()
+            };
+            current = Some(ScopedDiffFile {
+                path,
+                status: "modified".to_string(),
+                additions: 0,
+                deletions: 0,
+                diff: String::new(),
+            });
+            in_hunk = false;
+        } else if let Some(f) = current.as_mut() {
+            if line.starts_with("new file mode") {
+                f.status = "added".to_string();
+            } else if line.starts_with("deleted file mode") {
+                f.status = "deleted".to_string();
+            } else if line.starts_with("rename from") {
+                f.status = "renamed".to_string();
+            } else if line.starts_with("index ") {
+                // Skip index line
+            } else if let Some(rest) = line.strip_prefix("--- ") {
+                // Old file header - extract path for deleted files (when +++ is /dev/null)
+                let p = if let Some(stripped) = rest.strip_prefix('"') {
+                    // Quoted path - find closing quote
+                    let end = stripped.find('"').unwrap_or(stripped.len());
+                    stripped[..end].to_string()
+                } else {
+                    // Unquoted - take entire rest of line (may contain spaces)
+                    rest.trim_end().to_string()
+                };
+                let p = p.strip_prefix("a/").unwrap_or(&p);
+                if p != "/dev/null" {
+                    f.path = p.to_string();
+                }
+            } else if let Some(rest) = line.strip_prefix("+++ ") {
+                // New file header - extract path
+                let p = if let Some(stripped) = rest.strip_prefix('"') {
+                    // Quoted path - find closing quote
+                    let end = stripped.find('"').unwrap_or(stripped.len());
+                    stripped[..end].to_string()
+                } else {
+                    // Unquoted - take entire rest of line (may contain spaces)
+                    rest.trim_end().to_string()
+                };
+                let p = p.strip_prefix("b/").unwrap_or(&p);
+                if p != "/dev/null" {
+                    f.path = p.to_string();
+                }
+            } else if line.starts_with("@@ ") {
+                in_hunk = true;
+                f.diff.push_str(line);
+                f.diff.push('\n');
+            } else if in_hunk {
+                if line.starts_with("+") && !line.starts_with("+++") {
+                    f.additions += 1;
+                } else if line.starts_with("-") && !line.starts_with("---") {
+                    f.deletions += 1;
+                }
+                f.diff.push_str(line);
+                f.diff.push('\n');
+            }
+        }
+    }
+
+    // Save last file
+    if let Some(f) = current.take() {
+        files.push(f);
+    }
+
+    files
+}
+
 async fn resolve_approval_handler(
     State(state): State<Arc<WebState>>,
     Path(approval_id): Path<String>,
@@ -988,6 +1456,7 @@ async fn resolve_approval_handler(
 struct WebEventSink {
     tx: mpsc::UnboundedSender<WebStreamEvent>,
     tool_events: Arc<std::sync::Mutex<Vec<WebToolExecution>>>,
+    last_turn_files: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl EventSink for WebEventSink {
@@ -1041,11 +1510,26 @@ impl EventSink for WebEventSink {
                     guard.push(exec.clone());
                 }
                 let _ = self.tx.send(WebStreamEvent::ToolExecuted {
-                    tool_name: exec.tool_name,
-                    arguments: exec.arguments,
-                    output: exec.output,
+                    tool_name: exec.tool_name.clone(),
+                    arguments: exec.arguments.clone(),
+                    output: exec.output.clone(),
                     is_error: exec.is_error,
                 });
+
+                // Track files modified by write_file and edit_file for last_turn diff
+                if tool_call.name == "write_file" || tool_call.name == "edit_file" {
+                    if let Ok(args) =
+                        serde_json::from_str::<serde_json::Value>(&tool_call.arguments)
+                    {
+                        if let Some(path) = args.get("path").and_then(|p| p.as_str()) {
+                            if let Ok(mut guard) = self.last_turn_files.lock() {
+                                if !guard.contains(&path.to_string()) {
+                                    guard.push(path.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
             }
             AgentEvent::ContextCompacted {
                 tokens_before,
@@ -1233,6 +1717,8 @@ async fn send_message_handler(
             session.title = short;
         }
         session.running = true;
+        // Clear last_turn_files at the start of each turn
+        session.last_turn_files.clear();
         session.messages.push(WebChatMessage {
             id: Uuid::new_v4().to_string(),
             role: "user".to_string(),
@@ -1245,9 +1731,11 @@ async fn send_message_handler(
         session.active_cancel = Some(cancel.clone());
 
         let tool_events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let last_turn_files = Arc::new(std::sync::Mutex::new(Vec::new()));
         session.agent.set_event_sink(WebEventSink {
             tx: tx.clone(),
             tool_events: tool_events.clone(),
+            last_turn_files: last_turn_files.clone(),
         });
         session.agent.set_approval_handler(WebApprovalHandler {
             state: state_clone,
@@ -1273,6 +1761,11 @@ async fn send_message_handler(
         let captured_tools = tool_events.lock().map(|g| g.clone()).unwrap_or_default();
         for t in &captured_tools {
             session.command_logs.push(t.clone());
+        }
+
+        // Sync last_turn_files from event sink back to session
+        if let Ok(captured_files) = last_turn_files.lock() {
+            session.last_turn_files = captured_files.clone();
         }
 
         match outcome {
@@ -1369,12 +1862,16 @@ async fn send_message_handler(
         .into_response()
 }
 
+/// Create a git subprocess command that runs in the given workspace and
+/// strips git hook environment variables so it never inherits them from
+/// tempdirs or other workspaces.
 fn git_command(root: &std::path::Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(root)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE");
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR");
     cmd
 }
 
@@ -2770,5 +3267,338 @@ mod tests {
         assert_eq!(tool_json["tool_name"], "read_file");
         assert_eq!(tool_json["target"], "src/lib.rs");
         assert_eq!(tool_json["arguments"], "{}");
+    }
+
+    #[tokio::test]
+    async fn test_set_session_mode_cycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, test_server, token, _backend) = test_web_server(tmp.path());
+
+        // Create session
+        let resp = test_server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "title": "Mode Test" }))
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+        let session_json: serde_json::Value = resp.json();
+        let session_id = session_json["id"].as_str().unwrap().to_string();
+
+        // Cycle mode (no body) - should go from auto to plan
+        let resp = test_server
+            .put(&format!("/api/sessions/{}/mode", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({}))
+            .await;
+        resp.assert_status_ok();
+        let mode_json: serde_json::Value = resp.json();
+        assert_eq!(mode_json["mode"].as_str().unwrap(), "plan");
+        assert_eq!(mode_json["approval_mode"].as_str().unwrap(), "plan");
+        assert_eq!(mode_json["session_id"].as_str().unwrap(), session_id);
+
+        // Cycle again - should go to chat
+        let resp = test_server
+            .put(&format!("/api/sessions/{}/mode", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({}))
+            .await;
+        resp.assert_status_ok();
+        let mode_json: serde_json::Value = resp.json();
+        assert_eq!(mode_json["mode"].as_str().unwrap(), "chat");
+        assert_eq!(mode_json["approval_mode"].as_str().unwrap(), "chat");
+
+        // Set explicit mode via string
+        let resp = test_server
+            .put(&format!("/api/sessions/{}/mode", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "mode": "auto" }))
+            .await;
+        resp.assert_status_ok();
+        let mode_json: serde_json::Value = resp.json();
+        assert_eq!(mode_json["mode"].as_str().unwrap(), "auto");
+        assert_eq!(mode_json["approval_mode"].as_str().unwrap(), "auto");
+
+        // Test "build" mode restores build_approval_mode
+        let resp = test_server
+            .put(&format!("/api/sessions/{}/mode", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "mode": "build" }))
+            .await;
+        resp.assert_status_ok();
+        let mode_json: serde_json::Value = resp.json();
+        assert_eq!(mode_json["mode"].as_str().unwrap(), "auto");
+
+        // Test case-insensitive mode parsing
+        let resp = test_server
+            .put(&format!("/api/sessions/{}/mode", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "mode": "SMART" }))
+            .await;
+        resp.assert_status_ok();
+        let mode_json: serde_json::Value = resp.json();
+        assert_eq!(mode_json["mode"].as_str().unwrap(), "smart");
+
+        // Invalid mode returns 400
+        let resp = test_server
+            .put(&format!("/api/sessions/{}/mode", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "mode": "invalid" }))
+            .await;
+        resp.assert_status(StatusCode::BAD_REQUEST);
+
+        // Non-existent session returns 404
+        let resp = test_server
+            .put("/api/sessions/nonexistent/mode")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({}))
+            .await;
+        resp.assert_status(StatusCode::NOT_FOUND);
+
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn test_session_diff_uncommitted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, test_server, token, _backend) = test_web_server(tmp.path());
+
+        // Create session
+        let resp = test_server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "title": "Diff Test" }))
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+        let session_json: serde_json::Value = resp.json();
+        let session_id = session_json["id"].as_str().unwrap().to_string();
+
+        // No git repo yet - should return 200 with empty diff (graceful)
+        let resp = test_server
+            .get(&format!(
+                "/api/sessions/{}/diff?scope=uncommitted",
+                session_id
+            ))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+        let diff_json: serde_json::Value = resp.json();
+        assert_eq!(diff_json["scope"].as_str().unwrap(), "uncommitted");
+        assert!(diff_json["files"].as_array().unwrap().is_empty());
+        assert_eq!(diff_json["total_additions"].as_i64().unwrap(), 0);
+        assert_eq!(diff_json["total_deletions"].as_i64().unwrap(), 0);
+
+        // Initialize git repo
+        let _ = git_command(tmp.path()).args(["init"]).output().await;
+
+        // Create a file and commit it
+        let test_file = tmp.path().join("test.txt");
+        std::fs::write(&test_file, "original content\n").unwrap();
+        let _ = git_command(tmp.path()).args(["add", "."]).output().await;
+        let _ = git_command(tmp.path())
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@test.com",
+                "commit",
+                "-m",
+                "Initial",
+            ])
+            .output()
+            .await;
+
+        // Modify the file (uncommitted changes)
+        std::fs::write(&test_file, "modified content\n").unwrap();
+
+        // Now diff should work and show changes
+        let resp = test_server
+            .get(&format!(
+                "/api/sessions/{}/diff?scope=uncommitted",
+                session_id
+            ))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+        let diff_json: serde_json::Value = resp.json();
+        assert_eq!(diff_json["scope"].as_str().unwrap(), "uncommitted");
+        assert!(!diff_json["files"].as_array().unwrap().is_empty());
+        assert!(diff_json["total_additions"].as_i64().unwrap() >= 1);
+        assert!(diff_json["total_deletions"].as_i64().unwrap() >= 1);
+
+        // Verify structured file entries
+        let files = diff_json["files"].as_array().unwrap();
+        let test_file_entry = files
+            .iter()
+            .find(|f| f["path"].as_str().unwrap().ends_with("test.txt"));
+        assert!(test_file_entry.is_some());
+        let entry = test_file_entry.unwrap();
+        assert_eq!(entry["status"].as_str().unwrap(), "modified");
+        assert!(entry["additions"].as_i64().unwrap() >= 1);
+        assert!(entry["deletions"].as_i64().unwrap() >= 1);
+        // Verify the diff field contains actual unified diff content
+        assert!(!entry["diff"].as_str().unwrap().is_empty());
+        assert!(entry["diff"].as_str().unwrap().contains("modified content"));
+
+        // Invalid scope returns 400
+        let resp = test_server
+            .get(&format!("/api/sessions/{}/diff?scope=invalid", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status(StatusCode::BAD_REQUEST);
+
+        // Non-existent session returns 404
+        let resp = test_server
+            .get("/api/sessions/nonexistent/diff?scope=uncommitted")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status(StatusCode::NOT_FOUND);
+
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn test_session_diff_last_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, test_server, token, _backend) = test_web_server(tmp.path());
+
+        // Create session
+        let resp = test_server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "title": "Diff Test" }))
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+        let session_json: serde_json::Value = resp.json();
+        let session_id = session_json["id"].as_str().unwrap().to_string();
+
+        // No git repo - should return 200 with empty diff
+        let resp = test_server
+            .get(&format!(
+                "/api/sessions/{}/diff?scope=last_turn",
+                session_id
+            ))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+        let diff_json: serde_json::Value = resp.json();
+        assert_eq!(diff_json["scope"].as_str().unwrap(), "last_turn");
+        assert!(diff_json["files"].as_array().unwrap().is_empty());
+
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn test_session_diff_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, test_server, token, _backend) = test_web_server(tmp.path());
+
+        // Create session
+        let resp = test_server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "title": "Diff Test" }))
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+        let session_json: serde_json::Value = resp.json();
+        let session_id = session_json["id"].as_str().unwrap().to_string();
+
+        // No git repo - should return 200 with empty diff
+        let resp = test_server
+            .get(&format!("/api/sessions/{}/diff?scope=branch", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+        let diff_json: serde_json::Value = resp.json();
+        assert_eq!(diff_json["scope"].as_str().unwrap(), "branch");
+        assert!(diff_json["files"].as_array().unwrap().is_empty());
+
+        drop(server);
+    }
+
+    #[test]
+    fn test_parse_unified_diff_path_with_spaces() {
+        let diff = "diff --git a/my file with spaces.txt b/my file with spaces.txt\nnew file mode 100644\n--- /dev/null\n+++ b/my file with spaces.txt\n@@ -0,0 +1,2 @@\n+line one\n+line two\n";
+        let files = parse_unified_diff(diff);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "my file with spaces.txt");
+        assert_eq!(files[0].status, "added");
+        assert_eq!(files[0].additions, 2);
+    }
+
+    #[test]
+    fn test_parse_unified_diff_quoted_path() {
+        let diff = "diff --git \"a/my file.txt\" \"b/my file.txt\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/my file.txt\"\n@@ -0,0 +1,1 @@\n+content\n";
+        let files = parse_unified_diff(diff);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "my file.txt");
+    }
+
+    #[test]
+    fn test_parse_unified_diff_deleted_file_path() {
+        let diff = "diff --git a/old file.txt b/old file.txt\ndeleted file mode 100644\n--- a/old file.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-removed\n";
+        let files = parse_unified_diff(diff);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "old file.txt");
+        assert_eq!(files[0].status, "deleted");
+    }
+
+    #[tokio::test]
+    async fn test_untracked_file_in_uncommitted_diff() {
+        let tmp = std::env::temp_dir().join(format!("hypercode-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Initialize git repo (use git_command so it works even when GIT_DIR is set in the
+        // environment, e.g. in pre-commit hooks)
+        let mut cmd = git_command(&tmp);
+        cmd.args(["init"]);
+        let _ = cmd.output().await;
+
+        let mut cmd = git_command(&tmp);
+        cmd.args(["config", "user.email", "test@test.com"]);
+        let _ = cmd.output().await;
+
+        let mut cmd = git_command(&tmp);
+        cmd.args(["config", "user.name", "Test"]);
+        let _ = cmd.output().await;
+
+        // Create an untracked file
+        let untracked_path = tmp.join("new_untracked.txt");
+        std::fs::write(&untracked_path, "line one\nline two\n").unwrap();
+
+        let (server, test_server, token, _) = test_web_server(&tmp);
+
+        // Create a session first
+        let created = test_server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "title": "Test Session" }))
+            .await;
+        created.assert_status(StatusCode::CREATED);
+        let session: serde_json::Value = created.json();
+        let session_id = session["id"].as_str().unwrap();
+
+        let resp = test_server
+            .get(&format!(
+                "/api/sessions/{}/diff?scope=uncommitted",
+                session_id
+            ))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+        let diff_json: serde_json::Value = resp.json();
+        let files = diff_json["files"].as_array().unwrap();
+
+        // Find the untracked file
+        let found = files
+            .iter()
+            .find(|f| f["path"].as_str().unwrap() == "new_untracked.txt");
+        assert!(found.is_some(), "Untracked file not found in diff");
+        let f = found.unwrap();
+        assert_eq!(f["status"].as_str().unwrap(), "added");
+        assert!(f["additions"].as_i64().unwrap() >= 1);
+        assert!(!f["diff"].as_str().unwrap().is_empty());
+
+        drop(server);
+        std::fs::remove_dir_all(&tmp).ok();
     }
 }

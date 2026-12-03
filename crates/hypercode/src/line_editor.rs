@@ -16,6 +16,8 @@ pub enum EditorAction {
     Submit(String),
     /// EOF received (Ctrl+D on empty line).
     Eof,
+    /// User cycled the agent mode (Build → Plan → Chat → Build).
+    CycleMode,
 }
 
 /// Readline-style line editor with cursor, history, and key handling.

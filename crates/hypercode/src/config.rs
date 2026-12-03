@@ -148,8 +148,9 @@ pub fn validate_approval_mode(raw: &str) -> Result<ApprovalMode, String> {
         "mutations" => Ok(ApprovalMode::ApproveMutations),
         "all" => Ok(ApprovalMode::ApproveAll),
         "chat" => Ok(ApprovalMode::ChatOnly),
+        "plan" => Ok(ApprovalMode::Plan),
         _ => Err(format!(
-            "Invalid approval mode '{}'. Valid values: auto, smart, mutations, all, chat",
+            "Invalid approval mode '{}'. Valid values: auto, smart, mutations, all, chat, plan",
             raw
         )),
     }
@@ -163,6 +164,7 @@ pub fn approval_mode_to_str(mode: ApprovalMode) -> &'static str {
         ApprovalMode::ApproveMutations => "mutations",
         ApprovalMode::ApproveAll => "all",
         ApprovalMode::ChatOnly => "chat",
+        ApprovalMode::Plan => "plan",
     }
 }
 
