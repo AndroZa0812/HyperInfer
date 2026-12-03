@@ -4,6 +4,7 @@ use crate::context::{
     compact_history_with_llm_usage, deduplicate_read_file_outputs, estimate_messages_tokens,
     prune_old_tool_outputs, CompactionConfig, TokenAccounting, WorkspaceContext,
 };
+use crate::hooks::{HookOutcome, HookRunner};
 use crate::mcp::bridge::sync_mcp_tools_to_registry;
 use crate::mcp::McpManager;
 use crate::tool::{ToolContext, ToolOutput, ToolRegistry};
@@ -339,6 +340,7 @@ pub struct AgentConfig {
     pub max_tokens: Option<u32>,
     pub approval_mode: ApprovalMode,
     pub compaction: CompactionConfig,
+    pub hook_runner: Option<Arc<HookRunner>>,
 }
 
 impl Default for AgentConfig {
@@ -366,6 +368,7 @@ impl Default for AgentConfig {
             max_tokens: Some(4096),
             approval_mode: ApprovalMode::SmartSandbox,
             compaction: CompactionConfig::default(),
+            hook_runner: None,
         }
     }
 }
@@ -413,6 +416,8 @@ pub struct Agent {
     session_store: Option<Arc<SessionStore>>,
     session_id: Option<String>,
     step_index: usize,
+    hook_runner: Option<Arc<HookRunner>>,
+    session_started: bool,
 }
 
 impl Agent {
@@ -427,6 +432,17 @@ impl Agent {
             history.push(ChatMessage::system(config.system_prompt.clone()));
         }
         let mcp_manager = Arc::new(McpManager::load_for_workspace(&tool_ctx.workspace_root));
+        let hook_runner = match config.hook_runner.clone() {
+            Some(r) => Some(r),
+            None => {
+                let loaded = HookRunner::load_for_workspace(&tool_ctx.workspace_root);
+                if loaded.hooks().is_empty() {
+                    None
+                } else {
+                    Some(Arc::new(loaded))
+                }
+            }
+        };
         Self {
             config,
             backend,
@@ -440,6 +456,8 @@ impl Agent {
             session_store: None,
             session_id: None,
             step_index: 0,
+            hook_runner,
+            session_started: false,
         }
     }
 
@@ -476,6 +494,53 @@ impl Agent {
 
     pub fn set_event_sink<S: EventSink + 'static>(&mut self, sink: S) {
         self.event_sink = Arc::new(sink);
+    }
+
+    pub fn with_hook_runner(mut self, runner: Arc<HookRunner>) -> Self {
+        self.hook_runner = Some(runner);
+        self
+    }
+
+    pub fn without_hooks(mut self) -> Self {
+        self.hook_runner = None;
+        self
+    }
+
+    pub fn hook_runner(&self) -> Option<&Arc<HookRunner>> {
+        self.hook_runner.as_ref()
+    }
+
+    pub async fn run_session_start_hooks(&mut self) {
+        if self.session_started {
+            return;
+        }
+        self.session_started = true;
+        if let Some(runner) = self.hook_runner.clone() {
+            match runner
+                .run_session_start(&self.tool_ctx.workspace_root.to_string_lossy())
+                .await
+            {
+                HookOutcome::Allow {
+                    feedback: Some(ctx),
+                } if !ctx.trim().is_empty() => {
+                    let block = format!(
+                        "<hook_context event=\"SessionStart\">\n{}\n</hook_context>",
+                        ctx.trim()
+                    );
+                    if let Some(first) = self.history.first_mut() {
+                        if first.role == hyperinfer_core::MessageRole::System {
+                            first.content.push_str("\n\n");
+                            first.content.push_str(&block);
+                        } else {
+                            self.history.insert(0, ChatMessage::system(block));
+                        }
+                    } else {
+                        self.history.insert(0, ChatMessage::system(block));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Discover workspace context (`AGENTS.md`, `CLAUDE.md`, `.hypercode.md`, shallow file tree)
@@ -774,6 +839,14 @@ impl Agent {
 
     /// Determine whether a tool call requires explicit approval under the current `ApprovalMode`
     /// and `CommandRunner` sandbox capabilities.
+    async fn execute_tool_with_hooks(
+        &self,
+        tc: &ToolCall,
+        ctx: &ToolContext,
+    ) -> (ToolOutput, bool) {
+        execute_tool_with_hooks_ref(&self.registry, self.hook_runner.as_deref(), tc, ctx).await
+    }
+
     fn check_needs_approval(&self, call: &ToolCall) -> Option<String> {
         let tool = self.registry.get(&call.name)?;
         let requested_bypass = call.name == "bash"
@@ -881,6 +954,7 @@ impl Agent {
         self.event_sink.on_event(&AgentEvent::TurnStarted {
             user_prompt: prompt.clone(),
         });
+        self.run_session_start_hooks().await;
         self.history.push(user_message);
 
         // Ensure a PersistedSession exists if session_store & session_id are set
@@ -1088,6 +1162,11 @@ impl Agent {
 
             // Base case: no tool calls or chat-only/plan mode -> turn is complete
             if tool_calls.is_empty() || self.config.approval_mode == ApprovalMode::ChatOnly {
+                if let Some(runner) = &self.hook_runner {
+                    let _ = runner
+                        .run_stop(&self.tool_ctx.workspace_root.to_string_lossy())
+                        .await;
+                }
                 self.event_sink.on_event(&AgentEvent::PhaseChanged {
                     phase: AgentPhase::Idle,
                     detail: None,
@@ -1170,11 +1249,13 @@ impl Agent {
                         });
                     }
                     let registry = &self.registry;
+                    let hook_runner = self.hook_runner.as_deref();
                     let futures = batch.iter().map(|tc| {
                         let ctx = turn_tool_ctx.clone();
                         async move {
-                            let output = registry.execute(tc, &ctx).await;
-                            (tc.clone(), output)
+                            let (output, did_execute) =
+                                execute_tool_with_hooks_ref(registry, hook_runner, tc, &ctx).await;
+                            (tc.clone(), output, did_execute)
                         }
                     });
                     let results = tokio::select! {
@@ -1183,8 +1264,10 @@ impl Agent {
                         res = join_all(futures) => res,
                     };
 
-                    for (tc, output) in results {
-                        tool_calls_executed += 1;
+                    for (tc, output, did_execute) in results {
+                        if did_execute {
+                            tool_calls_executed += 1;
+                        }
                         self.event_sink.on_event(&AgentEvent::ToolExecuted {
                             tool_call: tc.clone(),
                             output: output.clone(),
@@ -1246,7 +1329,6 @@ impl Agent {
                                 reason
                             ))
                         } else {
-                            tool_calls_executed += 1;
                             self.event_sink.on_event(&AgentEvent::ToolStarted {
                                 tool_call: tc.clone(),
                                 target: target.clone(),
@@ -1255,16 +1337,19 @@ impl Agent {
                                 phase: AgentPhase::RunningTool,
                                 detail: Some(tool_label.clone()),
                             });
-                            if self.protected_target_path(tc).is_some() {
+                            let (out, did_execute) = if self.protected_target_path(tc).is_some() {
                                 let approved_ctx =
                                     turn_tool_ctx.clone().with_allow_protected_writes(true);
-                                self.registry.execute(tc, &approved_ctx).await
+                                self.execute_tool_with_hooks(tc, &approved_ctx).await
                             } else {
-                                self.registry.execute(tc, &turn_tool_ctx).await
+                                self.execute_tool_with_hooks(tc, &turn_tool_ctx).await
+                            };
+                            if did_execute {
+                                tool_calls_executed += 1;
                             }
+                            out
                         }
                     } else {
-                        tool_calls_executed += 1;
                         self.event_sink.on_event(&AgentEvent::ToolStarted {
                             tool_call: tc.clone(),
                             target: target.clone(),
@@ -1273,7 +1358,12 @@ impl Agent {
                             phase: AgentPhase::RunningTool,
                             detail: Some(tool_label.clone()),
                         });
-                        self.registry.execute(tc, &turn_tool_ctx).await
+                        let (out, did_execute) =
+                            self.execute_tool_with_hooks(tc, &turn_tool_ctx).await;
+                        if did_execute {
+                            tool_calls_executed += 1;
+                        }
+                        out
                     };
 
                     if cancel.is_cancelled() {
@@ -1621,6 +1711,102 @@ mod phase_tests {
         assert_eq!(running_tool.len(), 1);
         assert!(running_tool[0].1.as_ref().unwrap().contains("list_files"));
     }
+}
+
+fn extract_hook_tool_meta(call: &ToolCall) -> (Option<serde_json::Value>, Option<String>) {
+    let parsed = serde_json::from_str::<serde_json::Value>(&call.arguments).ok();
+    let file_path = parsed
+        .as_ref()
+        .and_then(|v| v.get("path").or_else(|| v.get("file_path")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    (parsed, file_path)
+}
+
+async fn execute_tool_with_hooks_ref(
+    registry: &ToolRegistry,
+    hook_runner: Option<&HookRunner>,
+    tc: &ToolCall,
+    ctx: &ToolContext,
+) -> (ToolOutput, bool) {
+    let (tool_args, file_path) = extract_hook_tool_meta(tc);
+    let tool_args_val = tool_args.clone().unwrap_or(serde_json::Value::Null);
+    let mut pre_feedback: Option<String> = None;
+
+    if let Some(runner) = hook_runner {
+        match runner
+            .run_pre_tool_use(
+                &ctx.workspace_root.to_string_lossy(),
+                &tc.name,
+                tool_args_val.clone(),
+                file_path.as_deref(),
+            )
+            .await
+        {
+            HookOutcome::Block { reason } => {
+                return (
+                    ToolOutput::error(format!(
+                        "Tool '{}' blocked by PreToolUse hook: {}",
+                        tc.name, reason
+                    )),
+                    false,
+                );
+            }
+            HookOutcome::Allow { feedback } => {
+                pre_feedback = feedback;
+            }
+        }
+    }
+
+    let mut output = registry.execute(tc, ctx).await;
+    let mut did_execute = true;
+
+    let mut post_feedback: Option<String> = None;
+    if let Some(runner) = hook_runner {
+        match runner
+            .run_post_tool_use(
+                &ctx.workspace_root.to_string_lossy(),
+                &tc.name,
+                tool_args_val,
+                file_path.as_deref(),
+                &output.content,
+                output.is_error,
+            )
+            .await
+        {
+            HookOutcome::Allow { feedback } => {
+                post_feedback = feedback;
+            }
+            HookOutcome::Block { reason } => {
+                output = ToolOutput::error(format!(
+                    "Tool '{}' blocked by PostToolUse hook: {}",
+                    tc.name, reason
+                ));
+                did_execute = false;
+            }
+        }
+    }
+
+    let mut combined = String::new();
+    if let Some(pf) = pre_feedback {
+        if !pf.trim().is_empty() {
+            combined.push_str(&pf);
+        }
+    }
+    if let Some(pstf) = post_feedback {
+        if !pstf.trim().is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&pstf);
+        }
+    }
+    if !combined.is_empty() {
+        output.content.push_str("\n\n[Hook feedback]\n");
+        output.content.push_str(&combined);
+    }
+
+    (output, did_execute)
 }
 
 #[cfg(test)]

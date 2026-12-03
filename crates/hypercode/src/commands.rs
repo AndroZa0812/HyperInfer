@@ -95,6 +95,12 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
         description: "Inspect workspace and generate/update AGENTS.md",
         usage: "/init [--force]",
     },
+    SlashCommandSpec {
+        name: "hooks",
+        aliases: &[],
+        description: "Show loaded lifecycle hooks",
+        usage: "/hooks",
+    },
 ];
 
 /// Parsed REPL slash command.
@@ -126,6 +132,7 @@ pub enum ReplCommand {
     Init {
         force: bool,
     },
+    Hooks,
 }
 
 /// Parse a user input line if it starts with `/`.
@@ -261,6 +268,7 @@ impl ReplCommand {
                 let force = args == Some("--force");
                 ReplCommand::Init { force }
             }
+            "hooks" => ReplCommand::Hooks,
             _ => return Some(Err(format!("Unknown command: /{}", cmd_name))),
         };
 
@@ -559,6 +567,42 @@ pub async fn execute_repl_command(
                 };
             (msg, false)
         }
+        ReplCommand::Hooks => match agent.hook_runner() {
+            Some(runner) if !runner.hooks().is_empty() => {
+                let mut lines = vec!["Loaded lifecycle hooks:".to_string()];
+                for h in runner.hooks() {
+                    let matcher = match &h.matcher {
+                        Some(m) => {
+                            let parts: Vec<String> = vec![
+                                m.tool.clone().unwrap_or_default(),
+                                m.path.clone().unwrap_or_default(),
+                            ]
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                            if parts.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" (matches: {})", parts.join(", "))
+                            }
+                        }
+                        None => String::new(),
+                    };
+                    let status = if h.enabled { "enabled" } else { "disabled" };
+                    lines.push(format!(
+                        "  [{}] {} - {}{} [timeout: {}ms] [{}]",
+                        h.event.as_str(),
+                        h.name.as_deref().unwrap_or("(unnamed)"),
+                        h.command,
+                        matcher,
+                        h.timeout_ms,
+                        status
+                    ));
+                }
+                (lines.join("\n"), false)
+            }
+            _ => ("No lifecycle hooks configured.".to_string(), false),
+        },
     }
 }
 
