@@ -79,6 +79,9 @@ fn find_chars(haystack: &[char], needle: &[char]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
+    if haystack.len() < needle.len() {
+        return None;
+    }
     for i in 0..=haystack.len() - needle.len() {
         if haystack[i..i + needle.len()] == *needle {
             return Some(i);
@@ -464,6 +467,16 @@ mod tests {
         let rendered = render_markdown_for_terminal(md, 80);
         assert!(rendered.contains("This line should appear"));
         assert!(rendered.contains("x²"));
+    }
+
+    #[test]
+    fn test_bold_short_strings_no_panic() {
+        // Regression: bold markup with fewer than 2 chars after ** used to panic
+        // due to underflow in find_chars.
+        let rendered = format_inline_markdown("**x");
+        assert!(rendered.contains("**x"));
+        let rendered = format_inline_markdown("**");
+        assert!(rendered.contains("**"));
     }
 
     #[test]
