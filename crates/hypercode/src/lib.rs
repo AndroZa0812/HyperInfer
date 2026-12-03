@@ -23,6 +23,7 @@ pub use models::{
     format_discovered_models_numbered, format_model_list, handle_models_command,
     DiscoveredModelInfo, ModelDiscoveryCache, ModelDiscoveryResponse,
 };
+pub mod completions;
 pub mod context;
 pub mod line_editor;
 pub mod mcp;
@@ -50,6 +51,9 @@ pub use cli::{
 pub use commands::{
     execute_repl_command, filter_commands, find_command, generate_help, parse_repl_command,
     ReplCommand, SlashCommandSpec, SLASH_COMMANDS,
+};
+pub use completions::{
+    apply_completion, complete, CompletionCandidate, CompletionContext, CompletionKind,
 };
 pub use context::{
     compact_history_with_llm, compact_history_with_llm_usage, deduplicate_read_file_outputs,

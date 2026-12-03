@@ -305,3 +305,18 @@ export interface McpToolsResponse {
 	catalog_mode: boolean;
 	loaded_skills: string[];
 }
+
+export type CompletionKind = 'command' | 'argument' | 'model' | 'file' | 'directory';
+
+export interface CompletionCandidate {
+	value: string;
+	label: string;
+	description: string;
+	kind: CompletionKind;
+	replace_start: number;
+	replace_end: number;
+}
+
+export interface CompletionsResponse {
+	candidates: CompletionCandidate[];
+}

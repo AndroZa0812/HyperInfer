@@ -235,6 +235,13 @@ pub struct TuiViewport {
     pub command_palette_selected: usize,
     /// Command palette matches.
     pub command_palette_matches: Vec<&'static crate::commands::SlashCommandSpec>,
+
+    /// Autocompletion context (workspace root, models, etc.)
+    pub completion_context: crate::completions::CompletionContext,
+    /// Current completion candidates
+    pub completion_candidates: Vec<crate::completions::CompletionCandidate>,
+    /// Index of selected completion candidate
+    pub completion_selected: usize,
 }
 
 impl TuiViewport {
@@ -255,6 +262,14 @@ impl TuiViewport {
             command_palette_prefix: String::new(),
             command_palette_selected: 0,
             command_palette_matches: Vec::new(),
+            completion_context: crate::completions::CompletionContext {
+                workspace_root: None,
+                models: Vec::new(),
+                mcp_servers: Vec::new(),
+                max_results: 20,
+            },
+            completion_candidates: Vec::new(),
+            completion_selected: 0,
         }
     }
 
@@ -332,6 +347,7 @@ impl TuiViewport {
             3 + self.prompt_lines().len()
                 + self.popup_items.len()
                 + self.palette_line_count()
+                + self.completion_line_count()
                 + self.status_lines().len(),
         )
     }
@@ -417,6 +433,70 @@ impl TuiViewport {
         Some(self.command_palette_matches[self.command_palette_selected])
     }
 
+    /// Set the completion context (workspace root, models, etc.)
+    pub fn set_completion_context(&mut self, ctx: crate::completions::CompletionContext) {
+        self.completion_context = ctx;
+    }
+
+    /// Set the available models for completion
+    pub fn set_completion_models(&mut self, models: Vec<String>) {
+        self.completion_context.models = models;
+    }
+
+    /// Clear all completion candidates
+    pub fn clear_completions(&mut self) {
+        self.completion_candidates.clear();
+        self.completion_selected = 0;
+    }
+
+    /// Refresh completion candidates based on current input
+    pub fn refresh_completions(&mut self) {
+        let candidates = crate::completions::complete(
+            &self.input_buffer,
+            self.cursor_chars,
+            &self.completion_context,
+        );
+        self.completion_candidates = candidates;
+        if self.completion_candidates.is_empty() {
+            self.completion_selected = 0;
+        } else if self.completion_selected >= self.completion_candidates.len() {
+            self.completion_selected = self.completion_candidates.len() - 1;
+        }
+    }
+
+    /// Apply the currently selected completion candidate
+    pub fn apply_selected_completion(&mut self) -> bool {
+        let cand = match self
+            .completion_candidates
+            .get(self.completion_selected)
+            .cloned()
+        {
+            Some(c) => c,
+            None => return false,
+        };
+        let (new_input, new_cursor) =
+            crate::completions::apply_completion(&self.input_buffer, &cand);
+        self.editor.set_buffer(&new_input);
+        self.editor.set_cursor_chars(new_cursor);
+        self.sync_from_editor();
+
+        if cand.value.ends_with(' ') || cand.value.ends_with('/') {
+            self.refresh_completions();
+        } else {
+            self.clear_completions();
+        }
+        true
+    }
+
+    /// Calculate the number of lines needed for the completion popup
+    fn completion_line_count(&self) -> usize {
+        if self.popup_items.is_empty() && !self.command_palette_mode {
+            self.completion_candidates.len().min(8)
+        } else {
+            0
+        }
+    }
+
     /// Compute the wrapped (row, col) position of the cursor within the prompt line.
     pub fn cursor_row_col(&self) -> (u16, u16) {
         let width = (self.size.cols as usize).max(1);
@@ -450,6 +530,7 @@ impl TuiViewport {
             + visible_transcript_count
             + self.popup_items.len()
             + self.palette_line_count()
+            + self.completion_line_count()
             + self.status_lines().len();
         let (prompt_row, prompt_col) = self.cursor_row_col();
         let row =
@@ -530,6 +611,9 @@ impl TuiViewport {
                         self.editor.set_buffer(completed);
                         self.sync_from_editor();
                         self.exit_command_palette();
+                        if takes_args {
+                            self.refresh_completions();
+                        }
                         return EditorAction::Redraw;
                     }
                 }
@@ -580,6 +664,57 @@ impl TuiViewport {
             }
         }
 
+        // Completion navigation (when no popup and not in command palette)
+        if self.popup_items.is_empty()
+            && !self.command_palette_mode
+            && !self.completion_candidates.is_empty()
+        {
+            match key.code {
+                KeyCode::Up => {
+                    let len = self.completion_candidates.len();
+                    if self.completion_selected == 0 {
+                        self.completion_selected = len - 1;
+                    } else {
+                        self.completion_selected -= 1;
+                    }
+                    return EditorAction::Redraw;
+                }
+                KeyCode::Down => {
+                    let len = self.completion_candidates.len();
+                    if self.completion_selected == len - 1 {
+                        self.completion_selected = 0;
+                    } else {
+                        self.completion_selected += 1;
+                    }
+                    return EditorAction::Redraw;
+                }
+                KeyCode::Esc => {
+                    self.clear_completions();
+                    return EditorAction::Redraw;
+                }
+                KeyCode::Tab => {
+                    self.apply_selected_completion();
+                    return EditorAction::Redraw;
+                }
+                _ => {}
+            }
+        }
+
+        // Tab-triggered completion refresh (when no candidates yet)
+        if self.popup_items.is_empty()
+            && !self.command_palette_mode
+            && self.completion_candidates.is_empty()
+            && key.code == KeyCode::Tab
+        {
+            self.refresh_completions();
+            if self.completion_candidates.len() == 1 {
+                self.apply_selected_completion();
+            }
+            if !self.completion_candidates.is_empty() {
+                return EditorAction::Redraw;
+            }
+        }
+
         // Delegate to line editor
         let action = self.editor.handle_key(key);
         self.sync_from_editor();
@@ -598,10 +733,32 @@ impl TuiViewport {
             self.enter_command_palette("");
         }
 
+        // Trigger completion refresh when typing in relevant contexts
+        if !self.command_palette_mode && self.popup_items.is_empty() {
+            let chars: Vec<char> = self.input_buffer.chars().collect();
+            let in_at_token = {
+                let mut token_start = self.cursor_chars;
+                while token_start > 0 && !chars[token_start - 1].is_whitespace() {
+                    token_start -= 1;
+                }
+                let token: String = chars[token_start..self.cursor_chars].iter().collect();
+                token.starts_with('@')
+            };
+            let in_slash_args = self.input_buffer.trim_start().starts_with('/')
+                && self.input_buffer.trim_start().contains(' ');
+
+            if in_at_token || in_slash_args {
+                self.refresh_completions();
+            } else {
+                self.clear_completions();
+            }
+        }
+
         match &action {
             EditorAction::Submit(_) => {
                 self.exit_command_palette();
                 self.clear_popup();
+                self.clear_completions();
                 self.scroll_offset = 0;
             }
             EditorAction::Redraw
@@ -610,6 +767,7 @@ impl TuiViewport {
             {
                 self.exit_command_palette();
                 self.clear_popup();
+                self.clear_completions();
             }
             _ => {}
         }
@@ -663,6 +821,39 @@ impl TuiViewport {
                 .collect();
             for line in &palette_lines {
                 out.push_str(line);
+                out.push('\n');
+            }
+        }
+
+        // Render completion candidates if active
+        if self.popup_items.is_empty()
+            && !self.command_palette_mode
+            && !self.completion_candidates.is_empty()
+        {
+            let max_visible = 8;
+            let total = self.completion_candidates.len();
+            let start = if total <= max_visible {
+                0
+            } else if self.completion_selected >= total - max_visible {
+                total - max_visible
+            } else {
+                self.completion_selected
+            };
+            let end = (start + max_visible).min(total);
+
+            for i in start..end {
+                let cand = &self.completion_candidates[i];
+                let marker = if i == self.completion_selected {
+                    "▸ "
+                } else {
+                    "  "
+                };
+                let desc = if cand.description.is_empty() {
+                    String::new()
+                } else {
+                    format!(" - {}", cand.description)
+                };
+                out.push_str(&format!("{}{}{}", marker, cand.label, desc));
                 out.push('\n');
             }
         }
@@ -1154,5 +1345,85 @@ mod tests {
 
         assert!(!vp.command_palette_mode);
         assert_eq!(vp.input_buffer, " ");
+    }
+
+    #[test]
+    fn test_tui_slash_argument_completion_tab() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+
+        // Type "/approval au"
+        vp.input_buffer = "/approval au".to_string();
+        vp.cursor_chars = vp.input_buffer.chars().count();
+
+        // Trigger completion refresh
+        vp.refresh_completions();
+
+        // Should have "auto" as a candidate
+        assert!(!vp.completion_candidates.is_empty());
+        let has_auto = vp.completion_candidates.iter().any(|c| c.value == "auto");
+        assert!(has_auto, "Expected 'auto' in completion candidates");
+
+        // Select the "auto" candidate
+        let auto_idx = vp
+            .completion_candidates
+            .iter()
+            .position(|c| c.value == "auto")
+            .unwrap();
+        vp.completion_selected = auto_idx;
+
+        // Apply completion
+        let applied = vp.apply_selected_completion();
+        assert!(applied);
+        assert_eq!(vp.input_buffer, "/approval auto");
+    }
+
+    #[test]
+    fn test_tui_at_path_completion_midline_tab() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("main.rs"), "fn main() {}").unwrap();
+
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_completion_context(crate::completions::CompletionContext {
+            workspace_root: Some(tmp.path().to_path_buf()),
+            models: Vec::new(),
+            mcp_servers: Vec::new(),
+            max_results: 20,
+        });
+
+        // Type "check @src/ma"
+        vp.input_buffer = "check @src/ma".to_string();
+        vp.cursor_chars = vp.input_buffer.chars().count();
+
+        // Trigger completion refresh
+        vp.refresh_completions();
+
+        // Should have "src/main.rs" as a candidate
+        assert!(!vp.completion_candidates.is_empty());
+        let values: Vec<String> = vp
+            .completion_candidates
+            .iter()
+            .map(|c| c.value.clone())
+            .collect();
+        let has_main = values.iter().any(|v| v == "@src/main.rs");
+        assert!(
+            has_main,
+            "Expected '@src/main.rs' in completion candidates, got: {:?}",
+            values
+        );
+
+        // Select the "@src/main.rs" candidate
+        let main_idx = vp
+            .completion_candidates
+            .iter()
+            .position(|c| c.value == "@src/main.rs")
+            .unwrap();
+        vp.completion_selected = main_idx;
+
+        // Apply completion
+        let applied = vp.apply_selected_completion();
+        assert!(applied);
+        assert_eq!(vp.input_buffer, "check @src/main.rs");
     }
 }

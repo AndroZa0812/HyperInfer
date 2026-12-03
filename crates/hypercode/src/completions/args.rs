@@ -1,0 +1,295 @@
+use super::{match_score, CompletionCandidate, CompletionContext, CompletionKind};
+use crate::commands::find_command;
+
+struct Token {
+    text: String,
+    start: usize,
+    #[allow(dead_code)]
+    end: usize,
+}
+
+fn tokenize(before: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut chars = before.chars().peekable();
+    let mut pos = 0;
+
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() {
+            pos += 1;
+            continue;
+        }
+        let start = pos;
+        let mut text = String::new();
+        text.push(c);
+        pos += 1;
+        while let Some(&nc) = chars.peek() {
+            if nc.is_whitespace() {
+                break;
+            }
+            chars.next();
+            text.push(nc);
+            pos += 1;
+        }
+        tokens.push(Token {
+            text,
+            start,
+            end: pos,
+        });
+    }
+    tokens
+}
+
+fn arg_candidates(
+    labels: &[&str],
+    query: &str,
+    kind: CompletionKind,
+    replace_start: usize,
+    replace_end: usize,
+) -> Vec<CompletionCandidate> {
+    labels
+        .iter()
+        .filter_map(|&label| match_score(query, label).map(|score| (score, label)))
+        .map(|(score, label)| {
+            let _ = score;
+            CompletionCandidate {
+                value: label.to_string(),
+                label: label.to_string(),
+                description: String::new(),
+                kind: kind.clone(),
+                replace_start,
+                replace_end,
+            }
+        })
+        .collect()
+}
+
+fn model_candidates(
+    ctx: &CompletionContext,
+    query: &str,
+    replace_start: usize,
+    replace_end: usize,
+) -> Vec<CompletionCandidate> {
+    let mut seen = std::collections::HashSet::new();
+    let mut results = Vec::new();
+    for model in &ctx.models {
+        if seen.insert(model.clone()) {
+            if let Some(score) = match_score(query, model) {
+                let _ = score;
+                results.push(CompletionCandidate {
+                    value: model.clone(),
+                    label: model.clone(),
+                    description: "Model".into(),
+                    kind: CompletionKind::Model,
+                    replace_start,
+                    replace_end,
+                });
+            }
+        }
+    }
+    results
+}
+
+fn rank_and_truncate(
+    mut candidates: Vec<CompletionCandidate>,
+    query: &str,
+    max_results: usize,
+) -> Vec<CompletionCandidate> {
+    let mut scored: Vec<_> = candidates
+        .iter_mut()
+        .filter_map(|c| match_score(query, &c.label).map(|s| (s, c)))
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.label.cmp(&b.1.label)));
+    scored
+        .into_iter()
+        .take(max_results)
+        .map(|(_, c)| c.clone())
+        .collect()
+}
+
+pub(super) fn complete_slash_args(
+    before: &str,
+    cursor: usize,
+    ctx: &CompletionContext,
+    max_results: usize,
+) -> Vec<CompletionCandidate> {
+    let tokens = tokenize(before);
+    if tokens.is_empty() {
+        return vec![];
+    }
+
+    let cmd_name = tokens[0].text.trim_start_matches('/');
+    let cmd = match find_command(cmd_name) {
+        Some(c) => c,
+        None => return vec![],
+    };
+
+    let (arg_idx, arg_query, replace_start, replace_end) = if before.ends_with(char::is_whitespace)
+    {
+        (tokens.len() - 1, "", cursor, cursor)
+    } else if tokens.len() >= 2 {
+        let last = &tokens[tokens.len() - 1];
+        (tokens.len() - 2, last.text.as_str(), last.start, cursor)
+    } else {
+        return vec![];
+    };
+
+    let mut candidates = Vec::new();
+
+    match cmd.name {
+        "model" => {
+            if arg_idx == 0 {
+                let subcmds = ["list", "refresh", "editor", "compaction"];
+                candidates = arg_candidates(
+                    &subcmds,
+                    arg_query,
+                    CompletionKind::Argument,
+                    replace_start,
+                    replace_end,
+                );
+                candidates.extend(model_candidates(ctx, arg_query, replace_start, replace_end));
+            } else if arg_idx == 1 {
+                let prev = tokens.get(1).map(|t| &t.text);
+                if prev.as_ref().map(|s| s.as_str()) == Some("editor")
+                    || prev.as_ref().map(|s| s.as_str()) == Some("compaction")
+                {
+                    candidates = model_candidates(ctx, arg_query, replace_start, replace_end);
+                    let extras = ["none", "clear"];
+                    candidates.extend(arg_candidates(
+                        &extras,
+                        arg_query,
+                        CompletionKind::Argument,
+                        replace_start,
+                        replace_end,
+                    ));
+                }
+            }
+        }
+        "approval" => {
+            if arg_idx == 0 {
+                let modes = ["auto", "ask", "smart", "mutations", "all", "chat"];
+                candidates = arg_candidates(
+                    &modes,
+                    arg_query,
+                    CompletionKind::Argument,
+                    replace_start,
+                    replace_end,
+                );
+            }
+        }
+        "config" => {
+            if arg_idx == 0 {
+                let subcmds = ["list", "set", "unset", "path"];
+                candidates = arg_candidates(
+                    &subcmds,
+                    arg_query,
+                    CompletionKind::Argument,
+                    replace_start,
+                    replace_end,
+                );
+            } else if arg_idx == 1 {
+                let prev = tokens.get(1).map(|t| &t.text);
+                if prev.as_ref().map(|s| s.as_str()) == Some("set")
+                    || prev.as_ref().map(|s| s.as_str()) == Some("unset")
+                {
+                    let keys = [
+                        "default_model",
+                        "editor_model",
+                        "compaction_model",
+                        "approval_mode",
+                        "local_url",
+                        "gateway_url",
+                        "custom_base_url",
+                        "openai_api_key",
+                        "anthropic_api_key",
+                        "gemini_api_key",
+                        "antigravity_api_key",
+                        "local_api_key",
+                        "gateway_api_key",
+                        "custom_api_key",
+                    ];
+                    candidates = arg_candidates(
+                        &keys,
+                        arg_query,
+                        CompletionKind::Argument,
+                        replace_start,
+                        replace_end,
+                    );
+                }
+            } else if arg_idx == 2 {
+                let prev = tokens.get(1).map(|t| &t.text);
+                let key = tokens.get(2).map(|t| &t.text);
+                if prev.as_ref().map(|s| s.as_str()) == Some("set") {
+                    if key.as_ref().map(|s| s.as_str()) == Some("approval_mode") {
+                        let modes = ["auto", "ask", "smart", "mutations", "all", "chat"];
+                        candidates = arg_candidates(
+                            &modes,
+                            arg_query,
+                            CompletionKind::Argument,
+                            replace_start,
+                            replace_end,
+                        );
+                    } else if key.as_ref().map(|s| s.as_str()) == Some("default_model")
+                        || key.as_ref().map(|s| s.as_str()) == Some("editor_model")
+                        || key.as_ref().map(|s| s.as_str()) == Some("compaction_model")
+                    {
+                        candidates = model_candidates(ctx, arg_query, replace_start, replace_end);
+                    }
+                }
+            }
+        }
+        "mcp" => {
+            if arg_idx == 0 {
+                let subcmds = [
+                    "list",
+                    "add",
+                    "remove",
+                    "enable",
+                    "disable",
+                    "tools",
+                    "status",
+                    "reload",
+                    "load",
+                    "unload",
+                    "inspect",
+                    "catalog-mode",
+                ];
+                candidates = arg_candidates(
+                    &subcmds,
+                    arg_query,
+                    CompletionKind::Argument,
+                    replace_start,
+                    replace_end,
+                );
+            } else if arg_idx == 1 {
+                let prev = tokens.get(1).map(|t| &t.text);
+                if matches!(
+                    prev.as_ref().map(|s| s.as_str()),
+                    Some("remove")
+                        | Some("enable")
+                        | Some("disable")
+                        | Some("load")
+                        | Some("unload")
+                        | Some("reload")
+                        | Some("inspect")
+                ) {
+                    for server in &ctx.mcp_servers {
+                        if let Some(score) = match_score(arg_query, server) {
+                            let _ = score;
+                            candidates.push(CompletionCandidate {
+                                value: server.clone(),
+                                label: server.clone(),
+                                description: "MCP server".into(),
+                                kind: CompletionKind::Argument,
+                                replace_start,
+                                replace_end,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    rank_and_truncate(candidates, arg_query, max_results)
+}

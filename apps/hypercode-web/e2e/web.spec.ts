@@ -473,4 +473,61 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		await page.getByRole('button', { name: 'Remove' }).click();
 		await expect(page.getByText('No MCP servers configured.')).toBeVisible({ timeout: 10000 });
 	});
+
+	test('slash-command argument completion', async ({ page }) => {
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 15000 });
+
+		const composer = page.getByPlaceholder('Describe a task for HyperCode...');
+		await composer.click();
+
+		// Type /approval and space to trigger argument completions
+		await composer.type('/approval ', { delay: 50 });
+		const popover = page.getByTestId('completion-popover');
+		await expect(popover).toBeVisible({ timeout: 5000 });
+		await expect(popover.getByText('auto', { exact: true })).toBeVisible();
+		await expect(popover.getByText('chat', { exact: true })).toBeVisible();
+
+		// Type partial match
+		await composer.type('au', { delay: 50 });
+		await expect(popover).toBeVisible({ timeout: 5000 });
+		await expect(popover.getByRole('option')).toHaveCount(1, { timeout: 5000 });
+		await expect(popover.getByText('auto', { exact: true })).toBeVisible();
+
+		// Tab to accept
+		await composer.press('Tab');
+		await expect(composer).toHaveValue('/approval auto', { timeout: 5000 });
+	});
+
+	test('@file workspace path completion', async ({ page }) => {
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 15000 });
+
+		const composer = page.getByPlaceholder('Describe a task for HyperCode...');
+		await composer.click();
+
+		// Type text with @file reference
+		await composer.type('Please inspect @not', { delay: 50 });
+		const popover = page.getByTestId('completion-popover');
+		await expect(popover).toBeVisible({ timeout: 5000 });
+		await expect(popover.getByText('notes.txt')).toBeVisible();
+
+		// Tab to accept
+		await composer.press('Tab');
+		await expect(composer).toHaveValue('Please inspect @notes.txt', { timeout: 5000 });
+	});
+
+	test('completions API auth and traversal check', async ({ page }) => {
+		// Unauthenticated request should return 401
+		const unauthRes = await page.request.get('/api/completions?q=@not');
+		expect(unauthRes.status()).toBe(401);
+
+		// Authenticated request with path traversal should return empty candidates
+		const authRes = await page.request.get('/api/completions?q=@../etc/passwd', {
+			headers: { Authorization: `Bearer ${AUTH_TOKEN}` }
+		});
+		expect(authRes.status()).toBe(200);
+		const authBody = await authRes.json();
+		expect(authBody.candidates).toEqual([]);
+	});
 });

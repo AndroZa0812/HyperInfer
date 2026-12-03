@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { webApi } from '#lib/api';
 	import type {
+	CompletionCandidate,
 		DiscoveredModelInfo,
 		GitDiffResponse,
 		McpServerView,
@@ -56,6 +57,16 @@
 	let paletteDismissed = $state(false);
 	let paletteSelectedIndex = $state(0);
 
+	// Server-backed completions (slash command args, @file refs)
+	let completionCandidates = $state<CompletionCandidate[]>([]);
+	let completionSelectedIndex = $state(0);
+	let completionDismissed = $state(false);
+	let completionReqId = 0;
+	let completionTimer: ReturnType<typeof setTimeout> | null = null;
+	let completionSourceText = '';
+	let completionSourceCursor: number | null = null;
+	let composerEl = $state<HTMLTextAreaElement | null>(null);
+
 	// Live session settings (updated by /model, /approval, /compact commands)
 	let activeApprovalMode = $state<string | null>(null);
 	let lastCompacted = $state<{ before: number; after: number } | null>(null);
@@ -79,6 +90,11 @@
 	// Derived: is the palette currently open?
 	let paletteOpen = $derived(
 		paletteQuery !== null && !paletteDismissed && filteredCommands.length > 0 && !streaming
+	);
+
+	// Derived: is the completion popover currently open?
+	let completionOpen = $derived(
+		!paletteOpen && !completionDismissed && completionCandidates.length > 0 && !streaming
 	);
 
 	let rightTab = $state<'diffs' | 'output' | 'subagents' | 'mcp'>('diffs');
@@ -302,6 +318,96 @@
 		} else {
 			promptText = '/' + cmd.name + (takesArgs ? ' ' : '');
 			paletteDismissed = true;
+			// If we just inserted a command with a trailing space, trigger arg completions
+			if (takesArgs) {
+				scheduleCompletions(promptText, promptText.length, true);
+			}
+		}
+	}
+
+	function shouldFetchCompletions(text: string, cursorUtf16: number): boolean {
+		const before = text.slice(0, cursorUtf16);
+		// @file reference anywhere
+		if (/(?:^|\s)@[^\s]*$/.test(before)) {
+			return true;
+		}
+		// Slash command arguments
+		if (before.trimStart().startsWith('/') && /\s/.test(before.trimStart())) {
+			return true;
+		}
+		return false;
+	}
+
+	function scheduleCompletions(text: string, cursorUtf16?: number, immediate = false) {
+		if (completionTimer !== null) {
+			clearTimeout(completionTimer);
+			completionTimer = null;
+		}
+		const pos = cursorUtf16 ?? composerEl?.selectionStart ?? text.length;
+		const reqId = ++completionReqId;
+		if (streaming || !shouldFetchCompletions(text, pos)) {
+			completionCandidates = [];
+			completionSourceText = '';
+			completionSourceCursor = null;
+			return;
+		}
+		const cursorChars = Array.from(text.slice(0, pos)).length;
+		const doFetch = () => {
+			webApi
+				.getCompletions(text, cursorChars, activeSessionId ?? undefined)
+				.then((res) => {
+					if (reqId === completionReqId) {
+						completionCandidates = res.candidates;
+						completionSourceText = text;
+						completionSourceCursor = pos;
+						completionSelectedIndex = 0;
+					}
+				})
+				.catch(() => {
+					if (reqId === completionReqId) {
+						completionCandidates = [];
+					}
+				});
+		};
+		if (immediate) {
+			doFetch();
+		} else {
+			completionCandidates = [];
+			completionTimer = setTimeout(doFetch, 30);
+		}
+	}
+
+	function handleComposerCursorChange() {
+		const pos = composerEl?.selectionStart ?? promptText.length;
+		if (pos !== completionSourceCursor && (completionCandidates.length > 0 || completionTimer !== null)) {
+			scheduleCompletions(promptText, pos);
+		}
+	}
+
+	function applyCompletionCandidate(cand: CompletionCandidate) {
+		const currentCursor = composerEl?.selectionStart ?? promptText.length;
+		if (completionSourceText !== promptText || completionSourceCursor !== currentCursor) {
+			completionCandidates = [];
+			completionDismissed = true;
+			completionSourceText = '';
+			completionSourceCursor = null;
+			return;
+		}
+		const chars = Array.from(promptText);
+		const start = Math.min(Math.max(cand.replace_start, 0), chars.length);
+		const end = Math.min(Math.max(cand.replace_end, start), chars.length);
+		const nextText = chars.slice(0, start).join('') + cand.value + chars.slice(end).join('');
+		const nextCursorUtf16 = (chars.slice(0, start).join('') + cand.value).length;
+		promptText = nextText;
+		requestAnimationFrame(() => {
+			composerEl?.focus();
+			composerEl?.setSelectionRange(nextCursorUtf16, nextCursorUtf16);
+		});
+		if (cand.kind === 'directory' || cand.value.endsWith('/') || cand.value.endsWith(' ')) {
+			scheduleCompletions(nextText, nextCursorUtf16, true);
+		} else {
+			completionCandidates = [];
+			completionDismissed = true;
 		}
 	}
 
@@ -324,6 +430,14 @@
 		const sid = activeSessionId!;
 
 		promptText = '';
+		completionCandidates = [];
+		completionReqId++;
+		if (completionTimer !== null) {
+			clearTimeout(completionTimer);
+			completionTimer = null;
+		}
+		completionSourceText = '';
+		completionSourceCursor = null;
 		streamError = '';
 		streaming = true;
 		streamingDelta = '';
@@ -822,54 +936,117 @@
 					</div>
 				{/if}
 
+				{#if completionOpen}
+					<div
+						role="listbox"
+						aria-label="Completions"
+						data-testid="completion-popover"
+						class="absolute bottom-full left-0 right-0 mb-2 bg-[var(--surface-container)] border border-[var(--ghost-border)] rounded-xl shadow-lg max-h-64 overflow-y-auto z-10"
+					>
+						{#each completionCandidates as cand, i}
+							<button
+								type="button"
+								role="option"
+								aria-selected={i === completionSelectedIndex}
+								onclick={() => applyCompletionCandidate(cand)}
+								class="w-full text-left px-4 py-3 text-sm cursor-pointer transition-colors {i === completionSelectedIndex
+									? 'bg-[var(--primary)]/15 text-[var(--primary)]'
+									: 'text-[var(--on-surface)] hover:bg-[var(--surface-container-low)]'}"
+							>
+								<div class="flex items-center gap-2">
+									<span class="font-mono font-semibold">{cand.label}</span>
+									<span class="text-xs text-[var(--on-surface-variant)] bg-[var(--surface-container-low)] px-1.5 py-0.5 rounded">{cand.kind}</span>
+								</div>
+								{#if cand.description}
+									<p class="text-xs text-[var(--on-surface-variant)] mt-0.5">{cand.description}</p>
+								{/if}
+							</button>
+						{/each}
+					</div>
+				{/if}
+
 				<form
 					onsubmit={sendPrompt}
 					class="p-4 border-t border-[var(--ghost-border)] bg-[var(--surface-container-lowest)] flex gap-2 items-end"
 				>
-					<textarea
-						bind:value={promptText}
-						rows="2"
-						placeholder="Describe a task for HyperCode..."
-						disabled={streaming}
-						oninput={() => {
-							paletteDismissed = false;
-							paletteSelectedIndex = 0;
-						}}
-						onkeydown={(e) => {
-							if (paletteOpen) {
-								if (e.key === 'ArrowDown') {
-									e.preventDefault();
-									paletteSelectedIndex = (paletteSelectedIndex + 1) % filteredCommands.length;
-								} else if (e.key === 'ArrowUp') {
-									e.preventDefault();
-									paletteSelectedIndex = (paletteSelectedIndex - 1 + filteredCommands.length) % filteredCommands.length;
-								} else if (e.key === 'Tab') {
-									e.preventDefault();
-									applyPaletteSelection(filteredCommands[paletteSelectedIndex], false);
-								} else if (e.key === 'Escape') {
-									e.preventDefault();
-									paletteDismissed = true;
-								} else if (e.key === 'Enter' && !e.shiftKey) {
-									e.preventDefault();
-									const typed = promptText.trim().slice(1).toLowerCase();
-									const isExact = filteredCommands.some(
-										(c) => c.name === typed || c.aliases.includes(typed)
-									);
-									if (isExact) {
-										sendPrompt();
-									} else {
-										applyPaletteSelection(filteredCommands[paletteSelectedIndex], true);
-									}
-								}
-							} else {
-								if (e.key === 'Enter' && !e.shiftKey) {
-									e.preventDefault();
+				<textarea
+					bind:this={composerEl}
+					bind:value={promptText}
+					rows="2"
+					placeholder="Describe a task for HyperCode..."
+					disabled={streaming}
+					onclick={() => handleComposerCursorChange()}
+					onkeyup={(e) => {
+						if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End' || e.key === 'PageUp' || e.key === 'PageDown' || ((!completionOpen && !paletteOpen) && (e.key === 'ArrowUp' || e.key === 'ArrowDown'))) {
+							handleComposerCursorChange();
+						}
+					}}
+					oninput={() => {
+						paletteDismissed = false;
+						paletteSelectedIndex = 0;
+						completionDismissed = false;
+						scheduleCompletions(promptText);
+					}}
+					onkeydown={(e) => {
+						if (paletteOpen) {
+							if (e.key === 'ArrowDown') {
+								e.preventDefault();
+								paletteSelectedIndex = (paletteSelectedIndex + 1) % filteredCommands.length;
+							} else if (e.key === 'ArrowUp') {
+								e.preventDefault();
+								paletteSelectedIndex = (paletteSelectedIndex - 1 + filteredCommands.length) % filteredCommands.length;
+							} else if (e.key === 'Tab') {
+								e.preventDefault();
+								applyPaletteSelection(filteredCommands[paletteSelectedIndex], false);
+							} else if (e.key === 'Escape') {
+								e.preventDefault();
+								paletteDismissed = true;
+							} else if (e.key === 'Enter' && !e.shiftKey) {
+								e.preventDefault();
+								const typed = promptText.trim().slice(1).toLowerCase();
+								const isExact = filteredCommands.some(
+									(c) => c.name === typed || c.aliases.includes(typed)
+								);
+								if (isExact) {
 									sendPrompt();
+								} else {
+									applyPaletteSelection(filteredCommands[paletteSelectedIndex], true);
 								}
 							}
-						}}
-						class="flex-1 px-4 py-2.5 bg-[var(--surface-container-low)] text-[var(--on-surface)] placeholder:text-[var(--outline)] rounded-lg border-b-2 border-b-[var(--outline-variant)] focus:border-b-[var(--primary)] outline-none text-sm resize-none"
-					></textarea>
+						} else if (completionOpen) {
+							if (e.key === 'ArrowDown') {
+								e.preventDefault();
+								completionSelectedIndex = (completionSelectedIndex + 1) % completionCandidates.length;
+							} else if (e.key === 'ArrowUp') {
+								e.preventDefault();
+								completionSelectedIndex = (completionSelectedIndex - 1 + completionCandidates.length) % completionCandidates.length;
+							} else if (e.key === 'Tab') {
+								e.preventDefault();
+								applyCompletionCandidate(completionCandidates[completionSelectedIndex]);
+							} else if (e.key === 'Escape') {
+								e.preventDefault();
+								completionDismissed = true;
+							} else if (e.key === 'Enter' && !e.shiftKey) {
+								e.preventDefault();
+								const cand = completionCandidates[completionSelectedIndex];
+								const chars = Array.from(promptText);
+								const currentToken = chars.slice(cand.replace_start, cand.replace_end).join('');
+								if (promptText.trimStart().startsWith('/') && currentToken === cand.value) {
+									completionCandidates = [];
+									sendPrompt();
+								} else {
+									applyCompletionCandidate(cand);
+								}
+							}
+						} else {
+							if (e.key === 'Enter' && !e.shiftKey) {
+								e.preventDefault();
+								sendPrompt();
+							}
+						}
+					}}
+					class="flex-1 px-4 py-2.5 bg-[var(--surface-container-low)] text-[var(--on-surface)] placeholder:text-[var(--outline)] rounded-lg border-b-2 border-b-[var(--outline-variant)] focus:border-b-[var(--primary)] outline-none text-sm resize-none"
+				></textarea>
 					{#if streaming}
 						<Button variant="secondary" onclick={cancelTurn}>Cancel</Button>
 					{:else}
