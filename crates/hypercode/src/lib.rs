@@ -32,6 +32,7 @@ pub mod sandbox;
 pub mod tool;
 pub mod tools;
 pub mod tui;
+pub mod tui_markdown;
 pub mod web;
 pub(crate) mod web_mcp;
 

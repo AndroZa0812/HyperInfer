@@ -24,6 +24,7 @@
 	import ModelSelector from '#lib/ModelSelector.svelte';
 	import McpPanel from '#lib/McpPanel.svelte';
 	import GatewayModal from '#lib/GatewayModal.svelte';
+	import RichMarkdown from '#lib/RichMarkdown.svelte';
 	import type { GatewayStatus } from '#lib/types';
 
 	let theme = $state<'light' | 'dark'>('dark');
@@ -51,6 +52,32 @@
 	let currentStep = $state(0);
 	let lastUsage = $state<{ input: number; output: number; steps: number } | null>(null);
 	let streamError = $state('');
+
+	// Live activity indicators
+	let activePhase = $state<string>('idle');
+	let activePhaseLabel = $state<string>('');
+	let phaseStartedAt = $state<number>(0);
+	let elapsedSeconds = $state<number>(0);
+	let activeToolRun = $state<{ tool_name: string; target: string } | null>(null);
+
+	$effect(() => {
+		if (!streaming || phaseStartedAt === 0) {
+			return;
+		}
+		const interval = setInterval(() => {
+			elapsedSeconds = Math.max(0, (Date.now() - phaseStartedAt) / 1000);
+		}, 100);
+		return () => clearInterval(interval);
+	});
+
+	function formatElapsed(sec: number): string {
+		if (sec >= 60) {
+			const m = Math.floor(sec / 60);
+			const s = Math.floor(sec % 60);
+			return `${m}m ${String(s).padStart(2, '0')}s`;
+		}
+		return `${sec.toFixed(1)}s`;
+	}
 
 	// Slash command palette state
 	let slashCommands = $state<SlashCommandInfo[]>([]);
@@ -442,6 +469,11 @@
 		streaming = true;
 		streamingDelta = '';
 		currentStep = 0;
+		activePhase = 'waiting_for_model';
+		activePhaseLabel = 'Waiting for model...';
+		phaseStartedAt = Date.now();
+		elapsedSeconds = 0;
+		activeToolRun = null;
 
 		messages = [
 			...messages,
@@ -462,6 +494,26 @@
 					case 'assistant_delta':
 						streamingDelta += ev.text;
 						break;
+					case 'phase_changed':
+						if (ev.phase !== activePhase || ev.label !== activePhaseLabel) {
+							activePhase = ev.phase;
+							activePhaseLabel = ev.label;
+							phaseStartedAt = Date.now();
+							elapsedSeconds = 0;
+						}
+						if (ev.phase !== 'running_tool') {
+							activeToolRun = null;
+						}
+						break;
+					case 'tool_started':
+						activeToolRun = { tool_name: ev.tool_name, target: ev.target };
+						activePhase = 'running_tool';
+						activePhaseLabel = ev.target
+							? `Running ${ev.tool_name} (${ev.target})...`
+							: `Running ${ev.tool_name}...`;
+						phaseStartedAt = Date.now();
+						elapsedSeconds = 0;
+						break;
 					case 'tool_approval_required':
 						pendingApprovals = [
 							...pendingApprovals,
@@ -473,6 +525,10 @@
 								reason: ev.reason
 							}
 						];
+						activePhase = 'awaiting_approval';
+						activePhaseLabel = 'Awaiting approval...';
+						phaseStartedAt = Date.now();
+						elapsedSeconds = 0;
 						break;
 					case 'tool_approval_resolved':
 						pendingApprovals = pendingApprovals.filter(
@@ -554,6 +610,11 @@
 						break;
 					case 'turn_completed':
 						streaming = false;
+						activePhase = 'idle';
+						activePhaseLabel = '';
+						phaseStartedAt = 0;
+						elapsedSeconds = 0;
+						activeToolRun = null;
 						messages = [
 							...messages,
 							{
@@ -577,6 +638,11 @@
 						break;
 					case 'error':
 						streaming = false;
+						activePhase = 'idle';
+						activePhaseLabel = '';
+						phaseStartedAt = 0;
+						elapsedSeconds = 0;
+						activeToolRun = null;
 						streamError = ev.message;
 						break;
 				}
@@ -585,6 +651,11 @@
 			streamError = err instanceof Error ? err.message : 'Streaming failed';
 		} finally {
 			streaming = false;
+			activePhase = 'idle';
+			activePhaseLabel = '';
+			phaseStartedAt = 0;
+			elapsedSeconds = 0;
+			activeToolRun = null;
 			pendingApprovals = [];
 		}
 	}
@@ -721,7 +792,15 @@
 				<div class="flex items-center gap-3">
 					<h1 class="text-sm font-semibold text-[var(--on-surface)]">Interactive Agent</h1>
 					{#if streaming}
-						<Badge variant="info" label={`Running (step ${currentStep || 1})`} />
+						<div data-testid="live-status-indicator" class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--primary)]/15 border border-[var(--primary)]/30">
+							<span class="relative flex h-2 w-2">
+								<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--primary)] opacity-75"></span>
+								<span class="relative inline-flex rounded-full h-2 w-2 bg-[var(--primary)]"></span>
+							</span>
+							<span class="text-xs font-medium text-[var(--primary)]">{activePhaseLabel || 'Waiting for model...'}</span>
+							<span data-testid="live-elapsed-timer" class="text-xs font-mono text-[var(--on-surface-variant)]">{formatElapsed(elapsedSeconds)}</span>
+							<span class="text-xs text-[var(--on-surface-variant)]">(step {currentStep || 1})</span>
+						</div>
 					{:else if lastUsage}
 						<span class="text-xs font-mono text-[var(--on-surface-variant)]">
 							{lastUsage.steps} steps · {lastUsage.input} in / {lastUsage.output} out
@@ -849,7 +928,11 @@
 								<p class="text-[10px] uppercase tracking-wider text-[var(--on-surface-variant)] mb-1">
 									{msg.role}
 								</p>
-								<div class="whitespace-pre-wrap break-words font-sans">{msg.content}</div>
+								{#if msg.role === 'assistant'}
+									<RichMarkdown content={msg.content} {theme} />
+								{:else}
+									<div class="whitespace-pre-wrap break-words font-sans">{msg.content}</div>
+								{/if}
 							</div>
 						</div>
 					{/if}
@@ -861,8 +944,19 @@
 							<p class="text-[10px] uppercase tracking-wider text-[var(--primary)] mb-1">
 								assistant (streaming)
 							</p>
-							<div class="whitespace-pre-wrap break-words">{streamingDelta}</div>
+							<RichMarkdown content={streamingDelta} streaming={true} {theme} />
 						</div>
+					</div>
+				{/if}
+
+				{#if streaming}
+					<div data-testid="live-activity-bar" class="flex items-center gap-2 px-4 py-2 text-xs text-[var(--on-surface-variant)] bg-[var(--surface-container-lowest)] border-t border-[var(--ghost-border)]">
+						<span class="relative flex h-1.5 w-1.5">
+							<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--primary)] opacity-75"></span>
+							<span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-[var(--primary)]"></span>
+						</span>
+						<span>{activePhaseLabel || 'Waiting for model...'}</span>
+						<span class="font-mono">{formatElapsed(elapsedSeconds)}</span>
 					</div>
 				{/if}
 

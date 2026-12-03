@@ -2,11 +2,15 @@
 //! and interactive line reading with resize detection.
 
 use std::io::{self, IsTerminal, Write};
+use std::time::{Duration, Instant};
 
+use crate::agent::AgentPhase;
 use crate::line_editor::{EditorAction, LineEditor};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::commands::filter_commands;
+
+pub use crate::tui_markdown::{format_latex_for_terminal, render_markdown_for_terminal};
 
 /// Terminal dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -924,6 +928,74 @@ pub fn read_interactive_line(viewport: &mut TuiViewport) -> io::Result<Option<St
     }
 }
 
+/// Live activity state for rendering spinner + phase + elapsed time.
+pub struct LiveActivityState {
+    pub phase: AgentPhase,
+    pub detail: Option<String>,
+    pub started_at: Instant,
+    pub frame: usize,
+}
+
+impl LiveActivityState {
+    pub const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+    pub fn new() -> Self {
+        Self {
+            phase: AgentPhase::Idle,
+            detail: None,
+            started_at: Instant::now(),
+            frame: 0,
+        }
+    }
+
+    pub fn set_phase(&mut self, phase: AgentPhase, detail: Option<String>) {
+        let changed = self.phase != phase || self.detail != detail;
+        self.phase = phase;
+        self.detail = detail;
+        if changed {
+            self.started_at = Instant::now();
+        }
+        self.frame = (self.frame + 1) % Self::SPINNER_FRAMES.len();
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started_at.elapsed()
+    }
+
+    pub fn format_elapsed(duration: Duration) -> String {
+        let secs = duration.as_secs();
+        if secs < 60 {
+            format!("{:.1}s", duration.as_secs_f64())
+        } else {
+            format!("{}m {:02}s", secs / 60, secs % 60)
+        }
+    }
+
+    pub fn format_status_line_at(&self, elapsed: Duration) -> String {
+        match self.phase {
+            AgentPhase::Idle => String::new(),
+            _ => {
+                let spinner = Self::SPINNER_FRAMES[self.frame];
+                let label = match &self.detail {
+                    Some(d) => format!("{}: {}", self.phase.as_str(), d),
+                    None => self.phase.as_str().to_string(),
+                };
+                format!("{} {} ({})", spinner, label, Self::format_elapsed(elapsed))
+            }
+        }
+    }
+
+    pub fn format_status_line(&self) -> String {
+        self.format_status_line_at(self.elapsed())
+    }
+}
+
+impl Default for LiveActivityState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1425,5 +1497,64 @@ mod tests {
         let applied = vp.apply_selected_completion();
         assert!(applied);
         assert_eq!(vp.input_buffer, "check @src/main.rs");
+    }
+
+    #[test]
+    fn test_live_activity_state_status_lines_and_elapsed() {
+        use crate::agent::AgentPhase;
+        use std::time::Duration;
+
+        let mut state = LiveActivityState::new();
+
+        // Idle produces empty status line
+        state.set_phase(AgentPhase::Idle, None);
+        assert_eq!(state.format_status_line_at(Duration::from_secs(0)), "");
+
+        // WaitingForModel
+        state.set_phase(AgentPhase::WaitingForModel, None);
+        let line = state.format_status_line_at(Duration::from_secs_f64(1.5));
+        assert!(line.contains("waiting_for_model"));
+        assert!(line.contains("1.5s"));
+
+        // Thinking with detail
+        state.set_phase(AgentPhase::Thinking, Some("analyzing code".to_string()));
+        let line = state.format_status_line_at(Duration::from_secs_f64(2.3));
+        assert!(line.contains("thinking"));
+        assert!(line.contains("analyzing code"));
+        assert!(line.contains("2.3s"));
+
+        // RunningTool with detail
+        state.set_phase(AgentPhase::RunningTool, Some("grep".to_string()));
+        let line = state.format_status_line_at(Duration::from_secs_f64(0.7));
+        assert!(line.contains("running_tool"));
+        assert!(line.contains("grep"));
+        assert!(line.contains("0.7s"));
+
+        // AwaitingApproval with detail
+        state.set_phase(
+            AgentPhase::AwaitingApproval,
+            Some("rm -rf /tmp".to_string()),
+        );
+        let line = state.format_status_line_at(Duration::from_secs_f64(3.1));
+        assert!(line.contains("awaiting_approval"));
+        assert!(line.contains("rm -rf /tmp"));
+        assert!(line.contains("3.1s"));
+
+        // Spinner frames cycle
+        let frame0 = state.frame;
+        state.set_phase(AgentPhase::Thinking, Some("x".to_string()));
+        assert_ne!(state.frame, frame0);
+
+        // format_elapsed < 60s
+        assert_eq!(
+            LiveActivityState::format_elapsed(Duration::from_secs_f64(45.6)),
+            "45.6s"
+        );
+
+        // format_elapsed >= 60s
+        assert_eq!(
+            LiveActivityState::format_elapsed(Duration::from_secs(125)),
+            "2m 05s"
+        );
     }
 }

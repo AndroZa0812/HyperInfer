@@ -360,7 +360,9 @@ impl EventSink for A2aEventSink {
             AgentEvent::TurnStarted { .. }
             | AgentEvent::ToolApprovalChecked { .. }
             | AgentEvent::TurnCompleted { .. }
-            | AgentEvent::AssistantDelta { .. } => return,
+            | AgentEvent::AssistantDelta { .. }
+            | AgentEvent::PhaseChanged { .. }
+            | AgentEvent::ToolStarted { .. } => return,
         };
 
         let tasks = self.tasks.clone();
