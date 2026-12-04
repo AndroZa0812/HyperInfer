@@ -80,6 +80,8 @@ fn git(args: &[&str], index: Option<&str>, cwd: &PathBuf) -> Result<String, Stri
         .env_remove("GIT_WORK_TREE");
     if let Some(i) = index {
         c.env("GIT_INDEX_FILE", i);
+    } else {
+        c.env_remove("GIT_INDEX_FILE");
     }
     let out = c.output().map_err(|e| format!("git failed: {}", e))?;
     if !out.status.success() {
@@ -107,6 +109,7 @@ impl CheckpointManager {
             .current_dir(&workspace_root)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
             .output()
             .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
             .unwrap_or(false);
@@ -578,6 +581,9 @@ mod tests {
         let out = Command::new("git")
             .args(args)
             .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
             .output()
             .map_err(|e| format!("git failed: {}", e))?;
         if !out.status.success() {
