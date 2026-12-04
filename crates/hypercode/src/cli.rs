@@ -38,7 +38,7 @@ pub struct LoginCommand {
 }
 
 /// Parsed command-line options for the `hypercode` binary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CliOptions {
     pub model: Option<String>,
     pub editor_model: Option<String>,
@@ -65,6 +65,8 @@ pub struct CliOptions {
     pub models_search: Option<String>,
     pub login_command: Option<LoginCommand>,
     pub resume: Option<String>,
+    pub worktree: Option<String>,
+    pub max_cost_usd: Option<f64>,
 }
 
 impl Default for CliOptions {
@@ -98,6 +100,8 @@ impl Default for CliOptions {
             models_search: None,
             login_command: None,
             resume: None,
+            worktree: None,
+            max_cost_usd: None,
         }
     }
 }
@@ -110,47 +114,56 @@ impl CliOptions {
         S: Into<String>,
     {
         let mut opts = Self::default();
-        let mut iter = args.into_iter().map(Into::into).peekable();
+        let args: Vec<String> = args.into_iter().map(Into::into).collect();
+        let mut i = 0;
 
-        while let Some(arg) = iter.next() {
+        while i < args.len() {
+            let arg = &args[i];
             match arg.as_str() {
                 "-h" | "--help" => {
                     opts.show_help = true;
                 }
                 "-m" | "--model" | "--architect-model" => {
-                    opts.model = Some(
-                        iter.next()
-                            .ok_or_else(|| "Missing value for --model".to_string())?,
-                    );
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --model".to_string());
+                    }
+                    opts.model = Some(args[i].clone());
                 }
                 "--editor-model" => {
-                    opts.editor_model = Some(
-                        iter.next()
-                            .ok_or_else(|| "Missing value for --editor-model".to_string())?,
-                    );
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --editor-model".to_string());
+                    }
+                    opts.editor_model = Some(args[i].clone());
                 }
                 "--compaction-model" => {
-                    opts.compaction_model = Some(
-                        iter.next()
-                            .ok_or_else(|| "Missing value for --compaction-model".to_string())?,
-                    );
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --compaction-model".to_string());
+                    }
+                    opts.compaction_model = Some(args[i].clone());
                 }
                 "-p" | "--prompt" => {
-                    opts.prompt = Some(
-                        iter.next()
-                            .ok_or_else(|| "Missing value for --prompt".to_string())?,
-                    );
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --prompt".to_string());
+                    }
+                    opts.prompt = Some(args[i].clone());
                 }
                 "-w" | "--workspace" => {
-                    let path = iter
-                        .next()
-                        .ok_or_else(|| "Missing value for --workspace".to_string())?;
-                    opts.workspace = PathBuf::from(path);
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --workspace".to_string());
+                    }
+                    opts.workspace = PathBuf::from(&args[i]);
                 }
                 "--approval" => {
-                    let val = iter
-                        .next()
-                        .ok_or_else(|| "Missing value for --approval".to_string())?;
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --approval".to_string());
+                    }
+                    let val = &args[i];
                     opts.approval_mode = match val.as_str() {
                         "auto" => ApprovalMode::AutoApprove,
                         "smart" => ApprovalMode::SmartSandbox,
@@ -166,44 +179,53 @@ impl CliOptions {
                     opts.approval_mode_explicit = true;
                 }
                 "--openshell" => {
-                    opts.openshell_sandbox = Some(
-                        iter.next()
-                            .ok_or_else(|| "Missing value for --openshell".to_string())?,
-                    );
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --openshell".to_string());
+                    }
+                    opts.openshell_sandbox = Some(args[i].clone());
                 }
                 "--local-url" => {
-                    opts.local_url = Some(
-                        iter.next()
-                            .ok_or_else(|| "Missing value for --local-url".to_string())?,
-                    );
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --local-url".to_string());
+                    }
+                    opts.local_url = Some(args[i].clone());
                 }
                 "--max-steps" => {
-                    let raw = iter
-                        .next()
-                        .ok_or_else(|| "Missing value for --max-steps".to_string())?;
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --max-steps".to_string());
+                    }
+                    let raw = &args[i];
                     opts.max_steps = raw
                         .parse::<usize>()
                         .map_err(|_| format!("Invalid --max-steps value: '{}'", raw))?;
                 }
                 "--a2a-port" => {
-                    let raw = iter
-                        .next()
-                        .ok_or_else(|| "Missing value for --a2a-port".to_string())?;
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --a2a-port".to_string());
+                    }
+                    let raw = &args[i];
                     opts.a2a_port = Some(
                         raw.parse::<u16>()
                             .map_err(|_| format!("Invalid --a2a-port value: '{}'", raw))?,
                     );
                 }
                 "--a2a-bind" => {
-                    opts.a2a_bind = iter
-                        .next()
-                        .ok_or_else(|| "Missing value for --a2a-bind".to_string())?;
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --a2a-bind".to_string());
+                    }
+                    opts.a2a_bind = args[i].clone();
                 }
                 "--a2a-token" => {
-                    opts.a2a_token = Some(
-                        iter.next()
-                            .ok_or_else(|| "Missing value for --a2a-token".to_string())?,
-                    );
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --a2a-token".to_string());
+                    }
+                    opts.a2a_token = Some(args[i].clone());
                 }
                 "--a2a-stdio" => {
                     opts.a2a_stdio = true;
@@ -212,19 +234,22 @@ impl CliOptions {
                     opts.web_port = Some(3200);
                 }
                 "--web-port" | "--port" => {
-                    let raw = iter
-                        .next()
-                        .ok_or_else(|| "Missing value for --port".to_string())?;
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --port".to_string());
+                    }
+                    let raw = &args[i];
                     opts.web_port = Some(
                         raw.parse::<u16>()
                             .map_err(|_| format!("Invalid --port value: '{}'", raw))?,
                     );
                 }
                 "--token" => {
-                    opts.web_token = Some(
-                        iter.next()
-                            .ok_or_else(|| "Missing value for --token".to_string())?,
-                    );
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --token".to_string());
+                    }
+                    opts.web_token = Some(args[i].clone());
                 }
                 "--no-open" => {
                     opts.web_no_open = true;
@@ -233,35 +258,87 @@ impl CliOptions {
                     opts.use_rtk = true;
                 }
                 "--resume" => {
-                    if iter.peek().is_some_and(|next| !next.starts_with('-')) {
-                        opts.resume = Some(iter.next().unwrap().to_string());
+                    if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                        i += 1;
+                        opts.resume = Some(args[i].clone());
                     } else {
                         opts.resume = Some("latest".to_string());
                     }
+                }
+                "--worktree" => {
+                    // Optional value: if next arg exists and doesn't start with '-', use it
+                    i += 1;
+                    if i < args.len() && !args[i].starts_with('-') {
+                        let val = &args[i];
+                        // Validate worktree name
+                        if let Err(e) = crate::worktree::validate_worktree_name(val) {
+                            return Err(format!("Invalid worktree name '{}': {}", val, e));
+                        }
+                        opts.worktree = Some(val.clone());
+                    } else {
+                        // No next arg or next arg starts with '-', generate default name
+                        let default_name =
+                            format!("wt-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                        opts.worktree = Some(default_name);
+                        if i < args.len() {
+                            // Don't increment i, process the flag in next iteration
+                            i -= 1;
+                        }
+                    }
+                }
+                "--max-cost-usd" => {
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --max-cost-usd".to_string());
+                    }
+                    let raw = &args[i];
+                    let val: f64 = raw
+                        .parse()
+                        .map_err(|_| format!("Invalid --max-cost-usd value: '{}'", raw))?;
+                    if val.is_nan() || val.is_infinite() {
+                        return Err(format!(
+                            "Invalid --max-cost-usd value: '{}' (must be finite)",
+                            raw
+                        ));
+                    }
+                    if val < 0.0 {
+                        return Err(format!(
+                            "Invalid --max-cost-usd value: '{}' (must be non-negative)",
+                            raw
+                        ));
+                    }
+                    opts.max_cost_usd = Some(val);
                 }
                 other if other.starts_with('-') => {
                     return Err(format!("Unknown flag: '{}'. Use --help for usage.", other));
                 }
                 "config" if opts.prompt.is_none() && opts.config_command.is_none() => {
                     // Parse config subcommand
-                    let sub = iter.next();
-                    match sub.as_deref() {
+                    i += 1;
+                    let sub = if i < args.len() { Some(&args[i]) } else { None };
+                    match sub.map(|s| s.as_str()) {
                         None | Some("list") => {
                             opts.config_command = Some(ConfigCommand::List);
                         }
                         Some("set") => {
-                            let key = iter
-                                .next()
-                                .ok_or_else(|| "Missing key for 'config set'".to_string())?;
-                            let value = iter
-                                .next()
-                                .ok_or_else(|| "Missing value for 'config set'".to_string())?;
+                            i += 1;
+                            if i >= args.len() {
+                                return Err("Missing key for 'config set'".to_string());
+                            }
+                            let key = args[i].clone();
+                            i += 1;
+                            if i >= args.len() {
+                                return Err("Missing value for 'config set'".to_string());
+                            }
+                            let value = args[i].clone();
                             opts.config_command = Some(ConfigCommand::Set { key, value });
                         }
                         Some("unset") => {
-                            let key = iter
-                                .next()
-                                .ok_or_else(|| "Missing key for 'config unset'".to_string())?;
+                            i += 1;
+                            if i >= args.len() {
+                                return Err("Missing key for 'config unset'".to_string());
+                            }
+                            let key = args[i].clone();
                             opts.config_command = Some(ConfigCommand::Unset { key });
                         }
                         Some("path") => {
@@ -278,19 +355,22 @@ impl CliOptions {
                 "models" if opts.prompt.is_none() => {
                     opts.models = true;
                     // Parse optional --provider and --search flags
-                    while let Some(flag) = iter.next() {
-                        match flag.as_str() {
+                    while i + 1 < args.len() {
+                        i += 1;
+                        match args[i].as_str() {
                             "--provider" => {
-                                opts.models_provider =
-                                    Some(iter.next().ok_or_else(|| {
-                                        "Missing value for --provider".to_string()
-                                    })?);
+                                i += 1;
+                                if i >= args.len() {
+                                    return Err("Missing value for --provider".to_string());
+                                }
+                                opts.models_provider = Some(args[i].clone());
                             }
                             "--search" => {
-                                opts.models_search = Some(
-                                    iter.next()
-                                        .ok_or_else(|| "Missing value for --search".to_string())?,
-                                );
+                                i += 1;
+                                if i >= args.len() {
+                                    return Err("Missing value for --search".to_string());
+                                }
+                                opts.models_search = Some(args[i].clone());
                             }
                             other => {
                                 return Err(format!(
@@ -305,21 +385,24 @@ impl CliOptions {
                     // Parse login subcommand: login --gateway <url> --key <vkey>
                     let mut gateway_url = None;
                     let mut api_key = None;
-                    loop {
-                        match iter.next() {
-                            Some(s) if s == "--gateway" || s == "--url" => {
-                                gateway_url =
-                                    Some(iter.next().ok_or_else(|| {
-                                        "Missing value for --gateway".to_string()
-                                    })?);
+                    while i + 1 < args.len() {
+                        i += 1;
+                        match args[i].as_str() {
+                            "--gateway" | "--url" => {
+                                i += 1;
+                                if i >= args.len() {
+                                    return Err("Missing value for --gateway".to_string());
+                                }
+                                gateway_url = Some(args[i].clone());
                             }
-                            Some(s) if s == "--key" || s == "--api-key" => {
-                                api_key = Some(
-                                    iter.next()
-                                        .ok_or_else(|| "Missing value for --key".to_string())?,
-                                );
+                            "--key" | "--api-key" => {
+                                i += 1;
+                                if i >= args.len() {
+                                    return Err("Missing value for --key".to_string());
+                                }
+                                api_key = Some(args[i].clone());
                             }
-                            Some(other) if other.starts_with('-') => {
+                            other if other.starts_with('-') => {
                                 return Err(format!(
                                     "Unknown flag '{}' after 'login'. Use --gateway and --key.",
                                     other
@@ -348,6 +431,7 @@ impl CliOptions {
                     }
                 }
             }
+            i += 1;
         }
 
         Ok(opts)
@@ -379,6 +463,8 @@ OPTIONS:
         --a2a-stdio              Start an A2A JSON-RPC 2.0 server over stdin/stdout
         --use-rtk                Wrap bash commands with rtk (requires rtk on PATH)
         --resume [id]            Resume a previous session (default: latest)
+        --worktree [NAME]        Create isolated git worktree (default: auto-generated name)
+        --max-cost-usd <USD>     Maximum total cost in USD before stopping
     -h, --help                   Show this help message
 
 CONFIG SUBCOMMANDS:
@@ -663,6 +749,33 @@ impl EventSink for TerminalEventSink {
                     "\x1b[90m[Turn finished: {} step(s), {} in / {} out tokens]\x1b[0m",
                     steps_taken, total_usage.input_tokens, total_usage.output_tokens
                 );
+            }
+            AgentEvent::CostLimitExceeded {
+                current_cost_usd,
+                max_cost_usd,
+            } => {
+                println!(
+                    "\x1b[33m⚠ Cost limit reached: ${:.4} / ${:.4}\x1b[0m",
+                    current_cost_usd, max_cost_usd
+                );
+            }
+            AgentEvent::VerificationGatesCompleted {
+                results,
+                all_passed,
+            } => {
+                if *all_passed {
+                    println!(
+                        "\x1b[32m✓ All {} verification gate(s) passed\x1b[0m",
+                        results.len()
+                    );
+                } else {
+                    let failed = results.iter().filter(|g| !g.passed).count();
+                    println!(
+                        "\x1b[31m✗ {} of {} verification gate(s) failed\x1b[0m",
+                        failed,
+                        results.len()
+                    );
+                }
             }
         }
     }
@@ -1100,19 +1213,38 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
     let eff = resolve_effective_config(&persisted, &cli_overrides, |key| std::env::var(key).ok())?;
 
     let (client, model) = build_client_and_model(&opts).await?;
-    let ws_context = WorkspaceContext::discover(&opts.workspace);
 
-    let mut tool_ctx = ToolContext::new(&ws_context.workspace_root);
-    tool_ctx = tool_ctx.with_output_filter_config(OutputFilterConfig {
+    // Handle worktree isolation
+    let (tool_ctx, workspace_path) = if let Some(ref wt_name) = opts.worktree {
+        let wt = crate::worktree::WorktreeManager::create(&opts.workspace, wt_name)
+            .map_err(|e| format!("Failed to create worktree '{}': {}", wt_name, e))?;
+        let wt_path = wt.worktree_path();
+        let branch = wt.info().branch.clone();
+        let base_tool_ctx = ToolContext::new(&opts.workspace);
+        let tool_ctx = wt.confined_tool_context(&base_tool_ctx);
+        eprintln!("Worktree: {} (branch: {})", wt_path.display(), branch);
+        (tool_ctx, wt_path.to_path_buf())
+    } else {
+        let base_tool_ctx = ToolContext::new(&opts.workspace);
+        (base_tool_ctx, opts.workspace.clone())
+    };
+
+    let ws_context = WorkspaceContext::discover(&workspace_path);
+
+    let tool_ctx = tool_ctx.with_output_filter_config(OutputFilterConfig {
         use_rtk: opts.use_rtk,
         ..Default::default()
     });
-    let sandbox_label = if let Some(ref sb_name) = opts.openshell_sandbox {
-        tool_ctx = tool_ctx.with_command_runner(OpenShellRunner::new(sb_name.clone()));
-        format!("NVIDIA OpenShell ({})", sb_name)
+    let (tool_ctx, sandbox_label) = if let Some(ref sb_name) = opts.openshell_sandbox {
+        (
+            tool_ctx.with_command_runner(OpenShellRunner::new(sb_name.clone())),
+            format!("NVIDIA OpenShell ({})", sb_name),
+        )
     } else {
-        tool_ctx = tool_ctx.with_command_runner(HostRunner);
-        "Host (secret-env stripped)".to_string()
+        (
+            tool_ctx.with_command_runner(HostRunner),
+            "Host (secret-env stripped)".to_string(),
+        )
     };
 
     let agent_config = AgentConfig {
@@ -1121,6 +1253,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         compaction_model: eff.compaction_model.clone(),
         max_steps: opts.max_steps,
         approval_mode: eff.approval_mode,
+        max_cost_usd: opts.max_cost_usd,
         ..Default::default()
     };
 

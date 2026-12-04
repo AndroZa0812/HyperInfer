@@ -114,6 +114,24 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
         description: "Show loaded lifecycle hooks",
         usage: "/hooks",
     },
+    SlashCommandSpec {
+        name: "worktree",
+        aliases: &["wt"],
+        description: "Inspect or manage git worktree isolation",
+        usage: "/worktree [status|diff|cleanup]",
+    },
+    SlashCommandSpec {
+        name: "workflow",
+        aliases: &["wf"],
+        description: "List or render .hypercode/workflows/*.toml templates",
+        usage: "/workflow [list|<name> key=value ...]",
+    },
+    SlashCommandSpec {
+        name: "docs",
+        aliases: &["conventions"],
+        description: "Show bundled .hypercode/ conventions reference docs or load a skill",
+        usage: "/docs [skill-name]",
+    },
 ];
 
 /// Parsed REPL slash command.
@@ -153,6 +171,16 @@ pub enum ReplCommand {
     },
     Fork {
         turn: Option<usize>,
+    },
+    Worktree {
+        action: Option<String>,
+    },
+    Workflow {
+        name: Option<String>,
+        args: Vec<String>,
+    },
+    Docs {
+        topic: Option<String>,
     },
 }
 
@@ -380,6 +408,20 @@ impl ReplCommand {
                 } else {
                     return Some(Err("Usage: /fork [<turn>]".to_string()));
                 }
+            }
+            "worktree" | "wt" => {
+                let action = parts.get(1).map(|s| s.to_string());
+                ReplCommand::Worktree { action }
+            }
+            "workflow" | "wf" => {
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                let name = parts.get(1).map(|s| s.to_string());
+                let args = parts.iter().skip(2).map(|s| s.to_string()).collect();
+                ReplCommand::Workflow { name, args }
+            }
+            "docs" | "conventions" => {
+                let topic = parts.get(1).map(|s| s.to_string());
+                ReplCommand::Docs { topic }
             }
             _ => return Some(Err(format!("Unknown command: /{}", cmd_name))),
         };
@@ -767,6 +809,168 @@ pub async fn execute_repl_command(
                 Err(e) => (format!("Fork failed: {}", e), false),
             }
         }
+        ReplCommand::Worktree { action } => {
+            let action = action.as_deref().unwrap_or("status");
+            let root = agent.workspace_root();
+            let branch = run_git(root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+            match action {
+                "status" => {
+                    let status = run_git(root, &["status", "--short"]);
+                    let diff = run_git(root, &["diff", "--stat"]);
+                    (
+                        format!(
+                            "Branch: {}\n\nStatus:\n{}\n\nDiff:\n{}",
+                            branch,
+                            if status.is_empty() {
+                                "(clean)"
+                            } else {
+                                &status
+                            },
+                            if diff.is_empty() {
+                                "(no changes)"
+                            } else {
+                                &diff
+                            }
+                        ),
+                        false,
+                    )
+                }
+                "diff" => {
+                    let diff = run_git(root, &["diff", "--stat"]);
+                    (
+                        format!(
+                            "Branch: {}\n\nDiff:\n{}",
+                            branch,
+                            if diff.is_empty() {
+                                "(no changes)"
+                            } else {
+                                &diff
+                            }
+                        ),
+                        false,
+                    )
+                }
+                "cleanup" => {
+                    if branch.starts_with("hypercode/") {
+                        (
+                            format!(
+                                "On worktree branch '{}'. Run `git worktree remove {}` and `git branch -d {}` to clean up.",
+                                branch, root.display(), branch
+                            ),
+                            false,
+                        )
+                    } else {
+                        (
+                            format!(
+                                "On branch '{}'. Not a worktree branch — nothing to clean up.",
+                                branch
+                            ),
+                            false,
+                        )
+                    }
+                }
+                other => (
+                    format!(
+                        "Unknown worktree action: {}. Use: status, diff, cleanup",
+                        other
+                    ),
+                    false,
+                ),
+            }
+        }
+        ReplCommand::Workflow { name, args } => {
+            let root = agent.workspace_root();
+            let result = match name.as_deref() {
+                None | Some("list") => {
+                    let wfs = crate::workflows::discover_workflows(root);
+                    if wfs.is_empty() {
+                        "No workflows found in .hypercode/workflows/".to_string()
+                    } else {
+                        let mut out = "Available workflows:\n".to_string();
+                        for wf in wfs {
+                            out.push_str(&format!("- {} — {}\n", wf.name, wf.description));
+                            if !wf.params.is_empty() {
+                                out.push_str(&format!(
+                                    "  Params: {}\n",
+                                    wf.params
+                                        .iter()
+                                        .map(|p| p.name.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ));
+                            }
+                        }
+                        out
+                    }
+                }
+                Some(wf_name) => match crate::workflows::find_workflow(root, wf_name) {
+                    Some(wf) => {
+                        let param_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                        let params = crate::workflows::parse_key_value_args(&param_refs);
+                        match crate::workflows::render_workflow(&wf, &params) {
+                            Ok(rendered) => rendered,
+                            Err(e) => format!("Error rendering workflow '{}': {}", wf_name, e),
+                        }
+                    }
+                    None => format!("Workflow '{}' not found", wf_name),
+                },
+            };
+            (result, false)
+        }
+        ReplCommand::Docs { topic } => {
+            let result = match topic.as_deref() {
+                None | Some("conventions") | Some("hypercode-conventions") => {
+                    crate::conventions::HYPERCODE_CONVENTIONS_DOCS.to_string()
+                }
+                Some(name) => {
+                    let root = agent.workspace_root();
+                    match crate::conventions::load_skill(root, name) {
+                        Some(skill) => skill.body,
+                        None => {
+                            let available =
+                                crate::conventions::HypercodeConventions::discover(root).skills;
+                            if available.is_empty() {
+                                format!("Skill '{}' not found. No custom skills available.", name)
+                            } else {
+                                format!(
+                                    "Skill '{}' not found. Available skills: {}",
+                                    name,
+                                    available
+                                        .iter()
+                                        .map(|s| s.name.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )
+                            }
+                        }
+                    }
+                }
+            };
+            (result, false)
+        }
+    }
+}
+
+fn run_git(root: &std::path::Path, args: &[&str]) -> String {
+    match std::process::Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+    {
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if output.status.success() {
+                stdout
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if stderr.is_empty() {
+                    stdout
+                } else {
+                    stderr
+                }
+            }
+        }
+        Err(e) => format!("git error: {}", e),
     }
 }
 
@@ -1068,6 +1272,30 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_worktree() {
+        assert!(matches!(
+            parse_repl_command("/worktree").unwrap().unwrap(),
+            ReplCommand::Worktree { action: None }
+        ));
+        assert!(matches!(
+            parse_repl_command("/worktree status").unwrap().unwrap(),
+            ReplCommand::Worktree { action: Some(a) } if a == "status"
+        ));
+        assert!(matches!(
+            parse_repl_command("/worktree diff").unwrap().unwrap(),
+            ReplCommand::Worktree { action: Some(a) } if a == "diff"
+        ));
+        assert!(matches!(
+            parse_repl_command("/worktree cleanup").unwrap().unwrap(),
+            ReplCommand::Worktree { action: Some(a) } if a == "cleanup"
+        ));
+        assert!(matches!(
+            parse_repl_command("/wt status").unwrap().unwrap(),
+            ReplCommand::Worktree { action: Some(a) } if a == "status"
+        ));
+    }
+
+    #[test]
     fn test_parse_resume_latest() {
         assert!(matches!(
             parse_repl_command("/resume latest").unwrap().unwrap(),
@@ -1078,12 +1306,52 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_workflow() {
+        assert!(matches!(
+            parse_repl_command("/workflow").unwrap().unwrap(),
+            ReplCommand::Workflow { name: None, args } if args.is_empty()
+        ));
+        assert!(matches!(
+            parse_repl_command("/workflow list").unwrap().unwrap(),
+            ReplCommand::Workflow { name: Some(n), args } if n == "list" && args.is_empty()
+        ));
+        assert!(matches!(
+            parse_repl_command("/workflow review file=src/lib.rs").unwrap().unwrap(),
+            ReplCommand::Workflow { name: Some(n), args } if n == "review" && args.len() == 1 && args[0] == "file=src/lib.rs"
+        ));
+        assert!(matches!(
+            parse_repl_command("/wf list").unwrap().unwrap(),
+            ReplCommand::Workflow { name: Some(n), args } if n == "list" && args.is_empty()
+        ));
+    }
+
+    #[test]
     fn test_parse_resume_id() {
         assert!(matches!(
             parse_repl_command("/resume abc123").unwrap().unwrap(),
             ReplCommand::Resume {
                 target: Some(t)
             } if t == "abc123"
+        ));
+    }
+
+    #[test]
+    fn test_parse_docs() {
+        assert!(matches!(
+            parse_repl_command("/docs").unwrap().unwrap(),
+            ReplCommand::Docs { topic: None }
+        ));
+        assert!(matches!(
+            parse_repl_command("/docs conventions").unwrap().unwrap(),
+            ReplCommand::Docs { topic: Some(t) } if t == "conventions"
+        ));
+        assert!(matches!(
+            parse_repl_command("/docs my-skill").unwrap().unwrap(),
+            ReplCommand::Docs { topic: Some(t) } if t == "my-skill"
+        ));
+        assert!(matches!(
+            parse_repl_command("/conventions").unwrap().unwrap(),
+            ReplCommand::Docs { topic: None }
         ));
     }
 
@@ -1237,5 +1505,15 @@ mod tests {
             parse_repl_command("/FORK").unwrap().unwrap(),
             ReplCommand::Fork { .. }
         ));
+    }
+
+    #[test]
+    fn test_command_registry_new_commands() {
+        assert!(find_command("worktree").is_some());
+        assert!(find_command("wt").is_some());
+        assert!(find_command("workflow").is_some());
+        assert!(find_command("wf").is_some());
+        assert!(find_command("docs").is_some());
+        assert!(find_command("conventions").is_some());
     }
 }

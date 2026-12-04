@@ -14,7 +14,14 @@ use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 /// Candidate project rule/instruction files searched in `workspace_root`.
-pub const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", ".hypercode.md", ".cursorrules"];
+pub const INSTRUCTION_FILES: &[&str] = &[
+    "AGENTS.md",
+    "HYPERCODE.md",
+    "CLAUDE.md",
+    ".hypercode/instructions.md",
+    ".hypercode.md",
+    ".cursorrules",
+];
 
 const MAX_INSTRUCTION_BYTES: usize = 16 * 1024;
 const MAX_TREE_ENTRIES: usize = 80;
@@ -36,6 +43,10 @@ pub struct WorkspaceContext {
     pub instruction_files: Vec<(String, String)>,
     /// Shallow directory tree of the workspace.
     pub file_tree: Vec<String>,
+    /// Discovered `.hypercode/` conventions.
+    pub conventions: crate::conventions::HypercodeConventions,
+    /// Discovered workflow templates.
+    pub workflows: Vec<crate::workflows::WorkflowTemplate>,
 }
 
 impl WorkspaceContext {
@@ -66,10 +77,15 @@ impl WorkspaceContext {
         let mut file_tree = Vec::new();
         collect_shallow_tree(&canonical, &canonical, 1, 2, &mut file_tree);
 
+        let conventions = crate::conventions::HypercodeConventions::discover(&canonical);
+        let workflows = crate::workflows::discover_workflows(&canonical);
+
         Self {
             workspace_root: canonical,
             instruction_files,
             file_tree,
+            conventions,
+            workflows,
         }
     }
 
@@ -105,6 +121,36 @@ impl WorkspaceContext {
                     name,
                     content.trim()
                 ));
+            }
+        }
+
+        if !self.conventions.skills.is_empty()
+            || !self.conventions.agents.is_empty()
+            || !self.workflows.is_empty()
+        {
+            out.push_str("\n## Workspace Conventions (.hypercode/)\n");
+            if !self.conventions.skills.is_empty() {
+                let skill_names: Vec<String> = self
+                    .conventions
+                    .skills
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect();
+                out.push_str(&format!("- Skills: {}\n", skill_names.join(", ")));
+            }
+            if !self.conventions.agents.is_empty() {
+                let agent_names: Vec<String> = self
+                    .conventions
+                    .agents
+                    .iter()
+                    .map(|a| a.name.clone())
+                    .collect();
+                out.push_str(&format!("- Custom agents: {}\n", agent_names.join(", ")));
+            }
+            if !self.workflows.is_empty() {
+                let workflow_names: Vec<String> =
+                    self.workflows.iter().map(|w| w.name.clone()).collect();
+                out.push_str(&format!("- Workflows: {}\n", workflow_names.join(", ")));
             }
         }
 

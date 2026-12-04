@@ -5,6 +5,7 @@
 		AgentUiMode,
 		DiscoveredModelInfo,
 		DiffScope,
+		GateResult,
 		GitDiffResponse,
 		ImageAttachmentInput,
 		McpServerView,
@@ -17,7 +18,8 @@
 		SubagentStatusEntry,
 		WebChatMessage,
 		WebInfo,
-		WebToolExecution
+		WebToolExecution,
+		WorktreeInfo
 	} from '#lib/types';
 	import Button from '@hyperinfer/ui/Button.svelte';
 	import Card from '@hyperinfer/ui/Card.svelte';
@@ -34,6 +36,7 @@
 	import SessionSidebar from '#lib/SessionSidebar.svelte';
 	import OnboardingModal from '#lib/OnboardingModal.svelte';
 	import MessageActionBar from '#lib/MessageActionBar.svelte';
+	import WorkflowsPanel from '#lib/WorkflowsPanel.svelte';
 	import type { GatewayStatus, OnboardingProbeResponse } from '#lib/types';
 
 	let theme = $state<'light' | 'dark'>('dark');
@@ -46,6 +49,14 @@
 	let info = $state<WebInfo | null>(null);
 	let sessions = $state<SessionSummary[]>([]);
 	let activeSessionId = $state<string | null>(null);
+	let createInWorktree = $state(false);
+	let activeWorktree = $state<WorktreeInfo | null>(null);
+	let worktreeBusy = $state(false);
+	let worktreeNotice = $state<string | null>(null);
+	let gateResults = $state<GateResult[]>([]);
+	let repairPrompt = $state<string | null>(null);
+	let verifying = $state(false);
+	let workflowsOpen = $state(false);
 	let models = $state<DiscoveredModelInfo[]>([]);
 	let activeModel = $state('');
 	let modelsLoading = $state(false);
@@ -326,8 +337,9 @@
 	}
 
 	async function createNewSession() {
-		const created = await webApi.createSession();
+		const created = await webApi.createSession({ worktree: createInWorktree });
 		sessions = [created, ...sessions];
+		activeWorktree = created.worktree ?? null;
 		await selectSession(created.id);
 	}
 
@@ -340,6 +352,10 @@
 			commandLogs = detail.command_logs;
 			subagents = detail.subagents;
 			pendingApprovals = detail.pending_approvals;
+			activeWorktree = detail.worktree ?? null;
+			gateResults = detail.gate_results ?? [];
+			repairPrompt = null;
+			worktreeNotice = null;
 			if (detail.model) activeModel = detail.model;
 			if (detail.approval_mode) {
 				activeApprovalMode = detail.approval_mode;
@@ -359,6 +375,67 @@
 			}
 		} catch {
 			// ignore diff errors on non-git dirs
+		}
+	}
+
+	async function handleAcceptWorktree() {
+		if (!activeSessionId) return;
+		worktreeBusy = true;
+		try {
+			await webApi.acceptWorktree(activeSessionId);
+			activeWorktree = null;
+			worktreeNotice = 'Merged worktree changes into base branch.';
+			await webApi.listSessions().then((list) => { sessions = list; });
+			refreshGitDiff();
+		} catch (e) {
+			console.error('Failed to accept worktree', e);
+		} finally {
+			worktreeBusy = false;
+		}
+	}
+
+	async function handleDiscardWorktree() {
+		if (!activeSessionId) return;
+		worktreeBusy = true;
+		try {
+			await webApi.discardWorktree(activeSessionId);
+			activeWorktree = null;
+			worktreeNotice = 'Discarded worktree.';
+			await webApi.listSessions().then((list) => { sessions = list; });
+			refreshGitDiff();
+		} catch (e) {
+			console.error('Failed to discard worktree', e);
+		} finally {
+			worktreeBusy = false;
+		}
+	}
+
+	async function handleRunVerify() {
+		if (!activeSessionId) return;
+		verifying = true;
+		try {
+			const res = await webApi.verifySession(activeSessionId);
+			gateResults = res.results;
+			repairPrompt = res.repair_prompt ?? null;
+		} catch (e) {
+			console.error('Failed to run verification', e);
+		} finally {
+			verifying = false;
+		}
+	}
+
+	async function handleLaunchRepairTurn() {
+		if (!activeSessionId) return;
+		let prompt = repairPrompt;
+		if (!prompt) {
+			const failing = gateResults.filter((g) => !g.passed);
+			if (failing.length > 0) {
+				prompt = 'Fix these failing verification gates:\n' +
+					failing.map((g) => `- ${g.name}: ${g.command}\n  stdout: ${g.stdout}\n  stderr: ${g.stderr}`).join('\n');
+			}
+		}
+		if (prompt) {
+			await handleComposerSend({ prompt, files: [], images: [] });
 		}
 	}
 
@@ -548,6 +625,13 @@
 					}
 					case 'context_compacted':
 						lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
+						break;
+					case 'verification_gates_completed':
+						gateResults = ev.results;
+						repairPrompt = ev.repair_prompt ?? null;
+						break;
+					case 'cost_limit_exceeded':
+						streamError = `Cost limit reached ($${ev.current_cost_usd.toFixed(4)} / $${ev.max_cost_usd.toFixed(4)})`;
 						break;
 					case 'command_result':
 						streaming = false;
@@ -1156,6 +1240,10 @@
 				<Button size="sm" class="w-full" onclick={createNewSession}>
 					New Session
 				</Button>
+				<label class="mt-2 flex items-center gap-2 text-xs text-zinc-400 cursor-pointer select-none">
+					<input type="checkbox" data-testid="worktree-toggle" bind:checked={createInWorktree} class="rounded border-zinc-700 bg-zinc-900" />
+					<span>Run in Git Worktree</span>
+				</label>
 			</div>
 
 			<SessionSidebar {sessions} {activeSessionId} onSelectSession={selectSession} />
@@ -1201,6 +1289,15 @@
 					{/if}
 				</div>
 				<div class="flex items-center gap-3">
+					<button
+						type="button"
+						data-testid="workflows-btn"
+						class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--surface-container)] text-[var(--on-surface-variant)] text-xs font-medium hover:bg-[var(--surface-container-high)] transition-colors cursor-pointer"
+						onclick={() => { workflowsOpen = true; }}
+					>
+						<span class="material-symbols-outlined" style="font-size: 16px">workflow</span>
+						<span>Workflows</span>
+					</button>
 					<button
 						type="button"
 						data-testid="command-palette-trigger"
@@ -1596,6 +1693,76 @@
 
 			<div class="flex-1 overflow-y-auto p-3 space-y-3">
 				{#if rightTab === 'diffs'}
+					{#if activeWorktree}
+						<div data-testid="worktree-bar" class="mb-3 p-3 rounded-lg bg-[var(--primary)]/10 border border-[var(--primary)]/30">
+							<div class="flex items-center justify-between mb-2">
+								<span class="text-xs font-medium text-[var(--primary)]">Worktree: {activeWorktree.branch}</span>
+							</div>
+							<div class="flex gap-2">
+								<button
+									data-testid="worktree-accept-btn"
+									type="button"
+									class="px-3 py-1.5 rounded-full bg-[var(--primary)] text-white text-xs font-medium hover:bg-[var(--primary)]/90 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+									disabled={worktreeBusy}
+									onclick={handleAcceptWorktree}
+								>
+									Accept / Merge
+								</button>
+								<button
+									data-testid="worktree-discard-btn"
+									type="button"
+									class="px-3 py-1.5 rounded-full bg-[var(--surface-container)] text-[var(--on-surface-variant)] text-xs font-medium hover:bg-[var(--surface-container-high)] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+									disabled={worktreeBusy}
+									onclick={handleDiscardWorktree}
+								>
+									Discard Worktree
+								</button>
+							</div>
+						</div>
+					{/if}
+					{#if worktreeNotice}
+						<div data-testid="worktree-notice" class="mb-3 p-2 rounded bg-[var(--success)]/10 border border-[var(--success)]/30 text-xs text-[var(--success)]">
+							{worktreeNotice}
+						</div>
+					{/if}
+					<div data-testid="verification-gates-section" class="mb-3">
+						<div class="flex items-center justify-between mb-2">
+							<span class="text-xs font-medium text-[var(--on-surface-variant)]">Verification Gates</span>
+							<button
+								data-testid="run-verify-btn"
+								type="button"
+								class="px-3 py-1.5 rounded-full bg-[var(--surface-container)] text-[var(--on-surface-variant)] text-xs font-medium hover:bg-[var(--surface-container-high)] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+								disabled={verifying}
+								onclick={handleRunVerify}
+							>
+								{verifying ? 'Verifying...' : 'Verify'}
+							</button>
+						</div>
+						{#if gateResults.length > 0}
+							<div class="flex flex-wrap gap-1 mb-2">
+								{#each gateResults as gate}
+									<span
+										data-testid="gate-badge"
+										class="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10px] font-medium {gate.passed
+											? 'bg-[var(--success)]/15 text-[var(--success)]'
+											: 'bg-[var(--error)]/15 text-[var(--error)]'}"
+									>
+										{gate.name} {gate.passed ? 'PASS' : 'FAIL'} {gate.duration_ms}ms
+									</span>
+								{/each}
+							</div>
+						{/if}
+						{#if gateResults.some((g) => !g.passed)}
+							<button
+								data-testid="launch-repair-btn"
+								type="button"
+								class="px-3 py-1.5 rounded-full bg-[var(--primary)] text-white text-xs font-medium hover:bg-[var(--primary)]/90 transition-colors cursor-pointer"
+								onclick={handleLaunchRepairTurn}
+							>
+								Launch Repair Turn
+							</button>
+						{/if}
+					</div>
 					<div class="flex items-center justify-between">
 						<span class="text-xs font-medium text-[var(--on-surface-variant)]">
 							Workspace Changes
@@ -1776,6 +1943,11 @@
 			await handleRefreshModels();
 			refreshGatewayStatus();
 		}}
+	/>
+	<WorkflowsPanel
+		open={workflowsOpen}
+		onClose={() => { workflowsOpen = false; }}
+		onRunPrompt={(prompt) => handleComposerSend({ prompt, files: [], images: [] })}
 	/>
 	<GatewayModal
 		bind:open={gatewayModalOpen}
