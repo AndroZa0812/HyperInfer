@@ -1387,6 +1387,9 @@ async fn load_persisted_sessions(state: &WebState) {
                         active_cancel: None,
                         build_approval_mode: crate::agent::ApprovalMode::SmartSandbox,
                         last_turn_files: vec![],
+                        turn_message_offsets: HashMap::new(),
+                        message_history_offsets: HashMap::new(),
+                        branches: HashMap::new(),
                     };
 
                     state

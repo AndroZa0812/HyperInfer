@@ -848,11 +848,6 @@ impl Agent {
         self.turn_counter = count;
     }
 
-    /// Get the workspace root path.
-    pub fn workspace_root(&self) -> &std::path::Path {
-        &self.tool_ctx.workspace_root
-    }
-
     /// Rewind to a previous checkpoint.
     pub fn rewind(
         &mut self,
