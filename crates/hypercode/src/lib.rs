@@ -6,18 +6,29 @@ pub mod checkpoint;
 pub mod cli;
 pub mod commands;
 pub mod config;
+pub mod conventions;
+pub mod gates;
 pub mod gateway;
 pub mod hooks;
 pub mod init;
 pub mod models;
 pub mod probe;
 pub mod session;
+pub mod workflows;
 
 pub use config::{
     build_client_from_effective, mask_secret, normalize_endpoint_url, resolve_effective_config,
     validate_approval_mode, validate_endpoint_url, CliConfigOverrides, ConfigStore,
     EffectiveRuntimeConfig, HyperCodeCredentials, HyperCodeSettings, PersistedConfig,
     ProviderSecretStatus, RedactedConfigView, RedactedProviders,
+};
+pub use conventions::{
+    load_skill, parse_frontmatter, AgentProfileDescriptor, Frontmatter, HookDescriptor,
+    HypercodeConventions, SkillDescriptor, HYPERCODE_CONVENTIONS_DOCS,
+};
+pub use gates::{
+    format_repair_prompt, load_gates_from_workspace, run_all_gates, run_gate, GateResult,
+    GatesFile, VerificationGate,
 };
 pub use gateway::{
     default_role_presets, redact_sensitive_text, redact_trajectory_payload, GatewayClient,
@@ -30,6 +41,10 @@ pub use models::{
     format_discovered_models_numbered, format_model_list, handle_models_command,
     DiscoveredModelInfo, ModelDiscoveryCache, ModelDiscoveryResponse,
 };
+pub use workflows::{
+    discover_workflows, find_workflow, parse_key_value_args, render_workflow, WorkflowError,
+    WorkflowParam, WorkflowTemplate,
+};
 pub mod completions;
 pub mod context;
 pub mod line_editor;
@@ -38,6 +53,8 @@ pub mod output_filter;
 pub mod sandbox;
 pub mod tool;
 pub mod tools;
+pub mod worktree;
+pub use worktree::{WorktreeError, WorktreeInfo, WorktreeManager, WorktreeStatus};
 pub mod tui;
 pub mod tui_markdown;
 pub mod web;

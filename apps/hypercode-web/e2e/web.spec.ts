@@ -38,10 +38,27 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		configDir = path.join(tmpDir, 'config');
 		fs.mkdirSync(configDir, { recursive: true });
 		fs.writeFileSync(path.join(tmpDir, 'notes.txt'), 'initial line\n');
-		execSync('git init && git add notes.txt && git -c user.name=E2E -c user.email=e2e@test commit -m init', {
-			cwd: tmpDir,
-			stdio: 'ignore'
-		});
+
+		// HYP-94: deterministic verification gates
+		const gatesDir = path.join(tmpDir, '.hypercode');
+		fs.mkdirSync(gatesDir, { recursive: true });
+		fs.writeFileSync(
+			path.join(gatesDir, 'gates.toml'),
+			'[[gates]]\nname = "echo-pass"\ncommand = "echo gate-ok"\n\n[[gates]]\nname = "check-fail"\ncommand = "echo gate-boom >&2; exit 1"\n'
+		);
+
+		// HYP-43: deterministic workflow definition
+		const workflowsDir = path.join(gatesDir, 'workflows');
+		fs.mkdirSync(workflowsDir, { recursive: true });
+		fs.writeFileSync(
+			path.join(workflowsDir, 'review.toml'),
+			'name = "review"\ndescription = "Review a target file"\nprompt = "Please review {{file}} focusing on {{focus}}."\n\n[[params]]\nname = "file"\ndescription = "Path to file"\nrequired = true\n\n[[params]]\nname = "focus"\ndescription = "Review focus"\nrequired = false\ndefault = "correctness"\n'
+		);
+
+		execSync(
+			'git init && git add notes.txt .hypercode && git -c user.name=E2E -c user.email=e2e@test commit -m init',
+			{ cwd: tmpDir, stdio: 'ignore' }
+		);
 
 		// Deterministic mock OpenAI-compatible LLM server (supports both streaming SSE and JSON)
 		let callCount = 0;
@@ -176,6 +193,50 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 									{
 										index: 0,
 										message: { role: 'assistant', content: actionBarPayload },
+										finish_reason: 'stop'
+									}
+								]
+							})
+						);
+					}
+					return;
+				}
+
+				// HYP-94/HYP-43: deterministic responses for gate repair and workflow tests
+				if (body.includes('gate-boom') || body.includes('Please review notes.txt')) {
+					const content = 'Acknowledged repair/workflow turn.';
+					if (isStream) {
+						res.writeHead(200, {
+							'Content-Type': 'text/event-stream',
+							'Cache-Control': 'no-cache',
+							Connection: 'keep-alive'
+						});
+						res.write(
+							`data: ${JSON.stringify({
+								id: 'chatcmpl-hyp94',
+								object: 'chat.completion.chunk',
+								model: 'mock-coder',
+								choices: [
+									{
+										index: 0,
+										delta: { role: 'assistant', content },
+										finish_reason: 'stop'
+									}
+								]
+							})}\n\n`
+						);
+						res.end('data: [DONE]\n\n');
+					} else {
+						res.setHeader('Content-Type', 'application/json');
+						res.end(
+							JSON.stringify({
+								id: 'chatcmpl-hyp94',
+								object: 'chat.completion',
+								model: 'mock-coder',
+								choices: [
+									{
+										index: 0,
+										message: { role: 'assistant', content },
 										finish_reason: 'stop'
 									}
 								]
@@ -1267,5 +1328,80 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 
 		// Verify forked session appears in sidebar with (fork) in title
 		await expect(page.getByText('(fork)')).toBeVisible({ timeout: 5000 });
+	});
+
+	test('worktree toggle creates isolated session with Accept and Discard controls', async ({ page }) => {
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 15000 });
+
+		// Open worktree toggle and create a new session
+		await page.getByTestId('worktree-toggle').click();
+		await page.getByText('+ New Session').click();
+
+		// Worktree bar should be visible with Accept and Discard buttons
+		await expect(page.getByTestId('worktree-bar')).toBeVisible({ timeout: 10000 });
+		await expect(page.getByTestId('worktree-accept-btn')).toBeVisible();
+		await expect(page.getByTestId('worktree-discard-btn')).toBeVisible();
+
+		// Discard the worktree session
+		await page.getByTestId('worktree-discard-btn').click();
+		await expect(page.getByTestId('worktree-bar')).not.toBeVisible({ timeout: 10000 });
+		await expect(page.getByTestId('worktree-notice')).toBeVisible({ timeout: 10000 });
+
+		// Create another worktree session and accept it
+		await page.getByTestId('worktree-toggle').click();
+		await page.getByText('+ New Session').click();
+		await expect(page.getByTestId('worktree-bar')).toBeVisible({ timeout: 10000 });
+		await page.getByTestId('worktree-accept-btn').click();
+		await expect(page.getByTestId('worktree-bar')).not.toBeVisible({ timeout: 10000 });
+		await expect(page.getByTestId('worktree-notice')).toBeVisible({ timeout: 10000 });
+	});
+
+	test('verification gate badges and Launch Repair Turn', async ({ page }) => {
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 15000 });
+
+		// Run verification gates
+		await page.getByTestId('run-verify-btn').click();
+
+		// Wait for gate badges to render
+		const gateBadges = page.getByTestId('gate-badge');
+		await expect(gateBadges).toHaveCount(2, { timeout: 15000 });
+
+		// Verify echo-pass gate shows PASS
+		const passBadge = gateBadges.filter({ hasText: 'echo-pass' });
+		await expect(passBadge).toContainText('PASS');
+
+		// Verify check-fail gate shows FAIL
+		const failBadge = gateBadges.filter({ hasText: 'check-fail' });
+		await expect(failBadge).toContainText('FAIL');
+
+		// Launch repair turn for the failed gate
+		await expect(page.getByTestId('launch-repair-btn')).toBeVisible();
+		await page.getByTestId('launch-repair-btn').click();
+
+		// Verify repair turn is sent and receives mock response
+		await expect(page.getByText('Acknowledged repair/workflow turn.')).toBeVisible({ timeout: 15000 });
+	});
+
+	test('workflows panel renders parameter form and submits rendered prompt', async ({ page }) => {
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 15000 });
+
+		// Open workflows panel
+		await page.getByTestId('workflows-btn').click();
+		await expect(page.getByTestId('workflows-modal')).toBeVisible({ timeout: 10000 });
+		await expect(page.getByTestId('workflow-item-review')).toBeVisible();
+
+		// Fill in the file parameter
+		await page.getByTestId('workflow-param-file').fill('notes.txt');
+
+		// Run the workflow
+		await page.getByTestId('workflow-run-btn').click();
+
+		// Verify the rendered prompt appears in chat transcript
+		await expect(page.getByText('Please review notes.txt focusing on correctness.')).toBeVisible({
+			timeout: 15000
+		});
 	});
 });

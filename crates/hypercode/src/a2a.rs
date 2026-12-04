@@ -621,7 +621,9 @@ impl EventSink for A2aEventSink {
             | AgentEvent::TurnCompleted { .. }
             | AgentEvent::AssistantDelta { .. }
             | AgentEvent::PhaseChanged { .. }
-            | AgentEvent::ToolStarted { .. } => return,
+            | AgentEvent::ToolStarted { .. }
+            | AgentEvent::CostLimitExceeded { .. }
+            | AgentEvent::VerificationGatesCompleted { .. } => return,
         };
 
         let tasks = self.tasks.clone();

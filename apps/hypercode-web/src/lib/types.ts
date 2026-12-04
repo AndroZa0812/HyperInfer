@@ -58,6 +58,8 @@ export interface SessionSummary {
 	message_count: number;
 	running: boolean;
 	model?: string;
+	worktree?: WorktreeInfo | null;
+	max_cost_usd?: number | null;
 }
 
 export interface SessionDetail {
@@ -72,6 +74,9 @@ export interface SessionDetail {
 	model?: string;
 	approval_mode?: string;
 	branches?: BranchInfo[];
+	worktree?: WorktreeInfo | null;
+	max_cost_usd?: number | null;
+	gate_results?: GateResult[];
 }
 
 export interface BranchInfo {
@@ -298,6 +303,17 @@ export type WebStreamEvent =
 			input_tokens: number;
 			output_tokens: number;
 	  }
+	| {
+			type: 'verification_gates_completed';
+			results: GateResult[];
+			all_passed: boolean;
+			repair_prompt?: string | null;
+	  }
+	| {
+			type: 'cost_limit_exceeded';
+			current_cost_usd: number;
+			max_cost_usd: number;
+	  }
 	| { type: 'error'; message: string };
 
 // MCP types (match crates/hypercode/src/web_mcp.rs & mcp/config.rs)
@@ -427,4 +443,53 @@ export interface DetectedRuntime {
 export interface OnboardingProbeResponse {
 	runtimes: DetectedRuntime[];
 	any_provider_configured: boolean;
+}
+
+export interface WorktreeInfo {
+	name: string;
+	branch: string;
+	base_branch: string;
+	base_commit: string;
+	repo_root: string;
+	worktree_path: string;
+}
+
+export interface GateResult {
+	name: string;
+	command: string;
+	passed: boolean;
+	exit_code: number | null;
+	stdout: string;
+	stderr: string;
+	duration_ms: number;
+	timed_out: boolean;
+}
+
+export interface VerifySessionResponse {
+	all_passed: boolean;
+	results: GateResult[];
+	repair_prompt?: string | null;
+}
+
+export interface WorkflowParam {
+	name: string;
+	description: string;
+	required: boolean;
+	default?: string | null;
+}
+
+export interface WorkflowTemplate {
+	name: string;
+	description: string;
+	params: WorkflowParam[];
+	prompt: string;
+}
+
+export interface WorkflowsResponse {
+	workflows: WorkflowTemplate[];
+}
+
+export interface RenderWorkflowResponse {
+	name: string;
+	prompt: string;
 }

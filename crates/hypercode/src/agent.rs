@@ -42,6 +42,12 @@ pub enum AgentError {
 
     #[error("Turn was cancelled")]
     Cancelled,
+
+    #[error("Session cost (${current_cost_usd:.4}) reached or exceeded max_cost_usd limit (${max_cost_usd:.4})")]
+    CostLimitExceeded {
+        current_cost_usd: f64,
+        max_cost_usd: f64,
+    },
 }
 
 /// Controls when the agent must ask the `ApprovalHandler` before executing a tool.
@@ -155,6 +161,7 @@ pub enum AgentPhase {
     RunningTool,
     AwaitingApproval,
     Compacting,
+    RunningGates,
     Idle,
 }
 
@@ -166,6 +173,7 @@ impl AgentPhase {
             Self::RunningTool => "running_tool",
             Self::AwaitingApproval => "awaiting_approval",
             Self::Compacting => "compacting",
+            Self::RunningGates => "running_gates",
             Self::Idle => "idle",
         }
     }
@@ -185,6 +193,10 @@ impl AgentPhase {
             }
             (Self::AwaitingApproval, _) => "Awaiting approval...".to_string(),
             (Self::Compacting, _) => "Compacting context...".to_string(),
+            (Self::RunningGates, Some(d)) if !d.is_empty() => {
+                format!("Running verification gates ({})...", d)
+            }
+            (Self::RunningGates, _) => "Running verification gates...".to_string(),
             (Self::Idle, _) => "Idle".to_string(),
         }
     }
@@ -247,6 +259,14 @@ pub enum AgentEvent {
         final_response: String,
         steps_taken: usize,
         total_usage: Usage,
+    },
+    CostLimitExceeded {
+        current_cost_usd: f64,
+        max_cost_usd: f64,
+    },
+    VerificationGatesCompleted {
+        results: Vec<crate::gates::GateResult>,
+        all_passed: bool,
     },
     PhaseChanged {
         phase: AgentPhase,
@@ -342,6 +362,12 @@ pub struct AgentConfig {
     pub approval_mode: ApprovalMode,
     pub compaction: CompactionConfig,
     pub hook_runner: Option<Arc<HookRunner>>,
+    /// Optional maximum session cost in USD. When set, the agent checks cost
+    /// before each LLM call and halts if the limit is reached.
+    pub max_cost_usd: Option<f64>,
+    /// Verification gates to run after file mutations. If empty, gates are
+    /// loaded from the workspace's .hypercode/gates.toml.
+    pub verification_gates: Vec<crate::gates::VerificationGate>,
 }
 
 impl Default for AgentConfig {
@@ -370,6 +396,8 @@ impl Default for AgentConfig {
             approval_mode: ApprovalMode::SmartSandbox,
             compaction: CompactionConfig::default(),
             hook_runner: None,
+            max_cost_usd: None,
+            verification_gates: Vec::new(),
         }
     }
 }
@@ -401,6 +429,7 @@ pub struct TurnOutcome {
     pub steps_taken: usize,
     pub tool_calls_executed: usize,
     pub total_usage: Usage,
+    pub gate_results: Vec<crate::gates::GateResult>,
 }
 
 /// Stateful coding agent that manages conversation history and executes the ReAct tool loop.
@@ -548,6 +577,18 @@ impl Agent {
                 _ => {}
             }
         }
+    }
+
+    pub fn set_max_cost_usd(&mut self, max_cost_usd: Option<f64>) {
+        self.config.max_cost_usd = max_cost_usd;
+    }
+
+    pub fn max_cost_usd(&self) -> Option<f64> {
+        self.config.max_cost_usd
+    }
+
+    pub fn set_verification_gates(&mut self, gates: Vec<crate::gates::VerificationGate>) {
+        self.config.verification_gates = gates;
     }
 
     /// Discover workspace context (`AGENTS.md`, `CLAUDE.md`, `.hypercode.md`, shallow file tree)
@@ -1176,10 +1217,26 @@ impl Agent {
         let mut total_usage = Usage::default();
         let mut tool_calls_executed = 0usize;
         let mut last_step_had_edits = false;
+        let mut had_mutations = false;
 
         for step in 1..=self.config.max_steps {
             if cancel.is_cancelled() {
                 return Err(AgentError::Cancelled);
+            }
+
+            // Local cost guard: check before every LLM call
+            if let Some(max_cost) = self.config.max_cost_usd {
+                let current = self.token_accounting.total_cost_usd(&self.config.model);
+                if max_cost >= 0.0 && current >= max_cost {
+                    self.event_sink.on_event(&AgentEvent::CostLimitExceeded {
+                        current_cost_usd: current,
+                        max_cost_usd: max_cost,
+                    });
+                    return Err(AgentError::CostLimitExceeded {
+                        current_cost_usd: current,
+                        max_cost_usd: max_cost,
+                    });
+                }
             }
 
             // Select model for this step (architect vs editor) before auto-compaction
@@ -1295,6 +1352,33 @@ impl Agent {
 
             // Base case: no tool calls or chat-only/plan mode -> turn is complete
             if tool_calls.is_empty() || self.config.approval_mode == ApprovalMode::ChatOnly {
+                // Run verification gates if there were file mutations
+                let mut gate_results = Vec::new();
+                if had_mutations {
+                    let effective_gates = if !self.config.verification_gates.is_empty() {
+                        self.config.verification_gates.clone()
+                    } else {
+                        crate::gates::load_gates_from_workspace(&self.tool_ctx.workspace_root)
+                    };
+                    if !effective_gates.is_empty() {
+                        self.event_sink.on_event(&AgentEvent::PhaseChanged {
+                            phase: AgentPhase::RunningGates,
+                            detail: Some(format!("{} gate(s)", effective_gates.len())),
+                        });
+                        gate_results = crate::gates::run_all_gates(
+                            &self.tool_ctx.workspace_root,
+                            &effective_gates,
+                        )
+                        .await;
+                        let all_passed = gate_results.iter().all(|g| g.passed);
+                        self.event_sink
+                            .on_event(&AgentEvent::VerificationGatesCompleted {
+                                results: gate_results.clone(),
+                                all_passed,
+                            });
+                    }
+                }
+
                 if let Some(runner) = &self.hook_runner {
                     let _ = runner
                         .run_stop(&self.tool_ctx.workspace_root.to_string_lossy())
@@ -1327,6 +1411,7 @@ impl Agent {
                     steps_taken: step,
                     tool_calls_executed,
                     total_usage,
+                    gate_results,
                 });
             }
 
@@ -1400,6 +1485,11 @@ impl Agent {
                     for (tc, output, did_execute) in results {
                         if did_execute {
                             tool_calls_executed += 1;
+                            if (tc.name == "write_file" || tc.name == "edit_file")
+                                && !output.is_error
+                            {
+                                had_mutations = true;
+                            }
                         }
                         self.event_sink.on_event(&AgentEvent::ToolExecuted {
                             tool_call: tc.clone(),
@@ -1503,6 +1593,9 @@ impl Agent {
                         return Err(AgentError::Cancelled);
                     }
 
+                    if (tc.name == "write_file" || tc.name == "edit_file") && !output.is_error {
+                        had_mutations = true;
+                    }
                     self.event_sink.on_event(&AgentEvent::ToolExecuted {
                         tool_call: tc.clone(),
                         output: output.clone(),
@@ -2021,5 +2114,93 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(config.approval_mode, ApprovalMode::Plan);
+    }
+
+    #[tokio::test]
+    async fn test_cost_limit_halts_before_overspend() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let call_count_clone = call_count.clone();
+
+        let backend = Arc::new(MockCostBackend {
+            call_count: call_count_clone,
+        });
+
+        let tool_ctx = ToolContext::new("/tmp/cost_test");
+        let config = AgentConfig::default();
+        let registry = ToolRegistry::new();
+        let mut agent = Agent::new(config, backend, registry, tool_ctx);
+        agent.set_max_cost_usd(Some(0.0005));
+
+        let result = agent.run_turn("test").await;
+
+        // Should have made 1 LLM call, then halted before the second
+        assert_eq!(call_count.load(Ordering::SeqCst), 1);
+        match result {
+            Err(AgentError::CostLimitExceeded {
+                current_cost_usd,
+                max_cost_usd,
+            }) => {
+                assert!(current_cost_usd >= max_cost_usd);
+            }
+            other => panic!("Expected CostLimitExceeded, got {:?}", other),
+        }
+    }
+}
+
+#[cfg(test)]
+struct MockCostBackend {
+    call_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+#[async_trait]
+impl ChatBackend for MockCostBackend {
+    async fn chat(&self, _key: &str, _req: ChatRequest) -> Result<ChatResponse, HyperInferError> {
+        let count = self
+            .call_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if count == 0 {
+            // First call: return a tool call to trigger another LLM call
+            let tool_call = ToolCall {
+                id: "call_1".to_string(),
+                name: "read_file".to_string(),
+                arguments: r#"{"path":"test.txt"}"#.to_string(),
+            };
+            let msg = ChatMessage::assistant_with_tools("Let me check that.", vec![tool_call]);
+            Ok(ChatResponse {
+                id: "mock".to_string(),
+                model: "mock".to_string(),
+                choices: vec![hyperinfer_core::Choice {
+                    index: 0,
+                    message: msg,
+                    finish_reason: Some("tool_calls".to_string()),
+                }],
+                usage: Usage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    cache_read_tokens: None,
+                    cache_creation_tokens: None,
+                },
+            })
+        } else {
+            // Second call: would exceed cost limit
+            Ok(ChatResponse {
+                id: "mock".to_string(),
+                model: "mock".to_string(),
+                choices: vec![hyperinfer_core::Choice {
+                    index: 0,
+                    message: ChatMessage::assistant("Done."),
+                    finish_reason: Some("stop".to_string()),
+                }],
+                usage: Usage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    cache_read_tokens: None,
+                    cache_creation_tokens: None,
+                },
+            })
+        }
     }
 }

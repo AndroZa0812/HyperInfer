@@ -18,6 +18,7 @@ import type {
 	McpToolsResponse,
 	OnboardingProbeResponse,
 	RedactedConfigView,
+	RenderWorkflowResponse,
 	RewindResponse,
 	ScopedDiffResponse,
 	SetModeResponse,
@@ -25,9 +26,11 @@ import type {
 	SessionSummary,
 	SwitchModelResponse,
 	UpdateConfigRequest,
+	VerifySessionResponse,
 	WebInfo,
 	WebModelsResponse,
-	WebStreamEvent
+	WebStreamEvent,
+	WorkflowsResponse
 } from './types';
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -86,10 +89,16 @@ export const webApi = {
 
 	listSessions: () => fetchJson<SessionSummary[]>('/api/sessions'),
 
-	createSession: (title?: string) =>
+	createSession: (
+		titleOrOpts?:
+			| string
+			| { title?: string; worktree?: boolean; worktree_name?: string; max_cost_usd?: number }
+	) =>
 		fetchJson<SessionSummary>('/api/sessions', {
 			method: 'POST',
-			body: JSON.stringify({ title })
+			body: JSON.stringify(
+				typeof titleOrOpts === 'string' ? { title: titleOrOpts } : (titleOrOpts ?? {})
+			)
 		}),
 
 	getSession: (id: string) =>
@@ -289,5 +298,37 @@ export const webApi = {
 		if (finished) {
 			await reader.cancel().catch(() => {});
 		}
-	}
+	},
+
+	acceptWorktree: (sessionId: string) =>
+		fetchJson<{ merged: boolean; branch: string; output: string }>(
+			`/api/sessions/${encodeURIComponent(sessionId)}/worktree/accept`,
+			{ method: 'POST' }
+		),
+
+	discardWorktree: (sessionId: string) =>
+		fetchJson<{ discarded: boolean; branch: string }>(
+			`/api/sessions/${encodeURIComponent(sessionId)}/worktree/discard`,
+			{ method: 'POST' }
+		),
+
+	verifySession: (sessionId: string) =>
+		fetchJson<VerifySessionResponse>(
+			`/api/sessions/${encodeURIComponent(sessionId)}/verify`,
+			{ method: 'POST', body: JSON.stringify({}) }
+		),
+
+	setSessionCostLimit: (sessionId: string, maxCostUsd: number | null) =>
+		fetchJson<{ session_id: string; max_cost_usd: number | null }>(
+			`/api/sessions/${encodeURIComponent(sessionId)}/cost-limit`,
+			{ method: 'PUT', body: JSON.stringify({ max_cost_usd: maxCostUsd }) }
+		),
+
+	listWorkflows: () => fetchJson<WorkflowsResponse>('/api/workflows'),
+
+	renderWorkflow: (name: string, params: Record<string, string>) =>
+		fetchJson<RenderWorkflowResponse>(
+			`/api/workflows/${encodeURIComponent(name)}/render`,
+			{ method: 'POST', body: JSON.stringify({ params }) }
+		)
 };

@@ -20,11 +20,14 @@ use crate::config::{
     PersistedConfig,
 };
 use crate::context::WorkspaceContext;
+use crate::gates::{load_gates_from_workspace, run_all_gates, VerificationGate};
 use crate::gateway::{
     default_role_presets, GatewayClient, GatewayStatus, TrajectorySyncEvent, TrajectorySyncPayload,
 };
 use crate::mcp::McpManager;
 use crate::tool::{ToolContext, ToolRegistry};
+use crate::workflows::{discover_workflows, find_workflow, render_workflow};
+use crate::worktree::WorktreeManager;
 use async_trait::async_trait;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Request, StatusCode, Uri};
@@ -39,7 +42,7 @@ use hyperinfer_core::{ChatRequest, ChatResponse, HyperInferError, ToolCall};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::path::Path as StdPath;
+use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
@@ -198,6 +201,10 @@ pub struct SessionSummary {
     pub message_count: usize,
     pub running: bool,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<crate::worktree::WorktreeInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,6 +228,12 @@ pub struct SessionDetail {
     pub pending_approvals: Vec<PendingApprovalInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<BranchInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<crate::worktree::WorktreeInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub gate_results: Vec<crate::gates::GateResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,6 +337,16 @@ pub enum WebStreamEvent {
     Error {
         message: String,
     },
+    VerificationGatesCompleted {
+        results: Vec<crate::gates::GateResult>,
+        all_passed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair_prompt: Option<String>,
+    },
+    CostLimitExceeded {
+        current_cost_usd: f64,
+        max_cost_usd: f64,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -331,10 +354,16 @@ struct AuthRequest {
     token: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 struct CreateSessionRequest {
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    worktree: bool,
+    #[serde(default)]
+    worktree_name: Option<String>,
+    #[serde(default)]
+    max_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -457,6 +486,24 @@ struct SetModeRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct VerifySessionRequest {
+    #[serde(default)]
+    gates: Option<Vec<crate::gates::VerificationGate>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetCostLimitRequest {
+    #[serde(default)]
+    max_cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenderWorkflowRequest {
+    #[serde(default)]
+    params: std::collections::HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct DiffQueryParams {
     #[serde(default)]
     scope: Option<String>,
@@ -513,6 +560,8 @@ pub(crate) struct WebSession {
     message_history_offsets: HashMap<usize, usize>,
     /// Branches keyed by the message index where branching occurred.
     branches: HashMap<usize, MessageBranchGroup>,
+    worktree: Option<crate::worktree::WorktreeManager>,
+    gate_results: Vec<crate::gates::GateResult>,
 }
 
 impl WebSession {
@@ -552,6 +601,9 @@ impl WebSession {
             subagents: self.subagents.clone(),
             pending_approvals,
             branches: branch_infos,
+            worktree: self.worktree.as_ref().map(|wt| wt.info().clone()),
+            max_cost_usd: self.agent.max_cost_usd(),
+            gate_results: self.gate_results.clone(),
         }
     }
 }
@@ -704,6 +756,9 @@ pub(crate) struct WebState {
     pub(crate) model_cache: crate::models::ModelDiscoveryCache,
     pub(crate) cli_overrides: CliConfigOverrides,
     pub(crate) session_store: Option<Arc<crate::session::SessionStore>>,
+    pub(crate) worktrees: Mutex<HashMap<String, WorktreeManager>>,
+    pub(crate) gates: Mutex<Vec<VerificationGate>>,
+    pub(crate) workspace_root: PathBuf,
 }
 
 impl WebState {
@@ -745,6 +800,8 @@ impl WebServer {
         let config_store = ConfigStore::default_location()
             .unwrap_or_else(|_| ConfigStore::new(workspace_ctx.workspace_root.join(".hypercode")));
         let mcp_manager = Arc::new(McpManager::load_for_workspace(&tool_ctx.workspace_root));
+        let workspace_root = workspace_ctx.workspace_root.clone();
+        let gates = load_gates_from_workspace(&workspace_root);
         Self {
             state: Arc::new(WebState {
                 auth_token,
@@ -761,6 +818,9 @@ impl WebServer {
                 model_cache: crate::models::ModelDiscoveryCache::default(),
                 cli_overrides: CliConfigOverrides::default(),
                 session_store: None,
+                worktrees: Mutex::new(HashMap::new()),
+                gates: Mutex::new(gates),
+                workspace_root,
             }),
         }
     }
@@ -826,6 +886,24 @@ impl WebServer {
             .route("/api/sessions/{id}/mode", put(set_session_mode_handler))
             .route("/api/sessions/{id}/diff", get(session_diff_handler))
             .route(
+                "/api/sessions/{id}/worktree/accept",
+                post(session_worktree_accept_handler),
+            )
+            .route(
+                "/api/sessions/{id}/worktree/discard",
+                post(session_worktree_discard_handler),
+            )
+            .route("/api/sessions/{id}/verify", post(session_verify_handler))
+            .route(
+                "/api/sessions/{id}/cost-limit",
+                put(set_session_cost_limit_handler),
+            )
+            .route(
+                "/api/workflows/{name}/render",
+                post(render_workflow_handler),
+            )
+            .route("/api/conventions", get(conventions_handler))
+            .route(
                 "/api/config",
                 get(get_config_handler).put(put_config_handler),
             )
@@ -876,6 +954,20 @@ impl WebServer {
                 "/api/sessions/{id}/branches/switch",
                 post(switch_branch_handler),
             )
+            .route(
+                "/api/worktrees",
+                get(list_worktrees_handler).post(create_worktree_handler),
+            )
+            .route(
+                "/api/worktrees/{name}",
+                get(get_worktree_handler).delete(delete_worktree_handler),
+            )
+            .route("/api/worktrees/{name}/diff", get(worktree_diff_handler))
+            .route("/api/worktrees/{name}/merge", post(merge_worktree_handler))
+            .route("/api/gates", get(list_gates_handler))
+            .route("/api/gates/run", post(run_gates_handler))
+            .route("/api/workflows", get(list_workflows_handler))
+            .route("/api/workflows/{name}/run", post(run_workflow_handler))
             .layer(middleware::from_fn_with_state(
                 self.state.clone(),
                 web_auth_middleware,
@@ -1390,6 +1482,8 @@ async fn load_persisted_sessions(state: &WebState) {
                         turn_message_offsets: HashMap::new(),
                         message_history_offsets: HashMap::new(),
                         branches: HashMap::new(),
+                        worktree: None,
+                        gate_results: Vec::new(),
                     };
 
                     state
@@ -1416,6 +1510,8 @@ async fn list_sessions_handler(State(state): State<Arc<WebState>>) -> impl IntoR
             message_count: s.messages.len(),
             running: s.running,
             model: s.agent.model().to_string(),
+            worktree: s.worktree.as_ref().map(|wt| wt.info().clone()),
+            max_cost_usd: s.agent.max_cost_usd(),
         });
     }
     summaries.sort_by_key(|s| std::cmp::Reverse(s.created_at));
@@ -1426,21 +1522,72 @@ async fn create_session_handler(
     State(state): State<Arc<WebState>>,
     body: Option<Json<CreateSessionRequest>>,
 ) -> impl IntoResponse {
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+
+    // Validate max_cost_usd
+    if let Some(v) = req.max_cost_usd {
+        if !v.is_finite() || v < 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                "max_cost_usd must be a non-negative finite number",
+            )
+                .into_response();
+        }
+    }
+
     let id = Uuid::new_v4().to_string();
-    let title = body
-        .and_then(|Json(b)| b.title)
+    let title = req
+        .title
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| "New Session".to_string());
     let created_at = Utc::now();
 
+    // Handle worktree creation
+    let mut worktree = None;
+    let mut tool_ctx = state.tool_ctx.clone();
+    let mut ws_ctx = state.workspace_ctx.clone();
+    if req.worktree {
+        let wt_name = req
+            .worktree_name
+            .clone()
+            .unwrap_or_else(|| format!("wt-{}", &id[..8.min(id.len())]));
+        if let Err(e) = crate::worktree::validate_worktree_name(&wt_name) {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid worktree name: {}", e),
+            )
+                .into_response();
+        }
+        match crate::worktree::WorktreeManager::create(
+            &state.workspace_ctx.workspace_root,
+            &wt_name,
+        ) {
+            Ok(wt) => {
+                worktree = Some(wt.clone());
+                tool_ctx = wt.confined_tool_context(&tool_ctx);
+                ws_ctx = WorkspaceContext::discover(wt.worktree_path());
+            }
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("Failed to create worktree: {}", e),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let mut config = state.agent_config.read().await.clone();
+    config.max_cost_usd = req.max_cost_usd;
+
     let agent = Agent::new(
-        state.agent_config.read().await.clone(),
+        config,
         state.backend.read().await.clone(),
         state.tools.clone(),
-        state.tool_ctx.clone(),
+        tool_ctx,
     )
     .with_mcp_manager(state.mcp_manager.clone())
-    .with_discovered_context(&state.workspace_ctx)
+    .with_discovered_context(&ws_ctx)
     .with_session_id(id.clone());
 
     let session = WebSession {
@@ -1458,6 +1605,8 @@ async fn create_session_handler(
         turn_message_offsets: HashMap::new(),
         message_history_offsets: HashMap::new(),
         branches: HashMap::new(),
+        worktree,
+        gate_results: Vec::new(),
     };
 
     let session_arc = Arc::new(Mutex::new(session));
@@ -1482,8 +1631,11 @@ async fn create_session_handler(
             message_count: 0,
             running: false,
             model: state.agent_config.read().await.model.clone(),
+            worktree: None,
+            max_cost_usd: req.max_cost_usd,
         }),
     )
+        .into_response()
 }
 
 async fn get_session_handler(
@@ -1505,6 +1657,188 @@ async fn get_session_handler(
 
     let s = session_arc.lock().await;
     Json(s.build_session_detail(pending_approvals)).into_response()
+}
+
+async fn session_worktree_accept_handler(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let session_arc = match state.sessions.read().await.get(&id).cloned() {
+        Some(arc) => arc,
+        None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
+    };
+    let mut s = session_arc.lock().await;
+    let wt = match s.worktree.take() {
+        Some(wt) => wt,
+        None => {
+            return (StatusCode::BAD_REQUEST, "Session has no active worktree").into_response();
+        }
+    };
+    let branch = wt.info().branch.clone();
+    match wt.merge_into_base() {
+        Ok(output) => Json(serde_json::json!({
+            "merged": true,
+            "branch": branch,
+            "output": output,
+        }))
+        .into_response(),
+        Err(crate::worktree::WorktreeError::MergeConflict(msg)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn session_worktree_discard_handler(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let session_arc = match state.sessions.read().await.get(&id).cloned() {
+        Some(arc) => arc,
+        None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
+    };
+    let mut s = session_arc.lock().await;
+    let wt = match s.worktree.take() {
+        Some(wt) => wt,
+        None => {
+            return (StatusCode::BAD_REQUEST, "Session has no active worktree").into_response();
+        }
+    };
+    let branch = wt.info().branch.clone();
+    if let Err(e) = wt.cleanup(true) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({
+        "discarded": true,
+        "branch": branch,
+    }))
+    .into_response()
+}
+
+async fn session_verify_handler(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    body: Option<Json<VerifySessionRequest>>,
+) -> Response {
+    let session_arc = match state.sessions.read().await.get(&id).cloned() {
+        Some(arc) => arc,
+        None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
+    };
+    let session_root = {
+        let s = session_arc.lock().await;
+        if let Some(ref wt) = s.worktree {
+            wt.worktree_path().to_path_buf()
+        } else {
+            state.workspace_ctx.workspace_root.clone()
+        }
+    };
+
+    let gates = match body {
+        Some(Json(req)) => match req.gates {
+            Some(g) if !g.is_empty() => g,
+            _ => crate::gates::load_gates_from_workspace(&session_root),
+        },
+        None => crate::gates::load_gates_from_workspace(&session_root),
+    };
+
+    let results = crate::gates::run_all_gates(&session_root, &gates).await;
+    let all_passed = results.iter().all(|r| r.passed);
+    let repair_prompt = if all_passed {
+        None
+    } else {
+        Some(crate::gates::format_repair_prompt(&results))
+    };
+
+    // Store results on session
+    let mut s = session_arc.lock().await;
+    s.gate_results = results.clone();
+
+    Json(serde_json::json!({
+        "all_passed": all_passed,
+        "results": results,
+        "repair_prompt": repair_prompt,
+    }))
+    .into_response()
+}
+
+async fn set_session_cost_limit_handler(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    body: Json<SetCostLimitRequest>,
+) -> Response {
+    let session_arc = match state.sessions.read().await.get(&id).cloned() {
+        Some(arc) => arc,
+        None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
+    };
+    let mut s = session_arc.lock().await;
+
+    if let Some(v) = body.max_cost_usd {
+        if !v.is_finite() || v < 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                "max_cost_usd must be a non-negative finite number",
+            )
+                .into_response();
+        }
+    }
+
+    s.agent.set_max_cost_usd(body.max_cost_usd);
+
+    Json(serde_json::json!({
+        "session_id": id,
+        "max_cost_usd": body.max_cost_usd,
+    }))
+    .into_response()
+}
+
+async fn render_workflow_handler(
+    State(state): State<Arc<WebState>>,
+    Path(name): Path<String>,
+    body: Json<RenderWorkflowRequest>,
+) -> Response {
+    let wf = match crate::workflows::find_workflow(&state.workspace_ctx.workspace_root, &name) {
+        Some(w) => w,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("Workflow '{}' not found", name) })),
+            )
+                .into_response();
+        }
+    };
+
+    match crate::workflows::render_workflow(&wf, &body.params) {
+        Ok(prompt) => Json(serde_json::json!({
+            "name": wf.name,
+            "prompt": prompt,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn conventions_handler(State(state): State<Arc<WebState>>) -> Response {
+    let conventions =
+        crate::conventions::HypercodeConventions::discover(&state.workspace_ctx.workspace_root);
+    Json(serde_json::json!({
+        "conventions": conventions,
+        "docs": crate::conventions::HYPERCODE_CONVENTIONS_DOCS,
+    }))
+    .into_response()
 }
 
 async fn cancel_session_handler(
@@ -1612,16 +1946,22 @@ async fn session_diff_handler(
     let s = session_arc.lock().await;
     let scope = params.scope.as_deref().unwrap_or("uncommitted");
 
+    // Use worktree path if session has an active worktree
+    let workspace_root = if let Some(ref wt) = s.worktree {
+        wt.worktree_path().to_path_buf()
+    } else {
+        state.tool_ctx.workspace_root.clone()
+    };
+
     let result = match scope {
         "uncommitted" => {
             // Try `git diff HEAD` first; fall back to `git diff` if HEAD doesn't exist yet
-            let result =
-                compute_scoped_diff(&state.tool_ctx.workspace_root, &["diff", "HEAD"]).await;
+            let result = compute_scoped_diff(&workspace_root, &["diff", "HEAD"]).await;
             let mut files = match result {
                 Ok(files) => files,
                 Err(_) => {
                     // HEAD may not exist yet (no commits); fall back to unstaged changes
-                    match compute_scoped_diff(&state.tool_ctx.workspace_root, &["diff"]).await {
+                    match compute_scoped_diff(&workspace_root, &["diff"]).await {
                         Ok(files) => files,
                         Err(e) => {
                             // Check if it's a "not a git repository" error
@@ -1645,7 +1985,7 @@ async fn session_diff_handler(
                 }
             };
             // Include untracked files
-            let untracked_out = git_command(&state.tool_ctx.workspace_root)
+            let untracked_out = git_command(&workspace_root)
                 .args(["ls-files", "--others", "--exclude-standard", "-z"])
                 .output()
                 .await;
@@ -1661,7 +2001,7 @@ async fn session_diff_handler(
                     for path in untracked_paths {
                         if !existing_paths.contains(path) {
                             if let Some(diff_file) =
-                                build_untracked_file_diff(&state.tool_ctx.workspace_root, path)
+                                build_untracked_file_diff(&workspace_root, path)
                             {
                                 files.push(diff_file);
                             }
@@ -1696,7 +2036,7 @@ async fn session_diff_handler(
                 for f in &files {
                     args.push(f.as_str());
                 }
-                match compute_scoped_diff(&state.tool_ctx.workspace_root, &args).await {
+                match compute_scoped_diff(&workspace_root, &args).await {
                     Ok(mut files) => {
                         // Include untracked files from last_turn_files that aren't already in the diff
                         let existing_paths: std::collections::HashSet<String> =
@@ -1704,7 +2044,7 @@ async fn session_diff_handler(
                         for path in &s.last_turn_files {
                             if !existing_paths.contains(path) {
                                 if let Some(diff_file) =
-                                    build_untracked_file_diff(&state.tool_ctx.workspace_root, path)
+                                    build_untracked_file_diff(&workspace_root, path)
                                 {
                                     files.push(diff_file);
                                 }
@@ -2118,6 +2458,44 @@ impl EventSink for WebEventSink {
                 });
             }
             AgentEvent::TurnCompleted { .. } => {}
+            AgentEvent::CostLimitExceeded {
+                current_cost_usd,
+                max_cost_usd,
+            } => {
+                let _ = self.tx.send(WebStreamEvent::CostLimitExceeded {
+                    current_cost_usd: *current_cost_usd,
+                    max_cost_usd: *max_cost_usd,
+                });
+            }
+            AgentEvent::VerificationGatesCompleted {
+                results,
+                all_passed,
+            } => {
+                let failed = results.iter().filter(|g| !g.passed).count();
+                let label = if *all_passed {
+                    format!("All {} verification gate(s) passed", results.len())
+                } else {
+                    format!(
+                        "{} of {} verification gate(s) failed",
+                        failed,
+                        results.len()
+                    )
+                };
+                let _ = self.tx.send(WebStreamEvent::PhaseChanged {
+                    phase: "verification".to_string(),
+                    label,
+                    detail: None,
+                });
+                let _ = self.tx.send(WebStreamEvent::VerificationGatesCompleted {
+                    results: results.clone(),
+                    all_passed: *all_passed,
+                    repair_prompt: if *all_passed {
+                        None
+                    } else {
+                        Some(crate::gates::format_repair_prompt(results))
+                    },
+                });
+            }
         }
     }
 }
@@ -2713,6 +3091,10 @@ async fn send_message_handler(
 
         match outcome {
             Ok(turn) => {
+                // Store gate results on session if any were run
+                if !turn.gate_results.is_empty() {
+                    session.gate_results = turn.gate_results;
+                }
                 let final_response = turn.final_response.clone();
                 session.messages.push(WebChatMessage {
                     id: Uuid::new_v4().to_string(),
@@ -3425,6 +3807,8 @@ async fn fork_session_handler(
         turn_message_offsets: HashMap::new(),
         message_history_offsets: HashMap::new(),
         branches: HashMap::new(),
+        worktree: None,
+        gate_results: Vec::new(),
     };
 
     state
@@ -3442,6 +3826,8 @@ async fn fork_session_handler(
             message_count: 0,
             running: false,
             model: state.agent_config.read().await.model.clone(),
+            worktree: None,
+            max_cost_usd: None,
         }),
     )
         .into_response()
@@ -3531,6 +3917,323 @@ async fn switch_branch_handler(
     Json(s.build_session_detail(pending_approvals)).into_response()
 }
 
+// Worktree handlers
+
+#[derive(Deserialize)]
+struct CreateWorktreeRequest {
+    name: String,
+}
+
+#[derive(Serialize)]
+struct WorktreeInfo {
+    name: String,
+    branch: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct WorktreeListResponse {
+    worktrees: Vec<WorktreeInfo>,
+}
+
+#[derive(Serialize)]
+struct WorktreeDiffResponse {
+    name: String,
+    diff: String,
+}
+
+#[derive(Serialize)]
+struct WorktreeMergeResponse {
+    name: String,
+    result: String,
+}
+
+async fn list_worktrees_handler(State(state): State<Arc<WebState>>) -> Json<WorktreeListResponse> {
+    let worktrees = state.worktrees.lock().await;
+    let infos: Vec<WorktreeInfo> = worktrees
+        .values()
+        .map(|wt| {
+            let info = wt.info();
+            WorktreeInfo {
+                name: info.name.clone(),
+                branch: info.branch.clone(),
+                path: info.worktree_path.to_string_lossy().to_string(),
+            }
+        })
+        .collect();
+    Json(WorktreeListResponse { worktrees: infos })
+}
+
+async fn create_worktree_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<CreateWorktreeRequest>,
+) -> Result<Json<WorktreeInfo>, (StatusCode, Json<serde_json::Value>)> {
+    let mut worktrees = state.worktrees.lock().await;
+    if worktrees.contains_key(&body.name) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(
+                serde_json::json!({ "error": format!("worktree '{}' already exists", body.name) }),
+            ),
+        ));
+    }
+    match WorktreeManager::create(&state.workspace_root, &body.name) {
+        Ok(wt) => {
+            let wt_info = wt.info();
+            let info = WorktreeInfo {
+                name: wt_info.name.clone(),
+                branch: wt_info.branch.clone(),
+                path: wt_info.worktree_path.to_string_lossy().to_string(),
+            };
+            worktrees.insert(body.name, wt);
+            Ok(Json(info))
+        }
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("failed to create worktree: {}", e) })),
+        )),
+    }
+}
+
+async fn get_worktree_handler(
+    State(state): State<Arc<WebState>>,
+    Path(name): Path<String>,
+) -> Result<Json<WorktreeInfo>, (StatusCode, Json<serde_json::Value>)> {
+    let worktrees = state.worktrees.lock().await;
+    match worktrees.get(&name) {
+        Some(wt) => {
+            let wt_info = wt.info();
+            Ok(Json(WorktreeInfo {
+                name: wt_info.name.clone(),
+                branch: wt_info.branch.clone(),
+                path: wt_info.worktree_path.to_string_lossy().to_string(),
+            }))
+        }
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("worktree '{}' not found", name) })),
+        )),
+    }
+}
+
+async fn delete_worktree_handler(
+    State(state): State<Arc<WebState>>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let mut worktrees = state.worktrees.lock().await;
+    match worktrees.remove(&name) {
+        Some(wt) => {
+            if let Err(e) = wt.cleanup(true) {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(
+                        serde_json::json!({ "error": format!("failed to cleanup worktree: {}", e) }),
+                    ),
+                ));
+            }
+            Ok(Json(
+                serde_json::json!({ "message": format!("worktree '{}' deleted", name) }),
+            ))
+        }
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("worktree '{}' not found", name) })),
+        )),
+    }
+}
+
+async fn worktree_diff_handler(
+    State(state): State<Arc<WebState>>,
+    Path(name): Path<String>,
+) -> Result<Json<WorktreeDiffResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let worktrees = state.worktrees.lock().await;
+    match worktrees.get(&name) {
+        Some(wt) => match wt.diff_full() {
+            Ok(diff) => Ok(Json(WorktreeDiffResponse {
+                name: name.clone(),
+                diff,
+            })),
+            Err(e) => Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("failed to get diff: {}", e) })),
+            )),
+        },
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("worktree '{}' not found", name) })),
+        )),
+    }
+}
+
+async fn merge_worktree_handler(
+    State(state): State<Arc<WebState>>,
+    Path(name): Path<String>,
+) -> Result<Json<WorktreeMergeResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let worktrees = state.worktrees.lock().await;
+    match worktrees.get(&name) {
+        Some(wt) => match wt.merge_into_base() {
+            Ok(result) => Ok(Json(WorktreeMergeResponse {
+                name: name.clone(),
+                result,
+            })),
+            Err(e) => Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("failed to merge: {}", e) })),
+            )),
+        },
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("worktree '{}' not found", name) })),
+        )),
+    }
+}
+
+// Gates handlers
+
+#[derive(Serialize)]
+struct GateInfo {
+    name: String,
+    command: String,
+    timeout_secs: u64,
+}
+
+#[derive(Serialize)]
+struct GateListResponse {
+    gates: Vec<GateInfo>,
+}
+
+#[derive(Serialize)]
+struct GateRunResult {
+    name: String,
+    passed: bool,
+    exit_code: Option<i32>,
+    duration_ms: u64,
+    output: String,
+}
+
+#[derive(Serialize)]
+struct GateRunResponse {
+    results: Vec<GateRunResult>,
+    all_passed: bool,
+}
+
+async fn list_gates_handler(State(state): State<Arc<WebState>>) -> Json<GateListResponse> {
+    let gates = state.gates.lock().await;
+    let infos: Vec<GateInfo> = gates
+        .iter()
+        .map(|g| GateInfo {
+            name: g.name.clone(),
+            command: g.command.clone(),
+            timeout_secs: g.timeout_secs,
+        })
+        .collect();
+    Json(GateListResponse { gates: infos })
+}
+
+async fn run_gates_handler(State(state): State<Arc<WebState>>) -> Json<GateRunResponse> {
+    let gates = state.gates.lock().await;
+    let results = run_all_gates(&state.workspace_root, &gates).await;
+    let all_passed = results.iter().all(|r| r.passed);
+    let result_infos: Vec<GateRunResult> = results
+        .iter()
+        .map(|r| GateRunResult {
+            name: r.name.clone(),
+            passed: r.passed,
+            exit_code: r.exit_code,
+            duration_ms: r.duration_ms,
+            output: r.stdout.clone(),
+        })
+        .collect();
+    Json(GateRunResponse {
+        results: result_infos,
+        all_passed,
+    })
+}
+
+// Workflows handlers
+
+#[derive(Serialize)]
+struct WorkflowInfo {
+    name: String,
+    description: String,
+    params: Vec<WorkflowParamInfo>,
+}
+
+#[derive(Serialize)]
+struct WorkflowParamInfo {
+    name: String,
+    description: String,
+    required: bool,
+    default: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WorkflowListResponse {
+    workflows: Vec<WorkflowInfo>,
+}
+
+#[derive(Deserialize)]
+struct RunWorkflowRequest {
+    params: Option<HashMap<String, String>>,
+}
+
+#[derive(Serialize)]
+struct RunWorkflowResponse {
+    name: String,
+    rendered_prompt: String,
+}
+
+async fn list_workflows_handler(State(state): State<Arc<WebState>>) -> Json<WorkflowListResponse> {
+    let workflows = discover_workflows(&state.workspace_root);
+    let infos: Vec<WorkflowInfo> = workflows
+        .iter()
+        .map(|w| WorkflowInfo {
+            name: w.name.clone(),
+            description: w.description.clone(),
+            params: w
+                .params
+                .iter()
+                .map(|p| WorkflowParamInfo {
+                    name: p.name.clone(),
+                    description: p.description.clone(),
+                    required: p.required,
+                    default: p.default.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    Json(WorkflowListResponse { workflows: infos })
+}
+
+async fn run_workflow_handler(
+    State(state): State<Arc<WebState>>,
+    Path(name): Path<String>,
+    Json(body): Json<RunWorkflowRequest>,
+) -> Result<Json<RunWorkflowResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let template = find_workflow(&state.workspace_root, &name);
+    match template {
+        Some(t) => {
+            let values = body.params.unwrap_or_default();
+            match render_workflow(&t, &values) {
+                Ok(rendered) => Ok(Json(RunWorkflowResponse {
+                    name: name.clone(),
+                    rendered_prompt: rendered,
+                })),
+                Err(e) => Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(
+                        serde_json::json!({ "error": format!("failed to render workflow: {}", e) }),
+                    ),
+                )),
+            }
+        }
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("workflow '{}' not found", name) })),
+        )),
+    }
+}
+
 async fn read_git_branch(root: &std::path::Path) -> Option<String> {
     let out = tokio::time::timeout(
         Duration::from_secs(3),
@@ -3588,6 +4291,10 @@ async fn spa_handler(uri: Uri) -> impl IntoResponse {
     )
         .into_response()
 }
+
+#[cfg(test)]
+#[path = "web_hyp94_tests.rs"]
+mod web_hyp94_tests;
 
 #[cfg(test)]
 mod tests {
