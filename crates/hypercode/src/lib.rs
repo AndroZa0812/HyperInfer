@@ -37,9 +37,9 @@ pub mod web;
 pub(crate) mod web_mcp;
 
 pub use a2a::{
-    A2aServer, A2aStreamEvent, AgentCapabilities, AgentCard, AgentSkill, Artifact, JsonRpcError,
-    JsonRpcRequest, JsonRpcResponse, Message as A2aMessage, Part as A2aPart, Task as A2aTask,
-    TaskState, TaskStatus,
+    A2aServer, A2aServerConfig, A2aStreamEvent, AgentAuthentication, AgentCapabilities, AgentCard,
+    AgentSkill, Artifact, JsonRpcError, JsonRpcRequest, JsonRpcResponse, Message as A2aMessage,
+    Part as A2aPart, Task as A2aTask, TaskState, TaskStatus, TaskValidationLimits,
 };
 pub use agent::{
     Agent, AgentConfig, AgentError, AgentEvent, ApprovalHandler, ApprovalMode, AutoApproveHandler,
@@ -89,6 +89,10 @@ pub use web::{WebServer, WebServerConfig, WebStreamEvent};
 
 #[cfg(test)]
 mod web_cards_tests;
+
+#[cfg(test)]
+#[path = "a2a_tests.rs"]
+mod a2a_tests;
 
 #[cfg(test)]
 mod tests {

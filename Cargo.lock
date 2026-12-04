@@ -1694,6 +1694,7 @@ dependencies = [
  "rust-embed",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "term-maths",
  "thiserror 2.0.18",
