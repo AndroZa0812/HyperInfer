@@ -263,11 +263,11 @@ fn test_hook_strips_secret_env_vars() {
     let mut cmd = tokio::process::Command::new("env");
     crate::hooks::HookRunner::apply_hook_env_policy(&mut cmd, tmp.path());
     let envs = cmd.as_std().get_envs().collect::<Vec<_>>();
-    for secret in crate::sandbox::SENSITIVE_ENV_VARS {
+    for var_name in crate::sandbox::SENSITIVE_ENV_VARS {
         let found = envs
             .iter()
-            .any(|(k, v)| *k == std::ffi::OsStr::new(secret) && v.is_none());
-        assert!(found, "Sensitive env var {} should be stripped", secret);
+            .any(|(k, v)| *k == std::ffi::OsStr::new(var_name) && v.is_none());
+        assert!(found, "Expected sensitive env var to be stripped");
     }
 }
 
