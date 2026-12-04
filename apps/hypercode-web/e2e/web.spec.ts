@@ -26,6 +26,7 @@ async function waitForHealth(url: string, timeoutMs = 30000) {
 
 test.describe('HyperCode Web UI (HYP-75)', () => {
 	let mockLlm: http.Server;
+	let actionBarReplyCount = 0;
 	let daemon: ChildProcess;
 	let tmpDir: string;
 	let configDir: string;
@@ -129,6 +130,52 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 									{
 										index: 0,
 										message: { role: 'assistant', content: richPayload },
+										finish_reason: 'stop'
+									}
+								]
+							})
+						);
+					}
+					return;
+				}
+
+				// HYP-93: ActionBar test payload (do not increment callCount)
+				if (body.includes('ACTIONBAR_TEST')) {
+					actionBarReplyCount += 1;
+					const actionBarPayload = `ActionBar reply #${actionBarReplyCount}`;
+
+					if (isStream) {
+						res.writeHead(200, {
+							'Content-Type': 'text/event-stream',
+							'Cache-Control': 'no-cache',
+							Connection: 'keep-alive'
+						});
+						res.write(
+							`data: ${JSON.stringify({
+								id: `chatcmpl-actionbar-${actionBarReplyCount}`,
+								object: 'chat.completion.chunk',
+								model: 'mock-coder',
+								choices: [
+									{
+										index: 0,
+										delta: { role: 'assistant', content: actionBarPayload },
+										finish_reason: 'stop'
+									}
+								]
+							})}\n\n`
+						);
+						res.end('data: [DONE]\n\n');
+					} else {
+						res.setHeader('Content-Type', 'application/json');
+						res.end(
+							JSON.stringify({
+								id: `chatcmpl-actionbar-${actionBarReplyCount}`,
+								object: 'chat.completion',
+								model: 'mock-coder',
+								choices: [
+									{
+										index: 0,
+										message: { role: 'assistant', content: actionBarPayload },
 										finish_reason: 'stop'
 									}
 								]
@@ -1159,5 +1206,66 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		// Dismiss the modal
 		await page.getByTestId('onboarding-dismiss').click();
 		await expect(page.getByTestId('onboarding-modal')).not.toBeVisible();
+	});
+
+	test('HYP-93/HYP-39: per-message ActionBar (Copy, Edit & Resend, Regenerate, Fork) and < 1 / 2 > branch switcher', async ({ page }) => {
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible();
+
+		// Start a new session
+		await page.getByRole('button', { name: 'New Session' }).click();
+
+		// Send initial prompt
+		await page.getByPlaceholder('Describe a task for HyperCode...').fill('ACTIONBAR_TEST initial prompt');
+		await page.getByRole('button', { name: 'Send' }).click();
+
+		// Wait for first reply
+		await expect(page.getByText('ActionBar reply #1')).toBeVisible({ timeout: 15000 });
+
+		// Copy: click copy button on assistant message
+		await page.getByTestId('action-copy').first().click();
+		await expect(page.getByText('Copied')).toBeVisible({ timeout: 5000 });
+
+		// Regenerate: click regenerate on assistant message
+		await page.getByTestId('action-regenerate').first().click();
+
+		// Wait for second reply
+		await expect(page.getByText('ActionBar reply #2')).toBeVisible({ timeout: 15000 });
+
+		// Verify branch switcher is visible and shows 2 / 2
+		await expect(page.getByTestId('branch-switcher')).toBeVisible({ timeout: 5000 });
+		await expect(page.getByTestId('branch-counter')).toHaveText('2 / 2');
+
+		// Switch to branch 1
+		await page.getByTestId('branch-prev').click();
+		await expect(page.getByTestId('branch-counter')).toHaveText('1 / 2');
+		await expect(page.getByText('ActionBar reply #1')).toBeVisible();
+
+		// Switch back to branch 2
+		await page.getByTestId('branch-next').click();
+		await expect(page.getByTestId('branch-counter')).toHaveText('2 / 2');
+		await expect(page.getByText('ActionBar reply #2')).toBeVisible();
+
+		// Edit & Resend: click edit on user message
+		await page.getByTestId('action-edit').first().click();
+		await page.getByTestId('edit-message-input').fill('ACTIONBAR_TEST edited prompt');
+		await page.getByTestId('edit-message-submit').click();
+
+		// Wait for new reply (should be #3)
+		await expect(page.getByText('ActionBar reply #3')).toBeVisible({ timeout: 15000 });
+
+		// Verify branch counter on user message shows 2 / 2
+		await expect(page.getByTestId('branch-counter')).toHaveText('2 / 2');
+
+		// Switch back to branch 1 and verify original prompt is restored
+		await page.getByTestId('branch-prev').click();
+		await expect(page.getByTestId('branch-counter')).toHaveText('1 / 2');
+		await expect(page.getByText('ACTIONBAR_TEST initial prompt')).toBeVisible();
+
+		// Fork: click fork on assistant message
+		await page.getByTestId('action-fork').first().click();
+
+		// Verify forked session appears in sidebar with (fork) in title
+		await expect(page.getByText('(fork)')).toBeVisible({ timeout: 5000 });
 	});
 });

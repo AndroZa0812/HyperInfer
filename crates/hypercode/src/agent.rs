@@ -1,5 +1,6 @@
 //! The HyperCode Agent Loop (ReAct Engine) and Permission/Sandbox Gate.
 
+use crate::checkpoint::{CheckpointManager, CheckpointScope, RewindResult};
 use crate::context::{
     compact_history_with_llm_usage, deduplicate_read_file_outputs, estimate_messages_tokens,
     prune_old_tool_outputs, CompactionConfig, TokenAccounting, WorkspaceContext,
@@ -418,6 +419,8 @@ pub struct Agent {
     step_index: usize,
     hook_runner: Option<Arc<HookRunner>>,
     session_started: bool,
+    checkpoints: CheckpointManager,
+    turn_counter: usize,
 }
 
 impl Agent {
@@ -443,6 +446,8 @@ impl Agent {
                 }
             }
         };
+        let checkpoints =
+            CheckpointManager::new(&tool_ctx.workspace_root, uuid::Uuid::new_v4().to_string());
         Self {
             config,
             backend,
@@ -458,6 +463,8 @@ impl Agent {
             step_index: 0,
             hook_runner,
             session_started: false,
+            checkpoints,
+            turn_counter: 0,
         }
     }
 
@@ -808,6 +815,123 @@ impl Agent {
         self.config.compaction_model = model;
     }
 
+    /// Set the session ID for checkpointing.
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.checkpoints.set_session_id(session_id.into());
+        self
+    }
+
+    /// Get a reference to the checkpoint manager.
+    pub fn checkpoints(&self) -> &CheckpointManager {
+        &self.checkpoints
+    }
+
+    /// Get a mutable reference to the checkpoint manager.
+    pub fn checkpoints_mut(&mut self) -> &mut CheckpointManager {
+        &mut self.checkpoints
+    }
+
+    /// Replace the conversation history and reset token accounting.
+    pub fn set_history(&mut self, history: Vec<ChatMessage>) {
+        self.history = history;
+        self.token_accounting.last_prompt_tokens = None;
+        self.token_accounting.last_history_len = 0;
+    }
+
+    /// Get the current turn counter.
+    pub fn turn_counter(&self) -> usize {
+        self.turn_counter
+    }
+
+    /// Set the turn counter.
+    pub fn set_turn_counter(&mut self, count: usize) {
+        self.turn_counter = count;
+    }
+
+    /// Get the workspace root path.
+    pub fn workspace_root(&self) -> &std::path::Path {
+        &self.tool_ctx.workspace_root
+    }
+
+    /// Rewind to a previous checkpoint.
+    pub fn rewind(
+        &mut self,
+        turn_index: Option<usize>,
+        scope: CheckpointScope,
+    ) -> Result<RewindResult, String> {
+        let target_turn = turn_index
+            .or_else(|| self.checkpoints.latest().map(|c| c.turn_index))
+            .ok_or_else(|| "No checkpoints available to rewind.".to_string())?;
+
+        let cp = self
+            .checkpoints
+            .get(target_turn)
+            .cloned()
+            .ok_or_else(|| format!("Checkpoint for turn {} not found.", target_turn))?;
+
+        let (restored_files, removed_files) =
+            if matches!(scope, CheckpointScope::Files | CheckpointScope::Both) {
+                self.checkpoints.restore_files(target_turn)?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+        let truncated_messages =
+            if matches!(scope, CheckpointScope::Conversation | CheckpointScope::Both) {
+                let before_len = self.history.len();
+                let target_len = cp.history_len.min(before_len);
+                self.history.truncate(target_len);
+                self.token_accounting.last_prompt_tokens = None;
+                self.token_accounting.last_history_len = 0;
+                self.checkpoints.truncate_from(target_turn);
+                self.turn_counter = target_turn.saturating_sub(1);
+                before_len - target_len
+            } else {
+                0
+            };
+
+        Ok(RewindResult {
+            target_turn,
+            scope,
+            restored_files,
+            removed_files,
+            truncated_messages,
+            new_history_len: self.history.len(),
+        })
+    }
+
+    /// Fork the conversation history at a specific turn.
+    pub fn fork_history_at_turn(
+        &self,
+        turn_index: Option<usize>,
+    ) -> Result<(Vec<ChatMessage>, usize), String> {
+        match turn_index {
+            None => Ok((self.history.clone(), self.turn_counter)),
+            Some(t) => {
+                if t > self.turn_counter {
+                    return Err(format!(
+                        "Turn {} does not exist (current turn: {}).",
+                        t, self.turn_counter
+                    ));
+                }
+                if t == 0 {
+                    let sys_msgs: Vec<ChatMessage> = self
+                        .history
+                        .iter()
+                        .filter(|m| m.role == hyperinfer_core::MessageRole::System)
+                        .cloned()
+                        .collect();
+                    return Ok((sys_msgs, 0));
+                }
+                if let Some(next_cp) = self.checkpoints.get(t + 1) {
+                    let slice_end = next_cp.history_len.min(self.history.len());
+                    return Ok((self.history[..slice_end].to_vec(), t));
+                }
+                Ok((self.history.clone(), t))
+            }
+        }
+    }
+
     /// Get the current approval mode.
     pub fn approval_mode(&self) -> ApprovalMode {
         self.config.approval_mode
@@ -955,6 +1079,18 @@ impl Agent {
             user_prompt: prompt.clone(),
         });
         self.run_session_start_hooks().await;
+        self.turn_counter += 1;
+        let turn_index = self.turn_counter;
+        let preview: String = prompt.chars().take(80).collect();
+        let _ = self.checkpoints.capture_before_turn(
+            turn_index,
+            self.history.len(),
+            if preview.is_empty() {
+                None
+            } else {
+                Some(preview)
+            },
+        );
         self.history.push(user_message);
 
         // Ensure a PersistedSession exists if session_store & session_id are set
@@ -975,7 +1111,9 @@ impl Agent {
             }
         }
 
-        self.run_loop_with_cancel(cancel).await
+        let result = self.run_loop_with_cancel(cancel).await;
+        self.checkpoints.finalize_turn(turn_index);
+        result
     }
 
     async fn run_loop_with_cancel(

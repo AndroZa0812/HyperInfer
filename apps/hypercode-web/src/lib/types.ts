@@ -28,6 +28,8 @@ export interface WebChatMessage {
 	is_error?: boolean;
 	attachments?: string[];
 	image_names?: string[];
+	branch_index?: number;
+	branch_count?: number;
 }
 
 export interface SubagentStatusEntry {
@@ -69,6 +71,42 @@ export interface SessionDetail {
 	pending_approvals: PendingApprovalInfo[];
 	model?: string;
 	approval_mode?: string;
+	branches?: BranchInfo[];
+}
+
+export interface BranchInfo {
+	message_index: number;
+	active_branch: number;
+	total_branches: number;
+}
+
+export interface TurnCheckpoint {
+	turn_index: number;
+	timestamp: string;
+	tree_sha?: string | null;
+	backup_dir?: string | null;
+	history_len: number;
+	modified_files: string[];
+	prompt_preview?: string | null;
+}
+
+export interface CheckpointsResponse {
+	checkpoints: TurnCheckpoint[];
+	is_git_repo: boolean;
+}
+
+export interface RewindResult {
+	target_turn: number;
+	scope: 'both' | 'files' | 'conversation';
+	restored_files: string[];
+	removed_files: string[];
+	truncated_messages: number;
+	new_history_len: number;
+}
+
+export interface RewindResponse {
+	result: RewindResult;
+	message_count: number;
 }
 
 export interface GitFileStatus {

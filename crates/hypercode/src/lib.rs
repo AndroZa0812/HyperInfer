@@ -2,6 +2,7 @@
 
 pub mod a2a;
 pub mod agent;
+pub mod checkpoint;
 pub mod cli;
 pub mod commands;
 pub mod config;
@@ -51,6 +52,7 @@ pub use agent::{
     Agent, AgentConfig, AgentError, AgentEvent, ApprovalHandler, ApprovalMode, AutoApproveHandler,
     ChatBackend, ChatStream, EventSink, NoopEventSink, RejectAllHandler, TurnOutcome,
 };
+pub use checkpoint::{CheckpointManager, CheckpointScope, RewindResult, TurnCheckpoint};
 pub use cli::{
     build_client_and_model, format_tool_call_preview, run_cli, run_login_command, CliOptions,
     ConfigCommand, LoginCommand, TerminalApprovalHandler, TerminalEventSink,

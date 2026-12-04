@@ -4,6 +4,7 @@
 //! shared across CLI, TUI, and web interfaces.
 
 use crate::agent::{Agent, ApprovalMode};
+use crate::checkpoint::CheckpointScope;
 use crate::cli::{run_config_command, ConfigCommand};
 use crate::config::ConfigStore;
 use std::path::PathBuf;
@@ -28,6 +29,18 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
         aliases: &["h", "?"],
         description: "Show available slash commands",
         usage: "/help",
+    },
+    SlashCommandSpec {
+        name: "rewind",
+        aliases: &["undo"],
+        description: "List or restore checkpoints (undo changes)",
+        usage: "/rewind [list|<turn>|<scope>|<turn> <scope>]",
+    },
+    SlashCommandSpec {
+        name: "fork",
+        aliases: &[],
+        description: "Fork conversation at a checkpoint",
+        usage: "/fork [<turn>]",
     },
     SlashCommandSpec {
         name: "model",
@@ -133,6 +146,14 @@ pub enum ReplCommand {
         force: bool,
     },
     Hooks,
+    Rewind {
+        list: bool,
+        turn: Option<usize>,
+        scope: CheckpointScope,
+    },
+    Fork {
+        turn: Option<usize>,
+    },
 }
 
 /// Parse a user input line if it starts with `/`.
@@ -269,6 +290,97 @@ impl ReplCommand {
                 ReplCommand::Init { force }
             }
             "hooks" => ReplCommand::Hooks,
+            "rewind" | "undo" => {
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                if parts.len() == 1 {
+                    if cmd_name == "rewind" {
+                        ReplCommand::Rewind {
+                            list: true,
+                            turn: None,
+                            scope: CheckpointScope::Both,
+                        }
+                    } else {
+                        ReplCommand::Rewind {
+                            list: false,
+                            turn: None,
+                            scope: CheckpointScope::Both,
+                        }
+                    }
+                } else if parts.len() == 2 {
+                    let arg = parts[1];
+                    if arg == "list" {
+                        ReplCommand::Rewind {
+                            list: true,
+                            turn: None,
+                            scope: CheckpointScope::Both,
+                        }
+                    } else if let Ok(n) = arg.parse::<usize>() {
+                        ReplCommand::Rewind {
+                            list: false,
+                            turn: Some(n),
+                            scope: CheckpointScope::Both,
+                        }
+                    } else {
+                        match CheckpointScope::parse_str(arg) {
+                            Some(scope) => ReplCommand::Rewind {
+                                list: false,
+                                turn: None,
+                                scope,
+                            },
+                            None => {
+                                return Some(Err(format!(
+                                    "Invalid rewind argument: {}. Use: list, <turn>, or <scope> (files|conversation|both)",
+                                    arg
+                                )));
+                            }
+                        }
+                    }
+                } else if parts.len() == 3 {
+                    let turn_arg = parts[1];
+                    let scope_arg = parts[2];
+                    if let Ok(n) = turn_arg.parse::<usize>() {
+                        match CheckpointScope::parse_str(scope_arg) {
+                            Some(scope) => ReplCommand::Rewind {
+                                list: false,
+                                turn: Some(n),
+                                scope,
+                            },
+                            None => {
+                                return Some(Err(format!(
+                                    "Invalid scope: {}. Use: files, conversation, or both",
+                                    scope_arg
+                                )));
+                            }
+                        }
+                    } else {
+                        return Some(Err(
+                            "Usage: /rewind [list|<turn>|<scope>|<turn> <scope>]".to_string()
+                        ));
+                    }
+                } else {
+                    return Some(Err(
+                        "Usage: /rewind [list|<turn>|<scope>|<turn> <scope>]".to_string()
+                    ));
+                }
+            }
+            "fork" => {
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                if parts.len() == 1 {
+                    ReplCommand::Fork { turn: None }
+                } else if parts.len() == 2 {
+                    match parts[1].parse::<usize>() {
+                        Ok(n) => ReplCommand::Fork { turn: Some(n) },
+                        Err(_) => {
+                            return Some(Err(format!(
+                                "Invalid fork turn: {}. Must be a number.",
+                                parts[1]
+                            )));
+                        }
+                    }
+                } else {
+                    return Some(Err("Usage: /fork [<turn>]".to_string()));
+                }
+            }
             _ => return Some(Err(format!("Unknown command: /{}", cmd_name))),
         };
 
@@ -603,6 +715,58 @@ pub async fn execute_repl_command(
             }
             _ => ("No lifecycle hooks configured.".to_string(), false),
         },
+        ReplCommand::Rewind { list: true, .. } => {
+            let list = agent.checkpoints().format_list();
+            if list.is_empty() {
+                ("No checkpoints available.".to_string(), false)
+            } else {
+                (list, false)
+            }
+        }
+        ReplCommand::Rewind {
+            list: false,
+            turn,
+            scope,
+        } => match agent.rewind(turn, scope) {
+            Ok(result) => {
+                let mut msg = format!(
+                    "Rewound to turn {} ({} messages).",
+                    result.target_turn, result.new_history_len
+                );
+                if !result.restored_files.is_empty() {
+                    msg.push_str(&format!(
+                        " Restored {} file(s).",
+                        result.restored_files.len()
+                    ));
+                }
+                if !result.removed_files.is_empty() {
+                    msg.push_str(&format!(" Removed {} file(s).", result.removed_files.len()));
+                }
+                (msg, false)
+            }
+            Err(e) => (format!("Rewind failed: {}", e), false),
+        },
+        ReplCommand::Fork { turn } => {
+            let forked_turn = turn.unwrap_or_else(|| agent.turn_counter());
+            match agent.fork_history_at_turn(Some(forked_turn)) {
+                Ok((hist, _)) => {
+                    let new_id = uuid::Uuid::new_v4().to_string();
+                    agent.set_history(hist);
+                    agent.set_turn_counter(forked_turn);
+                    agent.checkpoints_mut().set_session_id(new_id.clone());
+                    agent.checkpoints_mut().truncate_from(forked_turn + 1);
+                    (
+                        format!(
+                            "Forked conversation at turn {} (session: {}).",
+                            forked_turn,
+                            &new_id[..8]
+                        ),
+                        false,
+                    )
+                }
+                Err(e) => (format!("Fork failed: {}", e), false),
+            }
+        }
     }
 }
 
@@ -936,6 +1100,142 @@ mod tests {
         assert!(matches!(
             parse_repl_command("/init --force").unwrap().unwrap(),
             ReplCommand::Init { force: true }
+        ));
+    }
+
+    #[test]
+    fn test_parse_rewind_basic() {
+        // /rewind with no args defaults to listing checkpoints
+        let result = parse_repl_command("/rewind").unwrap().unwrap();
+        assert!(matches!(
+            result,
+            ReplCommand::Rewind {
+                list: true,
+                turn: None,
+                scope: CheckpointScope::Both
+            }
+        ));
+    }
+
+    #[test]
+    fn test_parse_rewind_list() {
+        let result = parse_repl_command("/rewind list").unwrap().unwrap();
+        assert!(matches!(result, ReplCommand::Rewind { list: true, .. }));
+    }
+
+    #[test]
+    fn test_parse_undo_basic() {
+        let result = parse_repl_command("/undo").unwrap().unwrap();
+        assert!(matches!(
+            result,
+            ReplCommand::Rewind {
+                list: false,
+                turn: None,
+                scope: CheckpointScope::Both
+            }
+        ));
+    }
+
+    #[test]
+    fn test_parse_undo_with_turn() {
+        let result = parse_repl_command("/undo 2").unwrap().unwrap();
+        assert!(matches!(
+            result,
+            ReplCommand::Rewind {
+                list: false,
+                turn: Some(2),
+                scope: CheckpointScope::Both
+            }
+        ));
+    }
+
+    #[test]
+    fn test_parse_undo_files_scope() {
+        let result = parse_repl_command("/undo files").unwrap().unwrap();
+        assert!(matches!(
+            result,
+            ReplCommand::Rewind {
+                list: false,
+                turn: None,
+                scope: CheckpointScope::Files
+            }
+        ));
+    }
+
+    #[test]
+    fn test_parse_rewind_with_turn_and_scope() {
+        let result = parse_repl_command("/rewind 1 conversation")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result,
+            ReplCommand::Rewind {
+                list: false,
+                turn: Some(1),
+                scope: CheckpointScope::Conversation
+            }
+        ));
+    }
+
+    #[test]
+    fn test_parse_rewind_both_scope() {
+        let result = parse_repl_command("/rewind 2 both").unwrap().unwrap();
+        assert!(matches!(
+            result,
+            ReplCommand::Rewind {
+                list: false,
+                turn: Some(2),
+                scope: CheckpointScope::Both
+            }
+        ));
+    }
+
+    #[test]
+    fn test_parse_rewind_invalid_scope() {
+        let result = parse_repl_command("/rewind 1 invalid").unwrap();
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("Invalid scope"));
+    }
+
+    #[test]
+    fn test_parse_rewind_invalid_arg() {
+        let result = parse_repl_command("/rewind abc").unwrap();
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("Invalid rewind argument"));
+    }
+
+    #[test]
+    fn test_parse_fork_basic() {
+        let result = parse_repl_command("/fork").unwrap().unwrap();
+        assert!(matches!(result, ReplCommand::Fork { turn: None }));
+    }
+
+    #[test]
+    fn test_parse_fork_with_turn() {
+        let result = parse_repl_command("/fork 1").unwrap().unwrap();
+        assert!(matches!(result, ReplCommand::Fork { turn: Some(1) }));
+    }
+
+    #[test]
+    fn test_parse_fork_invalid_turn() {
+        let result = parse_repl_command("/fork abc").unwrap();
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("Invalid fork turn"));
+    }
+
+    #[test]
+    fn test_parse_rewind_case_insensitive() {
+        assert!(matches!(
+            parse_repl_command("/REWIND").unwrap().unwrap(),
+            ReplCommand::Rewind { .. }
+        ));
+        assert!(matches!(
+            parse_repl_command("/Undo").unwrap().unwrap(),
+            ReplCommand::Rewind { .. }
+        ));
+        assert!(matches!(
+            parse_repl_command("/FORK").unwrap().unwrap(),
+            ReplCommand::Fork { .. }
         ));
     }
 }

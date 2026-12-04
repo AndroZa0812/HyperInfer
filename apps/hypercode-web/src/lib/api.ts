@@ -1,5 +1,6 @@
 import type {
 	AgentUiMode,
+	CheckpointsResponse,
 	CommandsResponse,
 	CompletionsResponse,
 	ConnectGatewayRequest,
@@ -17,6 +18,7 @@ import type {
 	McpToolsResponse,
 	OnboardingProbeResponse,
 	RedactedConfigView,
+	RewindResponse,
 	ScopedDiffResponse,
 	SetModeResponse,
 	SessionDetail,
@@ -169,25 +171,82 @@ export const webApi = {
 
 	probeOnboarding: () => fetchJson<OnboardingProbeResponse>('/api/onboarding/probe'),
 
+	listCheckpoints: (sessionId: string) =>
+		fetchJson<CheckpointsResponse>(
+			`/api/sessions/${encodeURIComponent(sessionId)}/checkpoints`
+		),
+
+	rewindSession: (
+		sessionId: string,
+		payload?: { turn?: number; scope?: 'both' | 'files' | 'conversation' }
+	) =>
+		fetchJson<RewindResponse>(
+			`/api/sessions/${encodeURIComponent(sessionId)}/rewind`,
+			{
+				method: 'POST',
+				body: JSON.stringify(payload ?? {})
+			}
+		),
+
+	forkSession: (
+		sessionId: string,
+		payload?: { message_index?: number; turn?: number }
+	) =>
+		fetchJson<SessionSummary>(
+			`/api/sessions/${encodeURIComponent(sessionId)}/fork`,
+			{
+				method: 'POST',
+				body: JSON.stringify(payload ?? {})
+			}
+		),
+
+	switchBranch: (
+		sessionId: string,
+		messageIndex: number,
+		branchIndex: number
+	) =>
+		fetchJson<SessionDetail>(
+			`/api/sessions/${encodeURIComponent(sessionId)}/branches/switch`,
+			{
+				method: 'POST',
+				body: JSON.stringify({
+					message_index: messageIndex,
+					branch_index: branchIndex
+				})
+			}
+		),
+
 	async streamMessage(
 		sessionId: string,
 		prompt: string,
 		onEvent: (ev: WebStreamEvent) => void,
-		options?: { attachments?: FileAttachmentInput[]; images?: ImageAttachmentInput[] }
+		options?: {
+			attachments?: FileAttachmentInput[];
+			images?: ImageAttachmentInput[];
+			edit_message_index?: number;
+			regenerate_message_index?: number;
+		}
 	): Promise<void> {
+		const body: Record<string, unknown> = {
+			prompt,
+			attachments: options?.attachments ?? [],
+			images: (options?.images ?? []).map(({ name, mime_type, data_url }) => ({
+				name,
+				mime_type,
+				data_url
+			}))
+		};
+		if (options?.edit_message_index !== undefined) {
+			body.edit_message_index = options.edit_message_index;
+		}
+		if (options?.regenerate_message_index !== undefined) {
+			body.regenerate_message_index = options.regenerate_message_index;
+		}
 		const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
 			method: 'POST',
 			credentials: 'include',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				prompt,
-				attachments: options?.attachments ?? [],
-				images: (options?.images ?? []).map(({ name, mime_type, data_url }) => ({
-					name,
-					mime_type,
-					data_url
-				}))
-			})
+			body: JSON.stringify(body)
 		});
 		if (!res.ok || !res.body) {
 			const text = await res.text().catch(() => res.statusText);
