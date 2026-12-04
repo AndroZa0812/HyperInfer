@@ -9,6 +9,7 @@ use crate::agent::{
     Agent, AgentConfig, AgentEvent, ApprovalHandler, ChatBackend, EventSink, NoopEventSink,
     RejectAllHandler,
 };
+use crate::checkpoint::{CheckpointScope, RewindResult, TurnCheckpoint};
 use crate::cli::format_tool_call_preview;
 use crate::commands::{
     execute_repl_command, filter_commands, parse_repl_command, ReplCommand, SLASH_COMMANDS,
@@ -144,6 +145,10 @@ pub struct WebChatMessage {
     pub attachments: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +201,13 @@ pub struct SessionSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchInfo {
+    pub message_index: usize,
+    pub active_branch: usize,
+    pub total_branches: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionDetail {
     pub id: String,
     pub title: String,
@@ -207,6 +219,8 @@ pub struct SessionDetail {
     pub command_logs: Vec<WebToolExecution>,
     pub subagents: Vec<SubagentStatusEntry>,
     pub pending_approvals: Vec<PendingApprovalInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<BranchInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,6 +356,44 @@ struct SendMessageRequest {
     attachments: Vec<FileAttachmentInput>,
     #[serde(default)]
     images: Vec<ImageAttachmentInput>,
+    #[serde(default)]
+    edit_message_index: Option<usize>,
+    #[serde(default)]
+    regenerate_message_index: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckpointsResponse {
+    pub checkpoints: Vec<TurnCheckpoint>,
+    pub is_git_repo: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RewindRequest {
+    #[serde(default)]
+    pub turn: Option<usize>,
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RewindResponse {
+    pub result: RewindResult,
+    pub message_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct ForkRequest {
+    #[serde(default)]
+    pub message_index: Option<usize>,
+    #[serde(default)]
+    pub turn: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SwitchBranchRequest {
+    pub message_index: usize,
+    pub branch_index: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -429,6 +481,18 @@ pub struct ScopedDiffResponse {
 
 // ── Internal Session & Approval State ────────────────────────────────────────
 
+#[derive(Clone)]
+pub(crate) struct BranchVariant {
+    messages_tail: Vec<WebChatMessage>,
+    agent_history_tail: Vec<hyperinfer_core::ChatMessage>,
+    history_offset: usize,
+}
+
+pub(crate) struct MessageBranchGroup {
+    active_index: usize,
+    variants: Vec<BranchVariant>,
+}
+
 pub(crate) struct WebSession {
     id: String,
     title: String,
@@ -443,6 +507,53 @@ pub(crate) struct WebSession {
     build_approval_mode: crate::agent::ApprovalMode,
     /// Files mutated during the last turn (for scope=last_turn diffs).
     last_turn_files: Vec<String>,
+    /// Maps 1-based turn_index -> session.messages.len() before that turn.
+    turn_message_offsets: HashMap<usize, usize>,
+    /// Maps message index in session.messages -> agent.history().len() before that turn's user message.
+    message_history_offsets: HashMap<usize, usize>,
+    /// Branches keyed by the message index where branching occurred.
+    branches: HashMap<usize, MessageBranchGroup>,
+}
+
+impl WebSession {
+    fn build_session_detail(&self, pending_approvals: Vec<PendingApprovalInfo>) -> SessionDetail {
+        let mut messages = self.messages.clone();
+        let mut branch_infos = Vec::new();
+
+        for (msg_idx, group) in &self.branches {
+            if group.variants.len() > 1 {
+                branch_infos.push(BranchInfo {
+                    message_index: *msg_idx,
+                    active_branch: group.active_index + 1,
+                    total_branches: group.variants.len(),
+                });
+                // Annotate messages in the active branch
+                if let Some(active_variant) = group.variants.get(group.active_index) {
+                    for (i, _msg) in active_variant.messages_tail.iter().enumerate() {
+                        let target_idx = msg_idx + i;
+                        if target_idx < messages.len() {
+                            messages[target_idx].branch_index = Some(group.active_index + 1);
+                            messages[target_idx].branch_count = Some(group.variants.len());
+                        }
+                    }
+                }
+            }
+        }
+
+        SessionDetail {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            created_at: self.created_at,
+            running: self.running,
+            model: self.agent.model().to_string(),
+            approval_mode: format!("{:?}", self.agent.approval_mode()),
+            messages,
+            command_logs: self.command_logs.clone(),
+            subagents: self.subagents.clone(),
+            pending_approvals,
+            branches: branch_infos,
+        }
+    }
 }
 
 pub(crate) struct PendingApproval {
@@ -755,6 +866,16 @@ impl WebServer {
             .route("/api/files", get(list_files_handler))
             .route("/api/gateway/status", get(gateway_status_handler))
             .route("/api/gateway/connect", post(gateway_connect_handler))
+            .route(
+                "/api/sessions/{id}/checkpoints",
+                get(list_checkpoints_handler),
+            )
+            .route("/api/sessions/{id}/rewind", post(rewind_session_handler))
+            .route("/api/sessions/{id}/fork", post(fork_session_handler))
+            .route(
+                "/api/sessions/{id}/branches/switch",
+                post(switch_branch_handler),
+            )
             .layer(middleware::from_fn_with_state(
                 self.state.clone(),
                 web_auth_middleware,
@@ -1266,6 +1387,9 @@ async fn load_persisted_sessions(state: &WebState) {
                         active_cancel: None,
                         build_approval_mode: crate::agent::ApprovalMode::SmartSandbox,
                         last_turn_files: vec![],
+                        turn_message_offsets: HashMap::new(),
+                        message_history_offsets: HashMap::new(),
+                        branches: HashMap::new(),
                     };
 
                     state
@@ -1316,7 +1440,8 @@ async fn create_session_handler(
         state.tool_ctx.clone(),
     )
     .with_mcp_manager(state.mcp_manager.clone())
-    .with_discovered_context(&state.workspace_ctx);
+    .with_discovered_context(&state.workspace_ctx)
+    .with_session_id(id.clone());
 
     let session = WebSession {
         id: id.clone(),
@@ -1330,6 +1455,9 @@ async fn create_session_handler(
         active_cancel: None,
         build_approval_mode: state.agent_config.read().await.approval_mode,
         last_turn_files: Vec::new(),
+        turn_message_offsets: HashMap::new(),
+        message_history_offsets: HashMap::new(),
+        branches: HashMap::new(),
     };
 
     let session_arc = Arc::new(Mutex::new(session));
@@ -1376,19 +1504,7 @@ async fn get_session_handler(
         .collect();
 
     let s = session_arc.lock().await;
-    Json(SessionDetail {
-        id: s.id.clone(),
-        title: s.title.clone(),
-        created_at: s.created_at,
-        running: s.running,
-        model: s.agent.model().to_string(),
-        approval_mode: format!("{:?}", s.agent.approval_mode()),
-        messages: s.messages.clone(),
-        command_logs: s.command_logs.clone(),
-        subagents: s.subagents.clone(),
-        pending_approvals,
-    })
-    .into_response()
+    Json(s.build_session_detail(pending_approvals)).into_response()
 }
 
 async fn cancel_session_handler(
@@ -2236,7 +2352,11 @@ async fn send_message_handler(
     Json(body): Json<SendMessageRequest>,
 ) -> Response {
     let prompt = body.prompt.trim().to_string();
-    if prompt.is_empty() && body.attachments.is_empty() && body.images.is_empty() {
+    if prompt.is_empty()
+        && body.attachments.is_empty()
+        && body.images.is_empty()
+        && body.regenerate_message_index.is_none()
+    {
         return (StatusCode::BAD_REQUEST, "Prompt must not be empty").into_response();
     }
 
@@ -2299,6 +2419,8 @@ async fn send_message_handler(
                     tool_events: Vec::new(),
                     attachments: Vec::new(),
                     image_names: Vec::new(),
+                    branch_index: None,
+                    branch_count: None,
                 });
                 session.messages.push(WebChatMessage {
                     id: Uuid::new_v4().to_string(),
@@ -2308,6 +2430,8 @@ async fn send_message_handler(
                     tool_events: Vec::new(),
                     attachments: Vec::new(),
                     image_names: Vec::new(),
+                    branch_index: None,
+                    branch_count: None,
                 });
             }
             drop(session);
@@ -2389,15 +2513,148 @@ async fn send_message_handler(
         session.running = true;
         // Clear last_turn_files at the start of each turn
         session.last_turn_files.clear();
-        session.messages.push(WebChatMessage {
-            id: Uuid::new_v4().to_string(),
-            role: "user".to_string(),
-            content: effective_prompt.clone(),
-            timestamp: Utc::now(),
-            tool_events: Vec::new(),
-            attachments: attached_paths,
-            image_names,
-        });
+
+        let next_turn = session.agent.turn_counter() + 1;
+        let mut branch_key: Option<usize> = None;
+        let mut effective_prompt_for_turn = effective_prompt.clone();
+
+        // Handle edit_message_index
+        if let Some(idx) = body.edit_message_index {
+            if idx < session.messages.len() {
+                branch_key = Some(idx);
+                let hist_offset = session
+                    .message_history_offsets
+                    .get(&idx)
+                    .copied()
+                    .unwrap_or(1)
+                    .min(session.agent.history().len());
+                let current_tail = session.messages[idx..].to_vec();
+                let current_hist_tail = session
+                    .agent
+                    .history()
+                    .iter()
+                    .skip(hist_offset)
+                    .cloned()
+                    .collect();
+                let group = session.branches.entry(idx).or_insert(MessageBranchGroup {
+                    active_index: 0,
+                    variants: Vec::new(),
+                });
+                if group.variants.is_empty() {
+                    group.variants.push(BranchVariant {
+                        messages_tail: current_tail,
+                        agent_history_tail: current_hist_tail,
+                        history_offset: hist_offset,
+                    });
+                } else {
+                    group.variants[group.active_index] = BranchVariant {
+                        messages_tail: current_tail,
+                        agent_history_tail: current_hist_tail,
+                        history_offset: hist_offset,
+                    };
+                }
+                group.variants.push(BranchVariant {
+                    messages_tail: Vec::new(),
+                    agent_history_tail: Vec::new(),
+                    history_offset: hist_offset,
+                });
+                group.active_index = group.variants.len() - 1;
+                session.messages.truncate(idx);
+                let hist_prefix = session
+                    .agent
+                    .history()
+                    .iter()
+                    .take(hist_offset)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                session.agent.set_history(hist_prefix);
+                session.branches.retain(|&m, _| m <= idx);
+            }
+        }
+
+        // Handle regenerate_message_index
+        if let Some(idx) = body.regenerate_message_index {
+            if idx < session.messages.len() {
+                // Find the preceding user message
+                let user_idx = session
+                    .messages
+                    .iter()
+                    .take(idx)
+                    .rposition(|m| m.role == "user");
+                if let Some(ui) = user_idx {
+                    branch_key = Some(idx);
+                    effective_prompt_for_turn = session.messages[ui].content.clone();
+                    let hist_offset = session
+                        .message_history_offsets
+                        .get(&ui)
+                        .copied()
+                        .unwrap_or(1)
+                        .min(session.agent.history().len());
+                    let current_tail = session.messages[idx..].to_vec();
+                    let current_hist_tail = session
+                        .agent
+                        .history()
+                        .iter()
+                        .skip(hist_offset)
+                        .cloned()
+                        .collect();
+                    let group = session.branches.entry(idx).or_insert(MessageBranchGroup {
+                        active_index: 0,
+                        variants: Vec::new(),
+                    });
+                    if group.variants.is_empty() {
+                        group.variants.push(BranchVariant {
+                            messages_tail: current_tail,
+                            agent_history_tail: current_hist_tail,
+                            history_offset: hist_offset,
+                        });
+                    } else {
+                        group.variants[group.active_index] = BranchVariant {
+                            messages_tail: current_tail,
+                            agent_history_tail: current_hist_tail,
+                            history_offset: hist_offset,
+                        };
+                    }
+                    group.variants.push(BranchVariant {
+                        messages_tail: Vec::new(),
+                        agent_history_tail: Vec::new(),
+                        history_offset: hist_offset,
+                    });
+                    group.active_index = group.variants.len() - 1;
+                    session.messages.truncate(idx);
+                    let hist_prefix = session
+                        .agent
+                        .history()
+                        .iter()
+                        .take(hist_offset)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    session.agent.set_history(hist_prefix);
+                    session.branches.retain(|&m, _| m <= idx);
+                }
+            }
+        }
+
+        // Record turn offsets
+        let msg_len = session.messages.len();
+        let hist_len = session.agent.history().len();
+        session.turn_message_offsets.insert(next_turn, msg_len);
+        session.message_history_offsets.insert(msg_len, hist_len);
+
+        // Push user message (unless regenerating, where the user message already exists)
+        if body.regenerate_message_index.is_none() {
+            session.messages.push(WebChatMessage {
+                id: Uuid::new_v4().to_string(),
+                role: "user".to_string(),
+                content: effective_prompt_for_turn.clone(),
+                timestamp: Utc::now(),
+                tool_events: Vec::new(),
+                attachments: attached_paths,
+                image_names,
+                branch_index: None,
+                branch_count: None,
+            });
+        }
 
         let cancel = CancellationToken::new();
         session.active_cancel = Some(cancel.clone());
@@ -2424,18 +2681,18 @@ async fn send_message_handler(
         let outcome = if image_parts.is_empty() {
             session
                 .agent
-                .run_turn_with_cancel(effective_prompt.clone(), cancel)
+                .run_turn_with_cancel(effective_prompt_for_turn.clone(), cancel)
                 .await
         } else {
             let parts = vec![hyperinfer_core::ContentPart::Text {
-                text: effective_prompt.clone(),
+                text: effective_prompt_for_turn.clone(),
             }]
             .into_iter()
             .chain(image_parts)
             .collect();
             session
                 .agent
-                .run_turn_with_parts_and_cancel(effective_prompt.clone(), parts, cancel)
+                .run_turn_with_parts_and_cancel(effective_prompt_for_turn.clone(), parts, cancel)
                 .await
         };
         session.running = false;
@@ -2465,7 +2722,31 @@ async fn send_message_handler(
                     tool_events: captured_tools.clone(),
                     attachments: Vec::new(),
                     image_names: Vec::new(),
+                    branch_index: None,
+                    branch_count: None,
                 });
+
+                // Save branch variant if this was an edit or regenerate
+                if let Some(bk) = branch_key {
+                    let messages_tail = session.messages[bk..].to_vec();
+                    let hist_offset = session.branches[&bk].variants
+                        [session.branches[&bk].active_index]
+                        .history_offset;
+                    let agent_history_tail = session
+                        .agent
+                        .history()
+                        .iter()
+                        .skip(hist_offset)
+                        .cloned()
+                        .collect();
+                    if let Some(group) = session.branches.get_mut(&bk) {
+                        group.variants[group.active_index] = BranchVariant {
+                            messages_tail,
+                            agent_history_tail,
+                            history_offset: hist_offset,
+                        };
+                    }
+                }
                 let _ = tx.send(WebStreamEvent::TurnCompleted {
                     final_response: final_response.clone(),
                     steps_taken: turn.steps_taken,
@@ -2980,6 +3261,276 @@ async fn gateway_connect_handler(
     }
 }
 
+// ── Checkpoint / Rewind / Fork / Branch Handlers ─────────────────────────────
+
+async fn list_checkpoints_handler(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let session_arc = match state.sessions.read().await.get(&id).cloned() {
+        Some(arc) => arc,
+        None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
+    };
+    let s = session_arc.lock().await;
+    Json(CheckpointsResponse {
+        checkpoints: s.agent.checkpoints().list().to_vec(),
+        is_git_repo: s.agent.checkpoints().is_git_repo(),
+    })
+    .into_response()
+}
+
+async fn rewind_session_handler(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    body: Option<Json<RewindRequest>>,
+) -> Response {
+    let session_arc = match state.sessions.read().await.get(&id).cloned() {
+        Some(arc) => arc,
+        None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
+    };
+    let mut s = session_arc.lock().await;
+    if s.running {
+        return (StatusCode::CONFLICT, "Session is running").into_response();
+    }
+
+    let body = body.unwrap_or(Json(RewindRequest {
+        turn: None,
+        scope: None,
+    }));
+    let scope = match body.scope.as_deref() {
+        None | Some("both") => CheckpointScope::Both,
+        Some("conversation") => CheckpointScope::Conversation,
+        Some("files") => CheckpointScope::Files,
+        Some(other) => {
+            return (StatusCode::BAD_REQUEST, format!("Invalid scope: {}", other)).into_response();
+        }
+    };
+
+    let result = match s.agent.rewind(body.turn, scope) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
+
+    if matches!(scope, CheckpointScope::Conversation | CheckpointScope::Both) {
+        if let Some(&msg_offset) = s.turn_message_offsets.get(&result.target_turn) {
+            let current_len = s.messages.len();
+            s.messages.truncate(msg_offset.min(current_len));
+            s.turn_message_offsets
+                .retain(|&t, _| t < result.target_turn);
+            s.message_history_offsets.retain(|&m, _| m < msg_offset);
+            s.branches.retain(|&m, _| m < msg_offset);
+        }
+    }
+
+    if matches!(scope, CheckpointScope::Files | CheckpointScope::Both) {
+        s.last_turn_files.clear();
+    }
+
+    Json(RewindResponse {
+        result,
+        message_count: s.messages.len(),
+    })
+    .into_response()
+}
+
+async fn fork_session_handler(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    body: Option<Json<ForkRequest>>,
+) -> Response {
+    let session_arc = match state.sessions.read().await.get(&id).cloned() {
+        Some(arc) => arc,
+        None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
+    };
+    let s = session_arc.lock().await;
+    if s.running {
+        return (StatusCode::CONFLICT, "Session is running").into_response();
+    }
+
+    let body = body.unwrap_or(Json(ForkRequest {
+        message_index: None,
+        turn: None,
+    }));
+
+    let new_id = Uuid::new_v4().to_string();
+    let created_at = Utc::now();
+
+    let (forked_messages, forked_history) = if let Some(idx) = body.message_index {
+        if idx >= s.messages.len() {
+            return (StatusCode::BAD_REQUEST, "message_index out of range").into_response();
+        }
+        let forked_messages = s.messages[..=idx].to_vec();
+        // Find the next message offset after idx
+        let forked_history = {
+            let next_offset = s
+                .message_history_offsets
+                .iter()
+                .filter(|(&k, _)| k > idx)
+                .map(|(_, &v)| v)
+                .min();
+            match next_offset {
+                Some(offset) => s.agent.history()[..offset].to_vec(),
+                None => s.agent.history().to_vec(),
+            }
+        };
+        (forked_messages, forked_history)
+    } else if let Some(t) = body.turn {
+        match s.agent.fork_history_at_turn(Some(t)) {
+            Ok((forked_history, _turn)) => {
+                let msg_offset = s
+                    .turn_message_offsets
+                    .get(&(t + 1))
+                    .copied()
+                    .unwrap_or(s.messages.len());
+                let forked_messages = s.messages[..msg_offset].to_vec();
+                (forked_messages, forked_history)
+            }
+            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+        }
+    } else {
+        (s.messages.clone(), s.agent.history().to_vec())
+    };
+
+    let mut new_agent = Agent::new(
+        state.agent_config.read().await.clone(),
+        state.backend.read().await.clone(),
+        state.tools.clone(),
+        state.tool_ctx.clone(),
+    )
+    .with_mcp_manager(state.mcp_manager.clone())
+    .with_discovered_context(&state.workspace_ctx)
+    .with_session_id(new_id.clone());
+
+    // Set the forked history
+    new_agent.set_history(forked_history);
+
+    // Copy checkpoints up to the fork point
+    if let Some(t) = body.turn {
+        let cloned = s.agent.checkpoints().clone_up_to(new_id.clone(), t);
+        *new_agent.checkpoints_mut() = cloned;
+    }
+
+    let new_session = WebSession {
+        id: new_id.clone(),
+        title: format!("{} (fork)", s.title),
+        created_at,
+        running: false,
+        messages: forked_messages,
+        command_logs: Vec::new(),
+        subagents: Vec::new(),
+        agent: new_agent,
+        active_cancel: None,
+        build_approval_mode: s.build_approval_mode,
+        last_turn_files: Vec::new(),
+        turn_message_offsets: HashMap::new(),
+        message_history_offsets: HashMap::new(),
+        branches: HashMap::new(),
+    };
+
+    state
+        .sessions
+        .write()
+        .await
+        .insert(new_id.clone(), Arc::new(Mutex::new(new_session)));
+
+    (
+        StatusCode::CREATED,
+        Json(SessionSummary {
+            id: new_id,
+            title: format!("{} (fork)", s.title),
+            created_at,
+            message_count: 0,
+            running: false,
+            model: state.agent_config.read().await.model.clone(),
+        }),
+    )
+        .into_response()
+}
+
+async fn switch_branch_handler(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    Json(body): Json<SwitchBranchRequest>,
+) -> Response {
+    let session_arc = match state.sessions.read().await.get(&id).cloned() {
+        Some(arc) => arc,
+        None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
+    };
+    let mut s = session_arc.lock().await;
+    if s.running {
+        return (StatusCode::CONFLICT, "Session is running").into_response();
+    }
+
+    let branch_key = body.message_index;
+    let branch_index = body.branch_index;
+
+    // Validate branch exists
+    let group_exists = s.branches.contains_key(&branch_key);
+    if !group_exists {
+        return (StatusCode::NOT_FOUND, "Branch not found").into_response();
+    }
+
+    let variants_len = s.branches[&branch_key].variants.len();
+    if branch_index < 1 || branch_index > variants_len {
+        return (StatusCode::BAD_REQUEST, "Invalid branch_index").into_response();
+    }
+
+    // Save current tail into the active variant
+    let current_tail = s.messages[branch_key..].to_vec();
+    let current_hist_offset =
+        s.branches[&branch_key].variants[s.branches[&branch_key].active_index].history_offset;
+    let current_hist_tail = s
+        .agent
+        .history()
+        .iter()
+        .skip(current_hist_offset)
+        .cloned()
+        .collect();
+    {
+        let group = s.branches.get_mut(&branch_key).unwrap();
+        group.variants[group.active_index] = BranchVariant {
+            messages_tail: current_tail,
+            agent_history_tail: current_hist_tail,
+            history_offset: current_hist_offset,
+        };
+    }
+
+    // Switch to the requested branch
+    {
+        let group = s.branches.get_mut(&branch_key).unwrap();
+        group.active_index = branch_index - 1;
+    }
+    let chosen = s.branches[&branch_key].variants[s.branches[&branch_key].active_index].clone();
+
+    // Restore messages
+    let prefix = s.messages[..branch_key].to_vec();
+    s.messages = prefix;
+    s.messages.extend(chosen.messages_tail);
+
+    // Restore agent history
+    let hist_prefix = s
+        .agent
+        .history()
+        .iter()
+        .take(chosen.history_offset)
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut restored = hist_prefix;
+    restored.extend(chosen.agent_history_tail);
+    s.agent.set_history(restored);
+
+    let pending_approvals: Vec<PendingApprovalInfo> = state
+        .approvals
+        .read()
+        .await
+        .values()
+        .filter(|p| p.info.session_id == id)
+        .map(|p| p.info.clone())
+        .collect();
+
+    Json(s.build_session_detail(pending_approvals)).into_response()
+}
+
 async fn read_git_branch(root: &std::path::Path) -> Option<String> {
     let out = tokio::time::timeout(
         Duration::from_secs(3),
@@ -3153,6 +3704,79 @@ mod tests {
         }
         let test_server = TestServer::new(server.router()).unwrap();
         (server, test_server, token, backend)
+    }
+
+    /// Scripted backend that returns pre-defined responses in order.
+    struct ScriptedWebBackend {
+        responses: std::sync::Mutex<std::collections::VecDeque<ChatMessage>>,
+    }
+
+    #[async_trait]
+    impl ChatBackend for ScriptedWebBackend {
+        async fn chat(
+            &self,
+            _key: &str,
+            _req: ChatRequest,
+        ) -> Result<ChatResponse, HyperInferError> {
+            let msg = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| ChatMessage {
+                    role: MessageRole::Assistant,
+                    content: "done".to_string(),
+                    name: None,
+                    content_parts: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                });
+            Ok(ChatResponse {
+                id: "resp-scripted".to_string(),
+                model: "mock-model".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: msg,
+                    finish_reason: Some("stop".to_string()),
+                }],
+                usage: Usage {
+                    input_tokens: 10,
+                    output_tokens: 10,
+                    cache_read_tokens: None,
+                    cache_creation_tokens: None,
+                },
+            })
+        }
+    }
+
+    fn test_scripted_web_server(
+        root: &std::path::Path,
+        responses: Vec<ChatMessage>,
+    ) -> (WebServer, TestServer, String) {
+        let token = "test-secret-token-12345".to_string();
+        let ws = WorkspaceContext::discover(root);
+        let store = ConfigStore::new(root.join(".hypercode-config"));
+        let backend = Arc::new(ScriptedWebBackend {
+            responses: std::sync::Mutex::new(responses.into()),
+        });
+        let server = WebServer::new(
+            WebServerConfig {
+                auth_token: token.clone(),
+                sandbox_label: "Test".to_string(),
+            },
+            AgentConfig {
+                model: "mock-model".to_string(),
+                approval_mode: ApprovalMode::AutoApprove,
+                ..Default::default()
+            },
+            backend,
+            ToolRegistry::with_default_coding_tools(),
+            ToolContext::new(root),
+            ws,
+        )
+        .with_config_store(store);
+        let test_server = TestServer::new(server.router()).unwrap();
+        (server, test_server, token)
     }
 
     #[tokio::test]
@@ -3511,6 +4135,8 @@ mod tests {
             tool_events: vec![],
             attachments: Vec::new(),
             image_names: Vec::new(),
+            branch_index: None,
+            branch_count: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"role\":\"user\""));
@@ -4293,5 +4919,376 @@ mod tests {
 
         drop(server);
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[tokio::test]
+    async fn test_web_checkpoints_and_rewind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_path = tmp.path();
+
+        // Initialize git repo with initial commit
+        let _ = git_command(tmp_path).args(["init"]).output().await;
+        let _ = git_command(tmp_path)
+            .args(["config", "user.email", "test@test.com"])
+            .output()
+            .await;
+        let _ = git_command(tmp_path)
+            .args(["config", "user.name", "Test"])
+            .output()
+            .await;
+
+        let note_path = tmp_path.join("note.txt");
+        std::fs::write(&note_path, "original").unwrap();
+        let _ = git_command(tmp_path).args(["add", "."]).output().await;
+        let _ = git_command(tmp_path)
+            .args(["commit", "-m", "Initial commit"])
+            .output()
+            .await;
+
+        let responses = vec![
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "Editing note.txt...".to_string(),
+                name: None,
+                content_parts: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: "tc-1".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: r#"{"path":"note.txt","content":"edited"}"#.to_string(),
+                }]),
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "Done editing".to_string(),
+                name: None,
+                content_parts: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ];
+        let (server, test_server, token) = test_scripted_web_server(tmp_path, responses);
+
+        // Create session
+        let resp = test_server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "title": "Checkpoint Test" }))
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+        let session_json: serde_json::Value = resp.json();
+        let session_id = session_json["id"].as_str().unwrap().to_string();
+
+        // Send a message that triggers the agent to write a file
+        let resp = test_server
+            .post(&format!("/api/sessions/{}/messages", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "prompt": "edit the file" }))
+            .await;
+        resp.assert_status(StatusCode::OK);
+
+        // Check checkpoints
+        let resp = test_server
+            .get(&format!("/api/sessions/{}/checkpoints", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+        let cp_json: serde_json::Value = resp.json();
+        assert!(cp_json["is_git_repo"].as_bool().unwrap());
+        let checkpoints = cp_json["checkpoints"].as_array().unwrap();
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0]["turn_index"].as_i64().unwrap(), 1);
+        let modified = checkpoints[0]["modified_files"].as_array().unwrap();
+        assert!(modified.iter().any(|f| f.as_str().unwrap() == "note.txt"));
+
+        // Rewind to turn 1
+        let resp = test_server
+            .post(&format!("/api/sessions/{}/rewind", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "turn": 1, "scope": "both" }))
+            .await;
+        resp.assert_status_ok();
+
+        // Verify file is restored
+        let restored = std::fs::read_to_string(&note_path).unwrap();
+        assert_eq!(restored, "original");
+
+        // Verify messages are cleared
+        let resp = test_server
+            .get(&format!("/api/sessions/{}", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+        let session_json: serde_json::Value = resp.json();
+        assert!(session_json["messages"].as_array().unwrap().is_empty());
+
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn test_web_fork_session_at_message_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let responses = vec![
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "reply-1".to_string(),
+                name: None,
+                content_parts: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "reply-2".to_string(),
+                name: None,
+                content_parts: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ];
+        let (server, test_server, token) = test_scripted_web_server(tmp.path(), responses);
+
+        // Create session
+        let resp = test_server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "title": "Fork Test" }))
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+        let session_json: serde_json::Value = resp.json();
+        let session_id = session_json["id"].as_str().unwrap().to_string();
+
+        // Turn 1
+        let resp = test_server
+            .post(&format!("/api/sessions/{}/messages", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "prompt": "first" }))
+            .await;
+        resp.assert_status(StatusCode::OK);
+
+        // Turn 2
+        let resp = test_server
+            .post(&format!("/api/sessions/{}/messages", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "prompt": "second" }))
+            .await;
+        resp.assert_status(StatusCode::OK);
+
+        // Fork at message index 1 (after turn 1's assistant reply)
+        let resp = test_server
+            .post(&format!("/api/sessions/{}/fork", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "message_index": 1 }))
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+        let fork_json: serde_json::Value = resp.json();
+        let fork_id = fork_json["id"].as_str().unwrap().to_string();
+        assert_ne!(fork_id, session_id);
+        assert!(fork_json["title"].as_str().unwrap().contains("(fork)"));
+
+        // Verify forked session has 2 messages (turn 1 only)
+        let resp = test_server
+            .get(&format!("/api/sessions/{}", fork_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+        let fork_session: serde_json::Value = resp.json();
+        let fork_messages = fork_session["messages"].as_array().unwrap();
+        assert_eq!(fork_messages.len(), 2);
+        assert_eq!(fork_messages[0]["content"].as_str().unwrap(), "first");
+        assert_eq!(fork_messages[1]["content"].as_str().unwrap(), "reply-1");
+
+        // Verify original session still has 4 messages
+        let resp = test_server
+            .get(&format!("/api/sessions/{}", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+        let orig_session: serde_json::Value = resp.json();
+        let orig_messages = orig_session["messages"].as_array().unwrap();
+        assert_eq!(orig_messages.len(), 4);
+
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn test_web_edit_resend_and_branch_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let responses = vec![
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "answer A".to_string(),
+                name: None,
+                content_parts: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "answer B".to_string(),
+                name: None,
+                content_parts: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ];
+        let (server, test_server, token) = test_scripted_web_server(tmp.path(), responses);
+
+        // Create session
+        let resp = test_server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "title": "Edit Resend Test" }))
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+        let session_json: serde_json::Value = resp.json();
+        let session_id = session_json["id"].as_str().unwrap().to_string();
+
+        // Turn 1: "prompt A" -> "answer A"
+        let resp = test_server
+            .post(&format!("/api/sessions/{}/messages", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "prompt": "prompt A" }))
+            .await;
+        resp.assert_status(StatusCode::OK);
+
+        // Edit & Resend: replace "prompt A" with "prompt B"
+        let resp = test_server
+            .post(&format!("/api/sessions/{}/messages", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({
+                "prompt": "prompt B",
+                "edit_message_index": 0
+            }))
+            .await;
+        resp.assert_status(StatusCode::OK);
+
+        // Verify edited message and branch info
+        let resp = test_server
+            .get(&format!("/api/sessions/{}", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+        let session_json: serde_json::Value = resp.json();
+        let messages = session_json["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["content"].as_str().unwrap(), "prompt B");
+        assert_eq!(messages[0]["branch_index"].as_i64(), Some(2));
+        assert_eq!(messages[0]["branch_count"].as_i64(), Some(2));
+        assert_eq!(messages[1]["content"].as_str().unwrap(), "answer B");
+
+        // Switch back to branch 1 (original "prompt A")
+        let resp = test_server
+            .post(&format!("/api/sessions/{}/branches/switch", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({
+                "message_index": 0,
+                "branch_index": 1
+            }))
+            .await;
+        resp.assert_status_ok();
+
+        let resp = test_server
+            .get(&format!("/api/sessions/{}", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+        let session_json: serde_json::Value = resp.json();
+        let messages = session_json["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["content"].as_str().unwrap(), "prompt A");
+        assert_eq!(messages[0]["branch_index"].as_i64(), Some(1));
+        assert_eq!(messages[0]["branch_count"].as_i64(), Some(2));
+        assert_eq!(messages[1]["content"].as_str().unwrap(), "answer A");
+
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn test_web_regenerate_and_branch_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let responses = vec![
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "first reply".to_string(),
+                name: None,
+                content_parts: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "second reply".to_string(),
+                name: None,
+                content_parts: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ];
+        let (server, test_server, token) = test_scripted_web_server(tmp.path(), responses);
+
+        // Create session
+        let resp = test_server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "title": "Regenerate Test" }))
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+        let session_json: serde_json::Value = resp.json();
+        let session_id = session_json["id"].as_str().unwrap().to_string();
+
+        // Turn 1: "hello" -> "first reply"
+        let resp = test_server
+            .post(&format!("/api/sessions/{}/messages", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "prompt": "hello" }))
+            .await;
+        resp.assert_status(StatusCode::OK);
+
+        // Regenerate assistant reply
+        let resp = test_server
+            .post(&format!("/api/sessions/{}/messages", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({
+                "prompt": "",
+                "regenerate_message_index": 1
+            }))
+            .await;
+        resp.assert_status(StatusCode::OK);
+
+        // Verify regenerated message and branch info
+        let resp = test_server
+            .get(&format!("/api/sessions/{}", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+        let session_json: serde_json::Value = resp.json();
+        let messages = session_json["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["content"].as_str().unwrap(), "hello");
+        assert_eq!(messages[1]["content"].as_str().unwrap(), "second reply");
+        assert_eq!(messages[1]["branch_index"].as_i64(), Some(2));
+        assert_eq!(messages[1]["branch_count"].as_i64(), Some(2));
+
+        // Switch back to branch 1 (original "first reply")
+        let resp = test_server
+            .post(&format!("/api/sessions/{}/branches/switch", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({
+                "message_index": 1,
+                "branch_index": 1
+            }))
+            .await;
+        resp.assert_status_ok();
+
+        let resp = test_server
+            .get(&format!("/api/sessions/{}", session_id))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+        let session_json: serde_json::Value = resp.json();
+        let messages = session_json["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["content"].as_str().unwrap(), "first reply");
+        assert_eq!(messages[1]["branch_index"].as_i64(), Some(1));
+
+        drop(server);
     }
 }

@@ -306,6 +306,27 @@ pub(super) fn complete_slash_args(
                 }
             }
         }
+        "rewind" | "undo" => {
+            if arg_idx == 0 {
+                let scopes = ["list", "files", "conversation", "both"];
+                candidates = arg_candidates(
+                    &scopes,
+                    arg_query,
+                    CompletionKind::Argument,
+                    replace_start,
+                    replace_end,
+                );
+            } else if arg_idx == 1 {
+                let scopes = ["files", "conversation", "both"];
+                candidates = arg_candidates(
+                    &scopes,
+                    arg_query,
+                    CompletionKind::Argument,
+                    replace_start,
+                    replace_end,
+                );
+            }
+        }
         _ => {}
     }
 
