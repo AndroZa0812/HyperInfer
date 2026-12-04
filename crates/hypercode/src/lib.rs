@@ -6,6 +6,7 @@ pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod gateway;
+pub mod hooks;
 pub mod init;
 pub mod models;
 pub mod probe;
@@ -21,6 +22,7 @@ pub use gateway::{
     default_role_presets, redact_sensitive_text, redact_trajectory_payload, GatewayClient,
     GatewayModelEntry, GatewayStatus, RolePreset, TrajectorySyncEvent, TrajectorySyncPayload,
 };
+pub use hooks::{HookDefinition, HookEvent, HookMatcher, HookOutcome, HookPayload, HookRunner};
 pub use init::{generate_project_instructions, InitResult};
 pub use models::{
     discover_models, discover_models_detailed, discover_models_from_config, filter_models,
@@ -105,6 +107,9 @@ mod web_cards_tests;
 #[cfg(test)]
 #[path = "a2a_tests.rs"]
 mod a2a_tests;
+
+#[cfg(test)]
+mod hooks_tests;
 
 #[cfg(test)]
 mod web_session_tests;
