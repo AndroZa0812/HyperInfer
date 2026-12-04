@@ -376,3 +376,17 @@ export interface ImageAttachmentInput {
 export interface FilesListResponse {
 	files: string[];
 }
+
+export interface DetectedRuntime {
+	name: string;
+	kind: string;
+	base_url: string;
+	reachable: boolean;
+	models: string[];
+	latency_ms: number;
+}
+
+export interface OnboardingProbeResponse {
+	runtimes: DetectedRuntime[];
+	any_provider_configured: boolean;
+}

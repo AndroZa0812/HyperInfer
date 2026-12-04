@@ -31,7 +31,9 @@
 	import CommandPalette from '#lib/CommandPalette.svelte';
 	import ToolCallCard from '#lib/ToolCallCard.svelte';
 	import Composer from '#lib/Composer.svelte';
-	import type { GatewayStatus } from '#lib/types';
+	import SessionSidebar from '#lib/SessionSidebar.svelte';
+	import OnboardingModal from '#lib/OnboardingModal.svelte';
+	import type { GatewayStatus, OnboardingProbeResponse } from '#lib/types';
 
 	let theme = $state<'light' | 'dark'>('dark');
 	let authenticated = $state(false);
@@ -144,6 +146,10 @@
 	let gatewayModalOpen = $state(false);
 	let bannerDismissed = $state(false);
 
+	// Onboarding state
+	let onboardingOpen = $state(false);
+	let onboardingProbe = $state<OnboardingProbeResponse | null>(null);
+
 	// Command palette state
 	let commandPaletteOpen = $state(false);
 
@@ -255,6 +261,17 @@
 			info = infoRes;
 			sessions = listRes;
 			gitDiff = diffRes;
+
+			// Probe onboarding
+			onboardingProbe = await webApi.probeOnboarding().catch(() => null);
+			if (
+				onboardingProbe &&
+				!onboardingProbe.any_provider_configured &&
+				typeof localStorage !== 'undefined' &&
+				!localStorage.getItem('hypercode_onboarding_dismissed')
+			) {
+				onboardingOpen = true;
+			}
 			slashCommands = cmdsRes.commands;
 			activeModel = infoRes.model;
 			activeApprovalMode = infoRes.approval_mode;
@@ -733,20 +750,7 @@
 				</Button>
 			</div>
 
-			<div class="flex-1 overflow-y-auto p-2 space-y-1">
-				{#each sessions as s}
-					<button
-						type="button"
-						onclick={() => selectSession(s.id)}
-						class="w-full text-left px-3 py-2 rounded-lg text-xs transition-colors cursor-pointer {activeSessionId === s.id
-							? 'bg-[var(--primary)]/15 text-[var(--primary)] font-medium'
-							: 'text-[var(--on-surface-variant)] hover:bg-[var(--surface-container)]'}"
-					>
-						<p class="truncate">{s.title}</p>
-						<p class="text-[10px] opacity-70 mt-0.5">{s.message_count} messages</p>
-					</button>
-				{/each}
-			</div>
+			<SessionSidebar {sessions} {activeSessionId} onSelectSession={selectSession} />
 
 			{#if info}
 				<div class="p-3 border-t border-[var(--ghost-border)] space-y-1.5 text-[11px]">
@@ -1324,6 +1328,22 @@
 			gatewayStatus = next;
 			info = await webApi.getInfo();
 			await handleRefreshModels();
+		}}
+	/>
+	<OnboardingModal
+		bind:open={onboardingOpen}
+		probe={onboardingProbe}
+		onComplete={async () => {
+			info = await webApi.getInfo();
+			await handleRefreshModels();
+		}}
+		onOpenSettings={() => {
+			onboardingOpen = false;
+			settingsOpen = true;
+		}}
+		onOpenGateway={() => {
+			onboardingOpen = false;
+			gatewayModalOpen = true;
 		}}
 	/>
 {/if}

@@ -592,6 +592,7 @@ pub(crate) struct WebState {
     pub(crate) config_store: ConfigStore,
     pub(crate) model_cache: crate::models::ModelDiscoveryCache,
     pub(crate) cli_overrides: CliConfigOverrides,
+    pub(crate) session_store: Option<Arc<crate::session::SessionStore>>,
 }
 
 impl WebState {
@@ -648,6 +649,7 @@ impl WebServer {
                 config_store,
                 model_cache: crate::models::ModelDiscoveryCache::default(),
                 cli_overrides: CliConfigOverrides::default(),
+                session_store: None,
             }),
         }
     }
@@ -668,6 +670,19 @@ impl WebServer {
         self
     }
 
+    /// Attach a session store for durable persistence.
+    pub fn with_session_store(mut self, store: Arc<crate::session::SessionStore>) -> Self {
+        if let Some(state) = Arc::get_mut(&mut self.state) {
+            state.session_store = Some(store.clone());
+        }
+        self
+    }
+
+    /// Load persisted sessions from the attached store into in-memory state.
+    pub async fn reload_persisted_sessions(&self) {
+        load_persisted_sessions(&self.state).await;
+    }
+
     /// Return the active authentication token for this server instance.
     pub fn auth_token(&self) -> &str {
         &self.state.auth_token
@@ -677,6 +692,7 @@ impl WebServer {
     pub fn router(&self) -> Router {
         let protected_api = Router::new()
             .route("/api/info", get(info_handler))
+            .route("/api/onboarding/probe", get(onboarding_probe_handler))
             .route("/api/commands", get(list_commands_handler))
             .route("/api/commands/complete", get(complete_command_handler))
             .route("/api/completions", get(completions_handler))
@@ -967,6 +983,32 @@ async fn info_handler(State(state): State<Arc<WebState>>) -> impl IntoResponse {
     })
 }
 
+async fn onboarding_probe_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<crate::probe::OnboardingProbeResponse> {
+    let targets = crate::probe::default_local_probe_targets();
+    let runtimes = crate::probe::probe_local_runtimes(&targets, Duration::from_millis(450)).await;
+
+    // Check if any provider is configured using redacted view
+    let any_provider_configured = match state.config_store.redacted_view() {
+        Ok(view) => {
+            view.providers.openai.configured
+                || view.providers.anthropic.configured
+                || view.providers.gemini.configured
+                || view.providers.antigravity.configured
+                || view.providers.local.configured
+                || view.providers.gateway.configured
+                || view.providers.custom.configured
+        }
+        Err(_) => false,
+    };
+
+    Json(crate::probe::OnboardingProbeResponse {
+        runtimes,
+        any_provider_configured,
+    })
+}
+
 async fn list_models_handler(
     State(state): State<Arc<WebState>>,
     Query(query): Query<ModelsQuery>,
@@ -1151,6 +1193,92 @@ async fn completions_handler(
     Json(serde_json::json!({ "candidates": candidates }))
 }
 
+/// Serializable UI state for web session persistence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WebSessionUiState {
+    pub messages: Vec<WebChatMessage>,
+    pub command_logs: Vec<WebToolExecution>,
+}
+
+/// Persist a web session to the session store if available.
+async fn persist_web_session(state: &WebState, session_id: &str, session: &WebSession) {
+    if let Some(store) = &state.session_store {
+        let ui_state = WebSessionUiState {
+            messages: session.messages.clone(),
+            command_logs: session.command_logs.clone(),
+        };
+        let ui_state_json = serde_json::to_string(&ui_state).ok();
+
+        let persisted = crate::session::PersistedSession {
+            id: session_id.to_string(),
+            title: session.title.clone(),
+            model: session.agent.model().to_string(),
+            workspace: state.workspace_ctx.workspace_root.display().to_string(),
+            status: if session.running {
+                crate::session::SessionStatus::Active
+            } else {
+                crate::session::SessionStatus::Completed
+            },
+            pending_approval: None,
+            ui_state_json,
+            created_at: session.created_at,
+            updated_at: Utc::now(),
+        };
+
+        let _ = store.upsert_session(&persisted);
+    }
+}
+
+/// Load persisted sessions from the store into in-memory state.
+async fn load_persisted_sessions(state: &WebState) {
+    if let Some(store) = &state.session_store {
+        let workspace = state.workspace_ctx.workspace_root.display().to_string();
+        if let Ok(entries) = store.list_sessions(Some(&workspace), Some(50)) {
+            for entry in entries {
+                if let Ok(Some(persisted)) = store.get_session(&entry.id) {
+                    // Restore UI state from persisted JSON
+                    let ui_state: WebSessionUiState = persisted
+                        .ui_state_json
+                        .as_ref()
+                        .and_then(|j| serde_json::from_str(j).ok())
+                        .unwrap_or(WebSessionUiState {
+                            messages: vec![],
+                            command_logs: vec![],
+                        });
+
+                    // Create a WebSession from the persisted data
+                    let agent = crate::agent::Agent::new(
+                        state.agent_config.read().await.clone(),
+                        state.backend.read().await.clone(),
+                        state.tools.clone(),
+                        state.tool_ctx.clone(),
+                    );
+
+                    let session = WebSession {
+                        id: persisted.id.clone(),
+                        title: persisted.title.clone(),
+                        created_at: persisted.created_at,
+                        agent,
+                        messages: ui_state.messages,
+                        command_logs: ui_state.command_logs,
+                        subagents: vec![],
+                        running: false,
+                        active_cancel: None,
+                        build_approval_mode: crate::agent::ApprovalMode::SmartSandbox,
+                        last_turn_files: vec![],
+                    };
+
+                    state
+                        .sessions
+                        .write()
+                        .await
+                        .insert(persisted.id, Arc::new(Mutex::new(session)));
+                }
+            }
+        }
+    }
+}
+
 async fn list_sessions_handler(State(state): State<Arc<WebState>>) -> impl IntoResponse {
     let session_arcs: Vec<Arc<Mutex<WebSession>>> =
         state.sessions.read().await.values().cloned().collect();
@@ -1204,11 +1332,18 @@ async fn create_session_handler(
         last_turn_files: Vec::new(),
     };
 
+    let session_arc = Arc::new(Mutex::new(session));
     state
         .sessions
         .write()
         .await
-        .insert(id.clone(), Arc::new(Mutex::new(session)));
+        .insert(id.clone(), session_arc.clone());
+
+    // Persist the new session to the store
+    {
+        let session = session_arc.lock().await;
+        persist_web_session(&state, &id, &session).await;
+    }
 
     (
         StatusCode::CREATED,
@@ -1732,7 +1867,38 @@ async fn resolve_approval_handler(
             }))
             .into_response()
         }
-        None => (StatusCode::NOT_FOUND, "Approval request not found").into_response(),
+        None => {
+            // Check for parked approval in session store
+            if let Some(store) = &state.session_store {
+                // Find the session that has this approval
+                let session_id = {
+                    let approvals = state.approvals.read().await;
+                    let mut found = None;
+                    for (sid, p) in approvals.iter() {
+                        if p.info.approval_id == approval_id {
+                            found = Some(sid.clone());
+                            break;
+                        }
+                    }
+                    found
+                };
+
+                if let Some(sid) = session_id {
+                    if let Ok(Some(_parked)) = store.resolve_parked_approval(&sid, &approval_id) {
+                        // Remove from in-memory pending approvals
+                        state.approvals.write().await.remove(&approval_id);
+                        return Json(serde_json::json!({
+                            "resolved": true,
+                            "approval_id": approval_id,
+                            "approved": body.approved,
+                            "from_store": true
+                        }))
+                        .into_response();
+                    }
+                }
+            }
+            (StatusCode::NOT_FOUND, "Approval request not found").into_response()
+        }
     }
 }
 
@@ -2306,6 +2472,9 @@ async fn send_message_handler(
                     input_tokens: turn.total_usage.input_tokens,
                     output_tokens: turn.total_usage.output_tokens,
                 });
+
+                // Persist session after turn completes
+                persist_web_session(&state, &session_id, &session).await;
 
                 // Best-effort non-blocking redacted trajectory sync
                 let cfg = state.config_store.load().unwrap_or_default();

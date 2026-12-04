@@ -21,6 +21,11 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+use crate::session::{
+    ParkedApproval, PersistedSession, SessionError, SessionStatus, SessionStepRecord, SessionStore,
+};
+use chrono::Utc;
+
 /// Errors that can terminate an agent turn.
 #[derive(Debug, Error)]
 pub enum AgentError {
@@ -405,6 +410,9 @@ pub struct Agent {
     history: Vec<ChatMessage>,
     token_accounting: TokenAccounting,
     mcp_manager: Arc<McpManager>,
+    session_store: Option<Arc<SessionStore>>,
+    session_id: Option<String>,
+    step_index: usize,
 }
 
 impl Agent {
@@ -429,6 +437,9 @@ impl Agent {
             history,
             token_accounting: TokenAccounting::default(),
             mcp_manager,
+            session_store: None,
+            session_id: None,
+            step_index: 0,
         }
     }
 
@@ -622,6 +633,81 @@ impl Agent {
         self.token_accounting.last_history_len = 0;
     }
 
+    /// Attach a session store for durable persistence.
+    pub fn with_session_store(
+        mut self,
+        store: Arc<SessionStore>,
+        session_id: impl Into<String>,
+    ) -> Self {
+        self.session_store = Some(store);
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    /// Set or clear the session store and session ID.
+    pub fn set_session_store(
+        &mut self,
+        store: Option<Arc<SessionStore>>,
+        session_id: Option<String>,
+    ) {
+        self.session_store = store;
+        self.session_id = session_id;
+    }
+
+    /// Get the current session ID, if any.
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    /// Get the workspace root path.
+    pub fn workspace_root(&self) -> &std::path::Path {
+        &self.tool_ctx.workspace_root
+    }
+
+    /// Get the session store, if attached.
+    pub fn session_store(&self) -> Option<&Arc<SessionStore>> {
+        self.session_store.as_ref()
+    }
+
+    /// Get the current step index.
+    pub fn current_step_index(&self) -> usize {
+        self.step_index
+    }
+
+    /// Replace the conversation history and step index (used for resume).
+    pub fn replace_history(&mut self, history: Vec<ChatMessage>, step_index: usize) {
+        self.history = history;
+        self.step_index = step_index;
+        self.token_accounting.last_prompt_tokens = None;
+        self.token_accounting.last_history_len = 0;
+    }
+
+    /// Resume an agent from a persisted session store.
+    pub fn resume_from_store(
+        &mut self,
+        store: &SessionStore,
+        session_id: &str,
+    ) -> Result<usize, SessionError> {
+        // Verify session exists
+        store.get_session(session_id)?;
+
+        // If there's a latest step, restore its history
+        if let Some(step) = store.latest_step(session_id)? {
+            self.replace_history(step.messages, step.step_index);
+        }
+
+        self.session_id = Some(session_id.to_string());
+        Ok(self.step_index)
+    }
+
+    /// Resume a turn without pushing a duplicate user message.
+    pub async fn resume_turn_with_cancel(
+        &mut self,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, AgentError> {
+        self.run_loop_with_cancel(cancel).await
+    }
+
     /// Get a reference to the session's token accounting state.
     pub fn token_accounting(&self) -> &TokenAccounting {
         &self.token_accounting
@@ -793,10 +879,61 @@ impl Agent {
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, AgentError> {
         self.event_sink.on_event(&AgentEvent::TurnStarted {
-            user_prompt: prompt,
+            user_prompt: prompt.clone(),
         });
         self.history.push(user_message);
 
+        // Ensure a PersistedSession exists if session_store & session_id are set
+        if let (Some(store), Some(sid)) = (&self.session_store, &self.session_id) {
+            if store.get_session(sid).ok().flatten().is_none() {
+                let now = Utc::now();
+                let _ = store.upsert_session(&PersistedSession {
+                    id: sid.clone(),
+                    title: prompt,
+                    model: self.config.model.clone(),
+                    workspace: self.tool_ctx.workspace_root.to_string_lossy().to_string(),
+                    status: SessionStatus::Active,
+                    pending_approval: None,
+                    ui_state_json: None,
+                    created_at: now,
+                    updated_at: now,
+                });
+            }
+        }
+
+        self.run_loop_with_cancel(cancel).await
+    }
+
+    async fn run_loop_with_cancel(
+        &mut self,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, AgentError> {
+        match self.run_loop_inner(cancel).await {
+            Ok(outcome) => {
+                if let (Some(store), Some(sid)) = (&self.session_store, &self.session_id) {
+                    let _ = store.update_status(sid, SessionStatus::Completed);
+                }
+                Ok(outcome)
+            }
+            Err(AgentError::Cancelled) => {
+                if let (Some(store), Some(sid)) = (&self.session_store, &self.session_id) {
+                    let _ = store.update_status(sid, SessionStatus::Cancelled);
+                }
+                Err(AgentError::Cancelled)
+            }
+            Err(e) => {
+                if let (Some(store), Some(sid)) = (&self.session_store, &self.session_id) {
+                    let _ = store.update_status(sid, SessionStatus::Failed);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn run_loop_inner(
+        &mut self,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, AgentError> {
         // Build tool context with the cancellation token for this turn
         let turn_tool_ctx = self.tool_ctx.clone().with_cancel_token(cancel.clone());
 
@@ -960,6 +1097,19 @@ impl Agent {
                     steps_taken: step,
                     total_usage: total_usage.clone(),
                 });
+                self.step_index += 1;
+                if let (Some(store), Some(sid)) = (&self.session_store, &self.session_id) {
+                    let _ = store.append_step(&SessionStepRecord {
+                        session_id: sid.clone(),
+                        step_index: self.step_index,
+                        messages: self.history.clone(),
+                        tool_results: vec![],
+                        token_usage: Some(total_usage.clone()),
+                        pending_approval: None,
+                        git_snapshot_ref: None,
+                        created_at: Utc::now(),
+                    });
+                }
                 return Ok(TurnOutcome {
                     final_response: full_content,
                     steps_taken: step,
@@ -1060,11 +1210,31 @@ impl Agent {
                             phase: AgentPhase::AwaitingApproval,
                             detail: Some(tool_label.clone()),
                         });
+                        // Park approval in session store if configured
+                        if let (Some(store), Some(sid)) = (&self.session_store, &self.session_id) {
+                            let _ = store.park_approval(
+                                sid,
+                                &ParkedApproval {
+                                    approval_id: tc.id.clone(),
+                                    tool_call: tc.clone(),
+                                    reason: reason.clone(),
+                                    step_index: self.step_index + 1,
+                                    preview: tool_label.clone(),
+                                    diff: None,
+                                    file_path: None,
+                                    parked_at: Utc::now(),
+                                },
+                            );
+                        }
                         let approved = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(AgentError::Cancelled),
                             res = self.approval_handler.approve(tc, &reason) => res,
                         };
+                        // Clear parked approval after resolution
+                        if let (Some(store), Some(sid)) = (&self.session_store, &self.session_id) {
+                            let _ = store.clear_parked_approval(sid, SessionStatus::Active);
+                        }
                         self.event_sink.on_event(&AgentEvent::ToolApprovalChecked {
                             tool_call: tc.clone(),
                             reason: reason.clone(),
@@ -1128,6 +1298,21 @@ impl Agent {
             last_step_had_edits = tool_calls
                 .iter()
                 .any(|tc| tc.name == "edit_file" || tc.name == "write_file");
+
+            // Persist step record after tool execution
+            self.step_index += 1;
+            if let (Some(store), Some(sid)) = (&self.session_store, &self.session_id) {
+                let _ = store.append_step(&SessionStepRecord {
+                    session_id: sid.clone(),
+                    step_index: self.step_index,
+                    messages: self.history.clone(),
+                    tool_results: vec![],
+                    token_usage: Some(total_usage.clone()),
+                    pending_approval: None,
+                    git_snapshot_ref: None,
+                    created_at: Utc::now(),
+                });
+            }
         }
 
         Err(AgentError::MaxStepsExceeded {
