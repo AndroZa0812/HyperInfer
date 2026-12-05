@@ -509,21 +509,74 @@ impl TuiViewport {
         )
     }
 
-    fn palette_line_count(&self) -> usize {
-        if self.command_palette_mode {
-            self.command_palette_matches.len()
+    /// Which selection panel is currently active, if any.
+    fn active_panel(&self) -> Option<PanelKind> {
+        if !self.popup_items.is_empty() {
+            Some(PanelKind::Popup)
+        } else if self.command_palette_mode {
+            Some(PanelKind::Palette)
+        } else if !self.completion_candidates.is_empty() {
+            Some(PanelKind::Completions)
         } else {
-            0
+            None
         }
+    }
+
+    /// The rows backing the active selection panel.
+    fn panel_rows(&self) -> Vec<PickerRow> {
+        match self.active_panel() {
+            Some(PanelKind::Popup) => self
+                .popup_items
+                .iter()
+                .map(|item| PickerRow {
+                    label: item.clone(),
+                    description: String::new(),
+                })
+                .collect(),
+            Some(PanelKind::Palette) => self
+                .command_palette_matches
+                .iter()
+                .map(|spec| PickerRow {
+                    label: spec.usage.to_string(),
+                    description: spec.description.to_string(),
+                })
+                .collect(),
+            Some(PanelKind::Completions) => self
+                .completion_candidates
+                .iter()
+                .map(|cand| PickerRow {
+                    label: cand.label.clone(),
+                    description: cand.description.clone(),
+                })
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Index of the selected row in the active panel.
+    fn panel_selected(&self) -> usize {
+        match self.active_panel() {
+            Some(PanelKind::Popup) => self.popup_selected.unwrap_or(0),
+            Some(PanelKind::Palette) => self.command_palette_selected,
+            Some(PanelKind::Completions) => self.completion_selected,
+            None => 0,
+        }
+    }
+
+    /// Height (in rows) of the active selection panel, borders and footer
+    /// included. `0` when no panel is active.
+    fn panel_height(&self) -> usize {
+        let rows = self.panel_rows();
+        if rows.is_empty() {
+            return 0;
+        }
+        let (_, count) = visible_window(self.panel_selected(), rows.len(), PICKER_MAX_VISIBLE);
+        2 + count + 1
     }
 
     fn available_transcript_rows(&self) -> usize {
         (self.size.rows as usize).saturating_sub(
-            3 + self.prompt_lines().len()
-                + self.popup_items.len()
-                + self.palette_line_count()
-                + self.completion_line_count()
-                + self.status_lines().len(),
+            3 + self.prompt_lines().len() + self.status_lines().len() + self.panel_height(),
         )
     }
 
@@ -663,15 +716,6 @@ impl TuiViewport {
         true
     }
 
-    /// Calculate the number of lines needed for the completion popup
-    fn completion_line_count(&self) -> usize {
-        if self.popup_items.is_empty() && !self.command_palette_mode {
-            self.completion_candidates.len().min(8)
-        } else {
-            0
-        }
-    }
-
     /// Compute the wrapped (row, col) position of the cursor within the prompt line.
     pub fn cursor_row_col(&self) -> (u16, u16) {
         let width = (self.size.cols as usize).max(1);
@@ -697,16 +741,14 @@ impl TuiViewport {
     }
 
     /// Compute the absolute terminal cursor position (0-based row, col) in the rendered frame.
+    ///
+    /// The cursor is anchored in the prompt input line, which sits *above*
+    /// the selection panel, so panel height is deliberately excluded here.
     pub fn terminal_cursor_position(&self) -> (u16, u16) {
         let available = self.available_transcript_rows();
         let total = self.wrapped_transcript().len();
         let visible_transcript_count = total.min(available);
-        let base_row = 3
-            + visible_transcript_count
-            + self.popup_items.len()
-            + self.palette_line_count()
-            + self.completion_line_count()
-            + self.status_lines().len();
+        let base_row = 3 + visible_transcript_count + self.status_lines().len();
         let (prompt_row, prompt_col) = self.cursor_row_col();
         let row =
             (base_row + prompt_row as usize).min(self.size.rows.saturating_sub(1) as usize) as u16;
@@ -965,6 +1007,10 @@ impl TuiViewport {
     }
 
     /// Render the full viewport frame.
+    ///
+    /// Layout order: banner, transcript, status lines, prompt input line,
+    /// then the active selection panel (popup / command palette /
+    /// completions) *below* the prompt, agy-style.
     pub fn render_frame(&self) -> String {
         let mut out = String::new();
 
@@ -984,75 +1030,13 @@ impl TuiViewport {
             out.push('\n');
         }
 
-        for (i, item) in self.popup_items.iter().enumerate() {
-            if self.popup_selected == Some(i) {
-                out.push_str(&format!("\x1b[7m> {}\x1b[0m", item));
-            } else {
-                out.push_str(&format!("  {}", item));
-            }
-            out.push('\n');
-        }
-
-        // Render command palette if active
-        if self.command_palette_mode {
-            let palette_lines: Vec<String> = self
-                .command_palette_matches
-                .iter()
-                .enumerate()
-                .map(|(i, spec)| {
-                    let marker = if i == self.command_palette_selected {
-                        "▸ "
-                    } else {
-                        "  "
-                    };
-                    format!("{}{} - {}", marker, spec.usage, spec.description)
-                })
-                .collect();
-            for line in &palette_lines {
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-
-        // Render completion candidates if active
-        if self.popup_items.is_empty()
-            && !self.command_palette_mode
-            && !self.completion_candidates.is_empty()
-        {
-            let max_visible = 8;
-            let total = self.completion_candidates.len();
-            let start = if total <= max_visible {
-                0
-            } else if self.completion_selected >= total - max_visible {
-                total - max_visible
-            } else {
-                self.completion_selected
-            };
-            let end = (start + max_visible).min(total);
-
-            for i in start..end {
-                let cand = &self.completion_candidates[i];
-                let marker = if i == self.completion_selected {
-                    "▸ "
-                } else {
-                    "  "
-                };
-                let desc = if cand.description.is_empty() {
-                    String::new()
-                } else {
-                    format!(" - {}", cand.description)
-                };
-                out.push_str(&format!("{}{}{}", marker, cand.label, desc));
-                out.push('\n');
-            }
-        }
-
         for line in &self.status_lines() {
             out.push_str(line);
             out.push('\n');
         }
 
         let prompt_lines = self.prompt_lines();
+        let prompt_len = prompt_lines.len();
         for (i, line) in prompt_lines.iter().enumerate() {
             if i > 0 {
                 out.push('\n');
@@ -1060,8 +1044,43 @@ impl TuiViewport {
             out.push_str(line);
         }
 
+        // Selection panel beneath the prompt input line.
+        if let Some(kind) = self.active_panel() {
+            let title = match kind {
+                PanelKind::Popup => "select",
+                PanelKind::Palette => "commands",
+                PanelKind::Completions => "completions",
+            };
+            let rows = self.panel_rows();
+            let panel = render_selection_panel(
+                title,
+                &rows,
+                self.panel_selected(),
+                self.size.cols as usize,
+            );
+            if !panel.is_empty() {
+                if prompt_len > 0 {
+                    out.push('\n');
+                }
+                for (i, line) in panel.iter().enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str(line);
+                }
+            }
+        }
+
         out
     }
+}
+
+/// Which selection panel is currently active in the viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelKind {
+    Popup,
+    Palette,
+    Completions,
 }
 
 /// Read an interactive line with resize detection and responsive rerendering.
@@ -1249,11 +1268,9 @@ mod tests {
         assert!(panel.iter().any(|l| strip_ansi(l).contains("▸ label-3")));
         assert!(panel.iter().any(|l| l.contains("\x1b[90mdesc 3"))); // dimmed desc
         assert!(panel.iter().any(|l| l.contains("\x1b[7m"))); // active highlight
-        assert!(
-            panel
-                .iter()
-                .any(|l| l.contains("↑↓ navigate · Tab/Enter accept · Esc close"))
-        );
+        assert!(panel
+            .iter()
+            .any(|l| l.contains("↑↓ navigate · Tab/Enter accept · Esc close")));
         assert!(panel.last().unwrap().contains("Esc close")); // footer last
         assert_eq!(panel.len(), 2 + 8 + 1); // borders + window + footer
         for line in &panel {
@@ -1399,7 +1416,7 @@ mod tests {
 
         // Render highlights selected
         let frame = vp.render_frame();
-        assert!(frame.contains("> /help"));
+        assert!(frame.contains("▸ /help"));
 
         // Tab fills input and clears popup
         vp.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
@@ -1410,6 +1427,110 @@ mod tests {
         vp.set_popup_items(vec!["/a".into(), "/b".into()]);
         vp.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(vp.popup_items.is_empty());
+    }
+
+    #[test]
+    fn test_panel_renders_below_prompt() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_transcript("some transcript line");
+        vp.set_popup_items(vec!["/help".into(), "/tokens".into()]);
+
+        let frame = vp.render_frame();
+        let lines: Vec<String> = frame.lines().map(strip_ansi).collect();
+        let prompt_idx = lines
+            .iter()
+            .position(|l| l.contains("hypercode> "))
+            .expect("prompt line rendered");
+        // The banner also uses `╭─`; the panel border is the one carrying
+        // the scroll counter.
+        let border_idx = lines
+            .iter()
+            .position(|l| l.starts_with("╭─") && l.contains("1/2"))
+            .expect("panel top border rendered");
+        assert!(
+            border_idx > prompt_idx,
+            "panel must render below the prompt (panel @ {}, prompt @ {})",
+            border_idx,
+            prompt_idx
+        );
+        assert!(lines[border_idx].contains("1/2")); // scroll counter
+        assert!(lines.iter().any(|l| l.contains("▸ /help")));
+        assert!(lines.last().unwrap().contains("Esc close")); // footer last
+    }
+
+    #[test]
+    fn test_cursor_anchored_above_panel() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_transcript("line one");
+        vp.set_popup_items(vec!["/help".into(), "/tokens".into()]);
+
+        // Cursor must sit on the prompt line, which is ABOVE the panel.
+        let (crow, _ccol) = vp.terminal_cursor_position();
+        let frame = vp.render_frame();
+        let lines: Vec<String> = frame.lines().map(strip_ansi).collect();
+        let border_idx = lines
+            .iter()
+            .position(|l| l.starts_with("╭─") && l.contains("1/2"))
+            .expect("panel rendered");
+        let prompt_idx = lines
+            .iter()
+            .position(|l| l.contains("hypercode> "))
+            .expect("prompt rendered");
+        assert!(
+            (crow as usize) < border_idx,
+            "cursor row {} must be above panel border {}",
+            crow,
+            border_idx
+        );
+        assert_eq!(crow as usize, prompt_idx);
+
+        // With the panel closed the cursor position is unchanged.
+        vp.clear_popup();
+        let (crow2, _) = vp.terminal_cursor_position();
+        assert_eq!(crow2 as usize, prompt_idx);
+    }
+
+    #[test]
+    fn test_transcript_budget_accounts_for_panel() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        for i in 0..100 {
+            vp.push_transcript(format!("t{}", i));
+        }
+        vp.enter_command_palette("");
+
+        let used = 3
+            + vp.available_transcript_rows()
+            + vp.status_lines().len()
+            + vp.prompt_lines().len()
+            + vp.panel_height();
+        assert!(used <= 24, "layout exceeds terminal rows: {}", used);
+
+        // Panel height stays bounded regardless of match count.
+        assert!(
+            vp.command_palette_matches.len() > PICKER_MAX_VISIBLE,
+            "test needs more matches than the window"
+        );
+        assert!(vp.panel_height() <= 2 + PICKER_MAX_VISIBLE + 1);
+    }
+
+    #[test]
+    fn test_palette_capped_to_window() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 40 });
+        vp.enter_command_palette("");
+
+        let frame = vp.render_frame();
+        let lines: Vec<String> = frame.lines().map(strip_ansi).collect();
+        let counter = format!("1/{}", vp.command_palette_matches.len());
+        let top = lines
+            .iter()
+            .position(|l| l.starts_with("╭─") && l.contains(&counter))
+            .expect("panel top");
+        let bottom = lines
+            .iter()
+            .rposition(|l| l.starts_with("╰"))
+            .expect("panel bottom");
+        assert_eq!(lines[top + 1..bottom].len(), PICKER_MAX_VISIBLE);
+        assert!(lines[top].contains(&counter));
     }
 
     #[test]
