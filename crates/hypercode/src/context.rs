@@ -124,18 +124,25 @@ impl WorkspaceContext {
             }
         }
 
+        let user_skills = crate::conventions::discover_user_skills();
         if !self.conventions.skills.is_empty()
+            || !user_skills.is_empty()
             || !self.conventions.agents.is_empty()
             || !self.workflows.is_empty()
         {
             out.push_str("\n## Workspace Conventions (.hypercode/)\n");
-            if !self.conventions.skills.is_empty() {
-                let skill_names: Vec<String> = self
+            if !self.conventions.skills.is_empty() || !user_skills.is_empty() {
+                let mut skill_names: Vec<String> = self
                     .conventions
                     .skills
                     .iter()
                     .map(|s| s.name.clone())
                     .collect();
+                for user in &user_skills {
+                    if !skill_names.contains(&user.name) {
+                        skill_names.push(user.name.clone());
+                    }
+                }
                 out.push_str(&format!("- Skills: {}\n", skill_names.join(", ")));
             }
             if !self.conventions.agents.is_empty() {
@@ -153,6 +160,16 @@ impl WorkspaceContext {
                 out.push_str(&format!("- Workflows: {}\n", workflow_names.join(", ")));
             }
         }
+
+        // Built-in skills ship with the binary and are always available.
+        let builtin_names: Vec<String> = crate::conventions::builtin_skill_descriptors()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        out.push_str(&format!(
+            "\n## Skills\nBuilt-in skills: {} (load with /skills <name>)\n",
+            builtin_names.join(", ")
+        ));
 
         out
     }
@@ -828,5 +845,40 @@ mod tests {
         let prompt2 = ctx.build_system_prompt(already);
         let count = prompt2.matches("## Output Formatting Capabilities").count();
         assert_eq!(count, 1, "capabilities section should not be duplicated");
+    }
+
+    #[test]
+    fn test_system_prompt_lists_builtin_skills() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let skills_dir = tmp.path().join(".hypercode/skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::fs::write(
+            skills_dir.join("proj.md"),
+            "---\nname: proj-skill\ndescription: project skill\n---\n\nBody.",
+        )
+        .unwrap();
+
+        let ctx = WorkspaceContext::discover(tmp.path());
+        let prompt = ctx.build_system_prompt("You are HyperCode.");
+
+        // Project skill is listed under workspace conventions.
+        assert!(prompt.contains("- Skills: proj-skill"));
+        // Built-in skills are advertised with a load hint, always.
+        assert!(prompt.contains("Built-in skills:"));
+        for name in [
+            "hypercode-setup",
+            "migrate-from-claude-code",
+            "migrate-from-cursor",
+            "migrate-from-agy-codex",
+            "create-hypercode-skill",
+        ] {
+            assert!(prompt.contains(name), "prompt missing built-in {}", name);
+        }
+        assert!(prompt.contains("/skills <name>"));
+
+        // With no project conventions at all, built-ins are still advertised.
+        let empty = WorkspaceContext::default();
+        let prompt2 = empty.build_system_prompt("You are HyperCode.");
+        assert!(prompt2.contains("Built-in skills:"));
     }
 }

@@ -140,6 +140,50 @@ required = true
     conv_res.assert_status_ok();
     let conv_body: serde_json::Value = conv_res.json::<serde_json::Value>();
     assert!(conv_body["docs"].to_string().contains(".hypercode"));
+
+    // The built-in skills registry and the merged skill listing are exposed.
+    let builtin = conv_body["builtin_skills"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let builtin_names: Vec<String> = builtin
+        .iter()
+        .filter_map(|s| s["name"].as_str().map(|n| n.to_string()))
+        .collect();
+    for expected in [
+        "hypercode-setup",
+        "migrate-from-claude-code",
+        "migrate-from-cursor",
+        "migrate-from-agy-codex",
+        "create-hypercode-skill",
+        "hypercode-conventions",
+    ] {
+        assert!(
+            builtin_names.iter().any(|n| n == expected),
+            "builtin_skills missing {} (have {:?})",
+            expected,
+            builtin_names
+        );
+        let entry = builtin
+            .iter()
+            .find(|s| s["name"].as_str() == Some(expected))
+            .expect("entry");
+        assert!(
+            !entry["description"].as_str().unwrap_or("").is_empty(),
+            "{} has no description",
+            expected
+        );
+        assert_eq!(entry["path"].as_str(), Some("built-in"));
+    }
+    let skills = conv_body["skills"].as_array().cloned().unwrap_or_default();
+    assert!(
+        skills
+            .iter()
+            .any(|l| l["source"] == "builtin"
+                && l["skill"]["name"].as_str() == Some("hypercode-setup")),
+        "skills listing missing built-in hypercode-setup: {:?}",
+        conv_body["skills"]
+    );
 }
 
 #[tokio::test]

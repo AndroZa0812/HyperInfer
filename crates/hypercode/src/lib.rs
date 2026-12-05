@@ -23,8 +23,10 @@ pub use config::{
     ProviderSecretStatus, RedactedConfigView, RedactedProviders,
 };
 pub use conventions::{
-    load_skill, parse_frontmatter, AgentProfileDescriptor, Frontmatter, HookDescriptor,
-    HypercodeConventions, SkillDescriptor, HYPERCODE_CONVENTIONS_DOCS,
+    builtin_skill_descriptors, discover_user_skills, list_skills, load_skill, parse_frontmatter,
+    user_hypercode_root, user_skills_dir, AgentProfileDescriptor, BuiltinSkill, Frontmatter,
+    HookDescriptor, HypercodeConventions, SkillDescriptor, SkillListing, SkillSource,
+    BUILTIN_SKILLS, HYPERCODE_CONVENTIONS_DOCS,
 };
 pub use gates::{
     format_repair_prompt, load_gates_from_workspace, run_all_gates, run_gate, GateResult,
@@ -53,6 +55,7 @@ pub mod output_filter;
 pub mod sandbox;
 pub mod tool;
 pub mod tools;
+pub mod updater;
 pub mod worktree;
 pub use worktree::{WorktreeError, WorktreeInfo, WorktreeManager, WorktreeStatus};
 pub mod tui;

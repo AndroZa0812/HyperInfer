@@ -37,6 +37,14 @@ pub struct LoginCommand {
     pub api_key: String,
 }
 
+/// Self-update command (`hypercode update`, alias `self-update`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCommand {
+    pub check: bool,
+    pub version: Option<String>,
+    pub yes: bool,
+}
+
 /// Parsed command-line options for the `hypercode` binary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CliOptions {
@@ -64,6 +72,7 @@ pub struct CliOptions {
     pub models_provider: Option<String>,
     pub models_search: Option<String>,
     pub login_command: Option<LoginCommand>,
+    pub update_command: Option<UpdateCommand>,
     pub resume: Option<String>,
     pub worktree: Option<String>,
     pub max_cost_usd: Option<f64>,
@@ -99,6 +108,7 @@ impl Default for CliOptions {
             models_provider: None,
             models_search: None,
             login_command: None,
+            update_command: None,
             resume: None,
             worktree: None,
             max_cost_usd: None,
@@ -422,6 +432,48 @@ impl CliOptions {
                         api_key: key,
                     });
                 }
+                "update" | "self-update"
+                    if opts.prompt.is_none()
+                        && opts.update_command.is_none()
+                        && opts.login_command.is_none() =>
+                {
+                    // Parse self-update subcommand:
+                    // update [--check] [--version <ver>] [--yes]
+                    let mut check = false;
+                    let mut version: Option<String> = None;
+                    let mut yes = false;
+                    while i + 1 < args.len() {
+                        i += 1;
+                        match args[i].as_str() {
+                            "--check" => check = true,
+                            "--yes" => yes = true,
+                            "--version" => {
+                                i += 1;
+                                if i >= args.len() {
+                                    return Err("Missing value for --version".to_string());
+                                }
+                                version = Some(args[i].clone());
+                            }
+                            other if other.starts_with('-') => {
+                                return Err(format!(
+                                    "Unknown flag '{}' after 'update'. Use --check, --version <ver>, and --yes.",
+                                    other
+                                ));
+                            }
+                            other => {
+                                return Err(format!(
+                                    "Unexpected argument '{}' after 'update'. Usage: hypercode update [--check|--version <ver>|--yes]",
+                                    other
+                                ));
+                            }
+                        }
+                    }
+                    opts.update_command = Some(UpdateCommand {
+                        check,
+                        version,
+                        yes,
+                    });
+                }
                 positional => {
                     // Treat trailing positional argument as single-shot prompt if `-p` wasn't set
                     if opts.prompt.is_none() {
@@ -447,6 +499,7 @@ USAGE:
     hypercode config list|set|unset|path
     hypercode models [--provider <NAME>] [--search <TERM>]
     hypercode login --gateway <url> --key <vkey>
+    hypercode update [--check|--version <ver>|--yes]
 
 OPTIONS:
     -m, --model <MODEL>          Architect model name (e.g., gpt-4o, claude-3-5-sonnet-20241022,
@@ -495,6 +548,7 @@ ENVIRONMENT VARIABLES:
     HYPERCODE_EDITOR_MODEL       Default editor model
     HYPERCODE_COMPACTION_MODEL   Default compaction model
     HYPERCODE_A2A_TOKEN          Bearer token for A2A HTTP server authentication
+    HYPERCODE_NO_UPDATE_CHECK    Disable the automatic update check (1 or true)
 
 REPL COMMANDS:
     /compact                     Summarize older conversation turns to free context tokens
@@ -505,6 +559,9 @@ REPL COMMANDS:
     /model compaction <name>     Set the compaction model
     /config list|set|unset|path  Manage configuration
     /reset                       Clear conversation history (keeps system prompt)
+    /skills [name]               List available skills or load one
+    /update [--check|--version <ver>|--yes]
+                                 Check for and install HyperCode updates
     /help                        Show available REPL slash commands
     /quit, /exit                 Exit HyperCode"
     }
@@ -889,6 +946,73 @@ pub async fn run_login_command(store: &ConfigStore, cmd: &LoginCommand) -> Resul
     Ok(out)
 }
 
+/// Execute the self-update subcommand and return the output string.
+pub async fn run_update_command(cmd: &UpdateCommand) -> Result<String, String> {
+    let opts = crate::updater::UpdateOptions {
+        check_only: cmd.check,
+        version: cmd.version.clone(),
+        yes: cmd.yes,
+        ..Default::default()
+    };
+
+    if cmd.check {
+        let outcome = crate::updater::check_for_update(&opts.api_base)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(if outcome.update_available {
+            format!(
+                "hypercode {} → {}: update available. Run `hypercode update` to install.",
+                outcome.current, outcome.latest
+            )
+        } else {
+            format!(
+                "hypercode {} is up to date (latest: {}).",
+                outcome.current, outcome.latest
+            )
+        });
+    }
+
+    let resolved = crate::updater::resolve_update(&opts)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Confirmation gate: `--yes` skips; non-interactive without `--yes`
+    // refuses rather than silently replacing the binary.
+    if !cmd.yes {
+        if !crate::tui::is_interactive_tty() {
+            return Err(format!(
+                "hypercode update: refusing to update non-interactively without --yes (would install {}). Re-run with --yes.",
+                resolved.version
+            ));
+        }
+        eprintln!(
+            "Update hypercode {} → {} ({})?",
+            crate::updater::current_version(),
+            resolved.version,
+            resolved.target
+        );
+        eprint!("Proceed? [y/N] ");
+        use std::io::Write;
+        std::io::stderr().flush().ok();
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| format!("failed to read confirmation: {e}"))?;
+        let answer = line.trim().to_ascii_lowercase();
+        if answer != "y" && answer != "yes" {
+            return Ok("Update cancelled.".to_string());
+        }
+    }
+
+    let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let out = crate::updater::perform_update(&opts, &current_exe, &mut |step| {
+        eprintln!("\x1b[90m{}\x1b[0m", step);
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
 /// Execute a config subcommand and return the output string.
 pub fn run_config_command(store: &ConfigStore, cmd: &ConfigCommand) -> Result<String, String> {
     match cmd {
@@ -1093,6 +1217,27 @@ async fn process_repl_input(
                     vp.push_transcript(msg);
                 }
             }
+            Ok(ReplCommand::Update {
+                check,
+                version,
+                yes,
+            }) => {
+                // TUI path: reuse the CLI update flow, which prompts y/N
+                // unless --yes is passed. Progress prints below the input.
+                let cmd = crate::cli::UpdateCommand {
+                    check,
+                    version,
+                    yes,
+                };
+                let msg = match crate::cli::run_update_command(&cmd).await {
+                    Ok(out) => out,
+                    Err(err) => format!("\x1b[31m{}\x1b[0m", err),
+                };
+                println!("{}", msg);
+                if let Some(vp) = viewport {
+                    vp.push_transcript(msg);
+                }
+            }
             Ok(cmd) => {
                 let (msg, should_exit) = execute_repl_command(agent, cmd, sandbox_label).await;
                 if should_exit {
@@ -1177,6 +1322,13 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
     if let Some(ref cmd) = opts.login_command {
         let store = ConfigStore::default_location()?;
         let out = run_login_command(&store, cmd).await?;
+        println!("{}", out);
+        return Ok(());
+    }
+
+    // Handle self-update subcommand before building any LLM client
+    if let Some(ref cmd) = opts.update_command {
+        let out = run_update_command(cmd).await?;
         println!("{}", out);
         return Ok(());
     }
@@ -1454,10 +1606,43 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             workspace_root: Some(ws_context.workspace_root.clone()),
             models: vec![model.clone()],
             mcp_servers: Vec::new(),
+            skills: crate::conventions::list_skills(&ws_context.workspace_root)
+                .into_iter()
+                .map(|l| l.skill.name)
+                .collect(),
             max_results: 20,
         });
 
+        // Non-blocking background update check. The notice is surfaced on
+        // the status line at the next loop iteration (i.e. after the next
+        // keypress or turn), never blocking startup.
+        let update_slot: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        if crate::updater::update_check_enabled(&|key| std::env::var(key).ok()) {
+            let slot = Arc::clone(&update_slot);
+            tokio::spawn(async move {
+                if let Some(outcome) =
+                    crate::updater::check_with_cache(crate::updater::DEFAULT_API_BASE).await
+                {
+                    if outcome.update_available {
+                        if let Ok(mut slot) = slot.lock() {
+                            *slot = Some(format!(
+                                "update available: v{} — run /update or hypercode update",
+                                outcome.latest
+                            ));
+                        }
+                    }
+                }
+            });
+        }
+
         loop {
+            // Surface a completed background update check, if any.
+            if let Ok(mut slot) = update_slot.lock() {
+                if let Some(notice) = slot.take() {
+                    viewport.set_update_notice(notice);
+                }
+            }
             match crate::tui::read_interactive_line(&mut viewport) {
                 Ok(Some(input)) => {
                     // Apply any mode changes made during input
@@ -1469,7 +1654,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    viewport.push_transcript(format!("hypercode> {}", trimmed));
+                    viewport.push_transcript(format!("> {}", trimmed));
                     if !process_repl_input(
                         &mut agent,
                         &event_sink,
@@ -1722,5 +1907,57 @@ mod tests {
     fn test_parse_resume_with_id() {
         let opts = CliOptions::parse_from(["--resume", "abc123"]).unwrap();
         assert_eq!(opts.resume, Some("abc123".to_string()));
+    }
+
+    #[test]
+    fn test_parse_update_command() {
+        let opts = CliOptions::parse_from(["update"]).unwrap();
+        assert_eq!(
+            opts.update_command,
+            Some(UpdateCommand {
+                check: false,
+                version: None,
+                yes: false
+            })
+        );
+
+        let opts = CliOptions::parse_from(["update", "--check"]).unwrap();
+        assert_eq!(
+            opts.update_command,
+            Some(UpdateCommand {
+                check: true,
+                version: None,
+                yes: false
+            })
+        );
+
+        let opts = CliOptions::parse_from(["update", "--version", "0.3.0", "--yes"]).unwrap();
+        assert_eq!(
+            opts.update_command,
+            Some(UpdateCommand {
+                check: false,
+                version: Some("0.3.0".to_string()),
+                yes: true
+            })
+        );
+
+        // self-update alias
+        let opts = CliOptions::parse_from(["self-update", "--yes"]).unwrap();
+        assert_eq!(
+            opts.update_command,
+            Some(UpdateCommand {
+                check: false,
+                version: None,
+                yes: true
+            })
+        );
+    }
+
+    #[test]
+    fn test_parse_update_command_errors() {
+        assert!(CliOptions::parse_from(["update", "--version"]).is_err());
+        assert!(CliOptions::parse_from(["update", "--dry"]).is_err());
+        // unknown positional after update
+        assert!(CliOptions::parse_from(["update", "banana"]).is_err());
     }
 }
