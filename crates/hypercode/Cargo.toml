@@ -35,6 +35,8 @@ reqwest = { version = "0.13.4", features = ["json"] }
 rust-embed = { version = "8", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.11"
+hex = "0.4"
 thiserror = "2.0"
 tokio = { version = "1.52", features = ["full"] }
 tokio-util = "0.7"
@@ -52,3 +54,12 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"
 async-stream = "0.3"
 axum-test = "18"
+
+# Self-update archive handling (`hypercode update`): tar.gz on unix, zip on
+# Windows, matching the release asset layout.
+[target.'cfg(unix)'.dependencies]
+flate2 = "1"
+tar = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+zip = "9"

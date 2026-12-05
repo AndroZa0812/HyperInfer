@@ -265,6 +265,267 @@ pub async fn check_with_cache(api_base: &str) -> Option<UpdateCheckOutcome> {
     check_with_cache_at(api_base, path.as_deref(), unix_now()).await
 }
 
+// --- install path ------------------------------------------------------------
+
+/// Release target triple for the running binary, if prebuilt assets are
+/// published for it.
+pub fn detect_target() -> Option<&'static str> {
+    Some(match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        _ => return None,
+    })
+}
+
+/// Release asset file name for a version and target: `.tar.gz` on unix,
+/// `.zip` on Windows. This is the contract shared with the release
+/// workflow and the install scripts.
+pub fn asset_name(version: &str, target: &str) -> String {
+    if target.contains("windows") {
+        format!("hypercode-v{version}-{target}.zip")
+    } else {
+        format!("hypercode-v{version}-{target}.tar.gz")
+    }
+}
+
+/// Download a file over HTTPS with the hypercode user agent.
+pub async fn download_bytes(url: &str) -> Result<Vec<u8>, UpdateError> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| UpdateError::Http(e.to_string()))?;
+    let resp = client
+        .get(url)
+        .header("User-Agent", format!("hypercode/{}", current_version()))
+        .send()
+        .await
+        .map_err(|e| UpdateError::Http(e.to_string()))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(UpdateError::Api {
+            status: status.as_u16(),
+            message: url.to_string(),
+        });
+    }
+    resp.bytes()
+        .await
+        .map(|b| b.to_vec())
+        .map_err(|e| UpdateError::Http(e.to_string()))
+}
+
+/// Verify `data` against the `asset` line of a SHA256SUMS file.
+pub fn verify_sha256(data: &[u8], sums: &str, asset: &str) -> Result<(), UpdateError> {
+    use sha2::Digest;
+    let expected = sums
+        .lines()
+        .find(|l| l.split_whitespace().nth(1) == Some(asset))
+        .and_then(|l| l.split_whitespace().next())
+        .ok_or_else(|| UpdateError::NoAsset {
+            asset: asset.to_string(),
+        })?;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(data);
+    let actual = hex::encode(hasher.finalize());
+    if actual != expected.to_ascii_lowercase() {
+        return Err(UpdateError::Checksum {
+            asset: asset.to_string(),
+            expected: expected.to_string(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+/// Extract the `hypercode` binary from a release archive
+/// (`.tar.gz` on unix, `.zip` on Windows).
+#[cfg(unix)]
+pub fn extract_binary(archive: &[u8]) -> Result<Vec<u8>, UpdateError> {
+    use std::io::Read;
+    let decoder = flate2::read::GzDecoder::new(archive);
+    let mut tar = tar::Archive::new(decoder);
+    let entries = tar
+        .entries()
+        .map_err(|e| UpdateError::Archive(e.to_string()))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| UpdateError::Archive(e.to_string()))?;
+        let path = entry
+            .path()
+            .map_err(|e| UpdateError::Archive(e.to_string()))?;
+        if path == std::path::Path::new("hypercode") {
+            let mut buf = Vec::new();
+            entry
+                .read_to_end(&mut buf)
+                .map_err(|e| UpdateError::Archive(e.to_string()))?;
+            return Ok(buf);
+        }
+    }
+    Err(UpdateError::Archive(
+        "archive did not contain a `hypercode` binary".to_string(),
+    ))
+}
+
+/// Extract the `hypercode.exe` binary from a `.zip` release archive.
+#[cfg(windows)]
+pub fn extract_binary(archive: &[u8]) -> Result<Vec<u8>, UpdateError> {
+    use std::io::Read;
+    let cursor = std::io::Cursor::new(archive);
+    let mut zip = zip::ZipArchive::new(cursor).map_err(|e| UpdateError::Archive(e.to_string()))?;
+    for i in 0..zip.len() {
+        let mut entry = zip
+            .by_index(i)
+            .map_err(|e| UpdateError::Archive(e.to_string()))?;
+        if entry.name() == "hypercode.exe" {
+            let mut buf = Vec::new();
+            entry
+                .read_to_end(&mut buf)
+                .map_err(|e| UpdateError::Archive(e.to_string()))?;
+            return Ok(buf);
+        }
+    }
+    Err(UpdateError::Archive(
+        "archive did not contain a `hypercode.exe` binary".to_string(),
+    ))
+}
+
+/// Atomically replace the binary at `current_exe` with `new_bytes`.
+///
+/// Unix: write a sibling temp file, mark it executable, `rename` over the
+/// target (atomic; the running process keeps its inode). Windows: the
+/// running executable cannot be overwritten in place, so it is moved aside
+/// to `hypercode.exe.old` first (best-effort cleanup).
+pub fn replace_binary(current_exe: &Path, new_bytes: &[u8]) -> Result<(), UpdateError> {
+    let io = |e: std::io::Error| UpdateError::Io(e.to_string());
+    let dir = current_exe
+        .parent()
+        .ok_or_else(|| UpdateError::Io("binary has no parent directory".to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = dir.join(format!("hypercode.new-{}", std::process::id()));
+        std::fs::write(&temp, new_bytes).map_err(io)?;
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).map_err(io)?;
+        std::fs::rename(&temp, current_exe).map_err(io)?;
+    }
+    #[cfg(windows)]
+    {
+        let old = current_exe.with_extension("exe.old");
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(current_exe, &old).map_err(io)?;
+        std::fs::write(current_exe, new_bytes).map_err(io)?;
+        let _ = std::fs::remove_file(&old);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (dir, new_bytes);
+        return Err(UpdateError::UnsupportedTarget(
+            std::env::consts::OS.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Everything resolved before downloading an update.
+#[derive(Debug, Clone)]
+pub struct ResolvedUpdate {
+    pub version: String,
+    pub target: String,
+    pub asset: String,
+    pub archive_url: String,
+    pub sums_url: String,
+}
+
+/// Options controlling an update run; `Default` targets real GitHub.
+#[derive(Debug, Clone)]
+pub struct UpdateOptions {
+    /// Only report what would be installed (`hypercode update --check`).
+    pub check_only: bool,
+    /// Pin a specific version; `None` resolves the latest release.
+    pub version: Option<String>,
+    /// Skip the confirmation prompt.
+    pub yes: bool,
+    /// GitHub API base (overridable for tests/mirrors).
+    pub api_base: String,
+    /// Release download base (overridable for tests/mirrors).
+    pub download_base: String,
+}
+
+impl Default for UpdateOptions {
+    fn default() -> Self {
+        Self {
+            check_only: false,
+            version: None,
+            yes: false,
+            api_base: DEFAULT_API_BASE.to_string(),
+            download_base: format!("https://github.com/{GITHUB_REPO}/releases"),
+        }
+    }
+}
+
+/// Resolve what an update would install: pinned version or latest, target
+/// triple, asset name, and download URLs.
+pub async fn resolve_update(opts: &UpdateOptions) -> Result<ResolvedUpdate, UpdateError> {
+    let version = match &opts.version {
+        Some(v) => strip_v(v).to_string(),
+        None => {
+            let info = fetch_latest_release(&opts.api_base).await?;
+            info.version
+        }
+    };
+    let target = detect_target().ok_or_else(|| {
+        UpdateError::UnsupportedTarget(format!(
+            "{}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
+    })?;
+    let asset = asset_name(&version, target);
+    let base = opts.download_base.trim_end_matches('/');
+    Ok(ResolvedUpdate {
+        archive_url: format!("{base}/download/v{version}/{asset}"),
+        sums_url: format!("{base}/download/v{version}/SHA256SUMS"),
+        version,
+        target: target.to_string(),
+        asset,
+    })
+}
+
+/// Download, verify, extract, and install the resolved update, replacing
+/// `current_exe` atomically. Aborts before touching the binary on any
+/// error. `on_step` receives human-readable progress lines.
+pub async fn perform_update(
+    opts: &UpdateOptions,
+    current_exe: &Path,
+    on_step: &mut dyn FnMut(&str),
+) -> Result<String, UpdateError> {
+    let resolved = resolve_update(opts).await?;
+    if opts.check_only {
+        return Ok(format!(
+            "hypercode {} → {} ({}) — nothing installed (--check).",
+            current_version(),
+            resolved.version,
+            resolved.target
+        ));
+    }
+    on_step(&format!("Downloading {}…", resolved.asset));
+    let archive = download_bytes(&resolved.archive_url).await?;
+    on_step("Downloading SHA256SUMS…");
+    let sums = download_bytes(&resolved.sums_url).await?;
+    on_step("Verifying SHA-256…");
+    verify_sha256(&archive, &String::from_utf8_lossy(&sums), &resolved.asset)?;
+    on_step("Extracting…");
+    let binary = extract_binary(&archive)?;
+    on_step(&format!("Replacing {}…", current_exe.display()));
+    replace_binary(current_exe, &binary)?;
+    Ok(format!(
+        "Updated hypercode {} → {}. Restart hypercode to use the new version.",
+        current_version(),
+        resolved.version
+    ))
+}
+
 #[cfg(test)]
 #[path = "updater_tests.rs"]
 mod tests;
