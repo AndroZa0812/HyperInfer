@@ -193,6 +193,155 @@ fn wrap_chars(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// Total terminal display width of a string.
+pub fn str_display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+/// Truncate a string so its display width fits within `width`,
+/// appending `…` when characters were cut.
+fn truncate_to_width(s: &str, width: usize) -> String {
+    if str_display_width(s) <= width {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let ch_w = char_display_width(ch);
+        if used + ch_w > width.saturating_sub(1) {
+            break;
+        }
+        out.push(ch);
+        used += ch_w;
+    }
+    if width >= 1 {
+        out.push('…');
+    }
+    out
+}
+
+/// One selectable row rendered in a TUI selection panel.
+struct PickerRow {
+    label: String,
+    description: String,
+}
+
+/// Maximum number of rows visible at once inside a selection panel.
+const PICKER_MAX_VISIBLE: usize = 8;
+
+/// Scroll window over `total` rows that keeps `selected` visible with at
+/// most `max_visible` rows. Returns `(start, count)`.
+fn visible_window(selected: usize, total: usize, max_visible: usize) -> (usize, usize) {
+    if total == 0 || max_visible == 0 {
+        return (0, 0);
+    }
+    let count = total.min(max_visible);
+    let start = selected
+        .min(total - 1)
+        .saturating_sub(count - 1)
+        .min(total - count);
+    (start, count)
+}
+
+const PICKER_FOOTER_HINT: &str = "↑↓ navigate · Tab/Enter accept · Esc close";
+
+/// Render a bordered selection panel ("agy-style"): rounded border with a
+/// dimmed title and an `n/total` scroll counter, `▸`-highlighted active
+/// row, aligned label + dimmed description columns, and a footer hint line.
+/// All lines fit within `cols` display columns.
+fn render_selection_panel(
+    title: &str,
+    rows: &[PickerRow],
+    selected: usize,
+    cols: usize,
+) -> Vec<String> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let inner = cols.saturating_sub(2);
+    let selected = selected.min(rows.len() - 1);
+    let counter = format!("{}/{}", selected + 1, rows.len());
+
+    // Top border: `╭─ title ─…─ counter ─╮`, degrading gracefully when narrow.
+    let top = {
+        let left_w = str_display_width(title) + 3;
+        let right_w = str_display_width(&counter) + 3;
+        if inner.saturating_sub(left_w + right_w) >= 1 {
+            format!(
+                "╭─ \x1b[90m{}\x1b[0m {} \x1b[90m{}\x1b[0m ─╮",
+                title,
+                "─".repeat(inner - left_w - right_w),
+                counter
+            )
+        } else if inner.saturating_sub(right_w + 1) >= 1 {
+            format!(
+                "╭{} \x1b[90m{}\x1b[0m ─╮",
+                "─".repeat(inner - right_w - 1),
+                counter
+            )
+        } else {
+            format!("╭{}╮", "─".repeat(inner))
+        }
+    };
+
+    // Visible window and column layout. `row_space` is the content width
+    // between the `│ ` prefix and the ` │` suffix.
+    let (start, count) = visible_window(selected, rows.len(), PICKER_MAX_VISIBLE);
+    let visible = &rows[start..start + count];
+    let row_space = inner.saturating_sub(2);
+    let any_desc = visible.iter().any(|r| !r.description.is_empty());
+    let widest_label = visible
+        .iter()
+        .map(|r| str_display_width(&r.label))
+        .max()
+        .unwrap_or(0);
+    let label_cap = if any_desc {
+        row_space / 2
+    } else {
+        row_space.saturating_sub(2)
+    };
+    let label_field = widest_label
+        .min(label_cap)
+        .max(3)
+        .min(row_space.saturating_sub(2));
+    let desc_space = if any_desc {
+        row_space.saturating_sub(label_field + 4)
+    } else {
+        0
+    };
+
+    let mut lines = vec![top];
+    for (i, row) in visible.iter().enumerate() {
+        let gi = start + i;
+        let is_active = gi == selected;
+        let label = truncate_to_width(&row.label, label_field);
+        let pad = " ".repeat(label_field - str_display_width(&label));
+        let mut line = String::from("│ ");
+        if is_active {
+            line.push_str(&format!("\x1b[7m▸ {}\x1b[0m{}", label, pad));
+        } else {
+            line.push_str(&format!("  {}{}", label, pad));
+        }
+        if any_desc && desc_space > 0 {
+            line.push_str("  ");
+            line.push_str(&format!(
+                "\x1b[90m{}\x1b[0m",
+                truncate_to_width(&row.description, desc_space)
+            ));
+        }
+        line.push_str(" │");
+        lines.push(line);
+    }
+
+    // Bottom border + footer hint.
+    lines.push(format!("╰{}╯", "─".repeat(inner)));
+    lines.push(format!(
+        "\x1b[90m{}\x1b[0m",
+        truncate_to_width(&format!("  {}", PICKER_FOOTER_HINT), cols)
+    ));
+    lines
+}
+
 /// Format a diff preview to fit within the given width.
 pub fn format_diff_preview_for_width(diff: &str, width: u16) -> String {
     let width = width.max(20) as usize;
@@ -1069,6 +1218,77 @@ mod tests {
             }
         }
         result
+    }
+
+    #[test]
+    fn test_visible_window_follows_selection() {
+        assert_eq!(visible_window(0, 30, 8), (0, 8));
+        assert_eq!(visible_window(15, 30, 8), (8, 8)); // selection kept visible
+        assert_eq!(visible_window(29, 30, 8), (22, 8)); // pinned to bottom
+        assert_eq!(visible_window(0, 3, 8), (0, 3));
+    }
+
+    #[test]
+    fn test_truncate_to_width_display_aware() {
+        assert_eq!(truncate_to_width("hello", 10), "hello");
+        let t = truncate_to_width("hello world", 8);
+        assert_eq!(str_display_width(&t), 8); // "hello w…"
+    }
+
+    #[test]
+    fn test_render_selection_panel_structure() {
+        let rows: Vec<PickerRow> = (1..=12)
+            .map(|i| PickerRow {
+                label: format!("label-{}", i),
+                description: format!("desc {}", i),
+            })
+            .collect();
+        let panel = render_selection_panel("commands", &rows, 2, 60);
+        assert!(panel.first().unwrap().starts_with("╭─"));
+        assert!(panel.first().unwrap().contains("3/12")); // selected+1 / total
+        assert!(panel.iter().any(|l| strip_ansi(l).contains("▸ label-3")));
+        assert!(panel.iter().any(|l| l.contains("\x1b[90mdesc 3"))); // dimmed desc
+        assert!(panel.iter().any(|l| l.contains("\x1b[7m"))); // active highlight
+        assert!(
+            panel
+                .iter()
+                .any(|l| l.contains("↑↓ navigate · Tab/Enter accept · Esc close"))
+        );
+        assert!(panel.last().unwrap().contains("Esc close")); // footer last
+        assert_eq!(panel.len(), 2 + 8 + 1); // borders + window + footer
+        for line in &panel {
+            assert!(str_display_width(&strip_ansi(line)) <= 60);
+        }
+    }
+
+    #[test]
+    fn test_render_selection_panel_narrow_terminal() {
+        let rows = vec![PickerRow {
+            label: "a-very-long-command-label".into(),
+            description: "desc".into(),
+        }];
+        let panel = render_selection_panel("x", &rows, 0, 20);
+        for line in &panel {
+            assert!(
+                str_display_width(&strip_ansi(line)) <= 20,
+                "panel line overflows 20 cols: {:?}",
+                strip_ansi(line)
+            );
+        }
+        let row = strip_ansi(&panel[1]);
+        assert!(row.contains("▸ a-very"), "active row missing: {:?}", row);
+        assert!(row.contains('…'), "label must truncate: {:?}", row);
+
+        // Extreme narrow: still no overflow, still renders.
+        let tiny = render_selection_panel("x", &rows, 0, 10);
+        for line in &tiny {
+            assert!(
+                str_display_width(&strip_ansi(line)) <= 10,
+                "panel line overflows 10 cols: {:?}",
+                strip_ansi(line)
+            );
+        }
+        assert!(tiny.iter().any(|l| strip_ansi(l).contains("▸")));
     }
 
     #[test]
