@@ -46,8 +46,13 @@ pub struct HyperCodeSettings {
     pub editor_model: Option<String>,
     pub compaction_model: Option<String>,
     pub approval_mode: String,
+    /// Legacy single-URL slots — read for migration, written back only
+    /// while still populated (the endpoint store supersedes them).
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub local_url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub gateway_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_base_url: Option<String>,
     /// Named OpenAI-compatible endpoints — the provider-based store that
     /// supersedes the single-URL legacy slots above (kept only so old
@@ -55,7 +60,7 @@ pub struct HyperCodeSettings {
     #[serde(default)]
     pub endpoints: Vec<EndpointConfig>,
     /// The endpoint bare model ids route to (`providers use <name>`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_endpoint: Option<String>,
 }
 
@@ -298,6 +303,183 @@ pub fn mask_secret(secret: &str) -> String {
     format!("{}...{}", prefix, suffix)
 }
 
+/// Migrate the legacy single-URL slots (`local_url` / `gateway_url` /
+/// `custom_base_url` and their paired credential keys) into named
+/// endpoints — the lossless, idempotent step of the provider-based
+/// migration. Returns one human-readable notice per consumed slot.
+///
+/// A pre-existing endpoint of the same name always wins over stale legacy
+/// values (the legacy credential is merged in only if the record has no
+/// key), and the legacy fields are cleared either way so there is exactly
+/// one source of truth afterward. Crash-safety is by construction in
+/// `ConfigStore::save`: settings — now carrying any moved keys — are
+/// written before credentials, so an interrupted save can leave a key in
+/// both files but never in neither.
+pub fn migrate_legacy_slots(
+    settings: &mut HyperCodeSettings,
+    credentials: &mut HyperCodeCredentials,
+) -> Vec<String> {
+    let mut notices = Vec::new();
+
+    // --- local -----------------------------------------------------------
+    if !settings.local_url.trim().is_empty() {
+        let key = credentials.local_api_key.take();
+        if let Some(ep) = settings
+            .endpoints
+            .iter_mut()
+            .find(|e| e.name.eq_ignore_ascii_case("local"))
+        {
+            if ep.api_key.is_none() {
+                ep.api_key = key.clone();
+            }
+            notices.push("Legacy local_url consumed; existing endpoint 'local' kept".to_string());
+        } else {
+            settings.endpoints.push(EndpointConfig {
+                name: "local".to_string(),
+                base_url: settings.local_url.trim().to_string(),
+                api_key: key.clone(),
+                kind: Some("local".to_string()),
+                headers: None,
+            });
+            notices.push(format!(
+                "Migrated local_url → [[endpoints]] entry 'local'{}",
+                if key.is_some() {
+                    " (with its API key)"
+                } else {
+                    ""
+                }
+            ));
+        }
+        settings.local_url = String::new();
+    }
+
+    // --- gateway ---------------------------------------------------------
+    if !settings.gateway_url.trim().is_empty() {
+        let key = credentials.gateway_api_key.take();
+        if let Some(ep) = settings
+            .endpoints
+            .iter_mut()
+            .find(|e| e.name.eq_ignore_ascii_case("gateway"))
+        {
+            if ep.api_key.is_none() {
+                ep.api_key = key.clone();
+            }
+            notices
+                .push("Legacy gateway_url consumed; existing endpoint 'gateway' kept".to_string());
+        } else {
+            settings.endpoints.push(EndpointConfig {
+                name: "gateway".to_string(),
+                base_url: settings.gateway_url.trim().to_string(),
+                api_key: key.clone(),
+                kind: Some("gateway".to_string()),
+                headers: None,
+            });
+            notices.push(format!(
+                "Migrated gateway_url → [[endpoints]] entry 'gateway'{}",
+                if key.is_some() {
+                    " (with its API key)"
+                } else {
+                    ""
+                }
+            ));
+        }
+        settings.gateway_url = String::new();
+    }
+
+    // --- custom ----------------------------------------------------------
+    if let Some(custom_url) = settings.custom_base_url.take() {
+        if !custom_url.trim().is_empty() {
+            let key = credentials.custom_api_key.take();
+            if let Some(ep) = settings
+                .endpoints
+                .iter_mut()
+                .find(|e| e.name.eq_ignore_ascii_case("custom"))
+            {
+                if ep.api_key.is_none() {
+                    ep.api_key = key.clone();
+                }
+                notices.push(
+                    "Legacy custom_base_url consumed; existing endpoint 'custom' kept".to_string(),
+                );
+            } else {
+                settings.endpoints.push(EndpointConfig {
+                    name: "custom".to_string(),
+                    base_url: custom_url.trim().to_string(),
+                    api_key: key.clone(),
+                    kind: Some("custom".to_string()),
+                    headers: None,
+                });
+                notices.push(format!(
+                    "Migrated custom_base_url → [[endpoints]] entry 'custom'{}",
+                    if key.is_some() {
+                        " (with its API key)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+    }
+
+    notices
+}
+
+/// Upsert a legacy slot's URL onto its named endpoint record.
+fn upsert_slot_url(cfg: &mut PersistedConfig, name: &str, url: String, kind: &str) {
+    // "local"/"gateway"/"custom" are never reserved names, so upsert
+    // cannot fail; existing key/kind/headers survive via field-merge.
+    let _ = upsert_endpoint(
+        cfg,
+        EndpointConfig {
+            name: name.to_string(),
+            base_url: url,
+            api_key: None,
+            kind: Some(kind.to_string()),
+            headers: None,
+        },
+    );
+}
+
+/// Attach an API key to a legacy slot's endpoint (field-level: the URL and
+/// other fields survive). Errors if the endpoint does not exist yet.
+fn upsert_slot_key(cfg: &mut PersistedConfig, name: &str, key: &str) -> Result<(), String> {
+    let existing_url = cfg
+        .settings
+        .endpoints
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(name))
+        .map(|e| e.base_url.clone());
+    let Some(base_url) = existing_url else {
+        return Err(format!(
+            "No '{}' endpoint to attach the key to — set {}_url first",
+            name, name
+        ));
+    };
+    upsert_endpoint(
+        cfg,
+        EndpointConfig {
+            name: name.to_string(),
+            base_url,
+            api_key: Some(key.to_string()),
+            kind: None,
+            headers: None,
+        },
+    )
+}
+
+/// Clear an endpoint's api_key field (no error when absent — matches the
+/// legacy no-op unset semantics).
+fn clear_slot_key(cfg: &mut PersistedConfig, name: &str) {
+    if let Some(ep) = cfg
+        .settings
+        .endpoints
+        .iter_mut()
+        .find(|e| e.name.eq_ignore_ascii_case(name))
+    {
+        ep.api_key = None;
+    }
+}
+
 /// Persistent configuration store.
 pub struct ConfigStore {
     dir: PathBuf,
@@ -331,13 +513,26 @@ impl ConfigStore {
     }
 
     /// Load persisted configuration (returns defaults if files are missing).
+    ///
+    /// Runs the legacy-slot migration; when it consumed anything, the
+    /// migrated form is persisted back immediately (settings — carrying any
+    /// moved keys — are written before credentials) and a one-line notice
+    /// per slot is printed.
     pub fn load(&self) -> Result<PersistedConfig, String> {
-        let settings = self.load_settings();
-        let credentials = self.load_credentials();
-        Ok(PersistedConfig {
+        let mut settings = self.load_settings();
+        let mut credentials = self.load_credentials();
+        let notices = migrate_legacy_slots(&mut settings, &mut credentials);
+        let cfg = PersistedConfig {
             settings,
             credentials,
-        })
+        };
+        if !notices.is_empty() {
+            self.save(&cfg)?;
+            for notice in notices {
+                eprintln!("hypercode: {notice}");
+            }
+        }
+        Ok(cfg)
     }
 
     pub fn load_settings(&self) -> HyperCodeSettings {
@@ -448,24 +643,31 @@ impl ConfigStore {
                 let mode = validate_approval_mode(value)?;
                 cfg.settings.approval_mode = approval_mode_to_str(mode).to_string();
             }
+            // Legacy slot names are translated into endpoint upserts so
+            // every historical write path keeps working against the
+            // provider-based store.
             "local_url" => {
-                cfg.settings.local_url = validate_endpoint_url(value)?;
+                let url = validate_endpoint_url(value)?;
+                upsert_slot_url(&mut cfg, "local", url, "local");
             }
             "gateway_url" => {
-                cfg.settings.gateway_url = validate_endpoint_url(value)?;
+                let url = validate_endpoint_url(value)?;
+                upsert_slot_url(&mut cfg, "gateway", url, "gateway");
             }
             "custom_base_url" => {
-                cfg.settings.custom_base_url = Some(validate_endpoint_url(value)?);
+                let url = validate_endpoint_url(value)?;
+                upsert_slot_url(&mut cfg, "custom", url, "custom");
             }
+            "default_endpoint" => cfg.settings.default_endpoint = Some(value.to_string()),
             "openai_api_key" => cfg.credentials.openai_api_key = Some(value.to_string()),
             "anthropic_api_key" => cfg.credentials.anthropic_api_key = Some(value.to_string()),
             "gemini_api_key" => cfg.credentials.gemini_api_key = Some(value.to_string()),
             "antigravity_api_key" => {
                 cfg.credentials.antigravity_api_key = Some(value.to_string());
             }
-            "local_api_key" => cfg.credentials.local_api_key = Some(value.to_string()),
-            "gateway_api_key" => cfg.credentials.gateway_api_key = Some(value.to_string()),
-            "custom_api_key" => cfg.credentials.custom_api_key = Some(value.to_string()),
+            "local_api_key" => upsert_slot_key(&mut cfg, "local", value)?,
+            "gateway_api_key" => upsert_slot_key(&mut cfg, "gateway", value)?,
+            "custom_api_key" => upsert_slot_key(&mut cfg, "custom", value)?,
             _ => return Err(format!("Unknown configuration key: {}", key)),
         }
 
@@ -483,16 +685,25 @@ impl ConfigStore {
             "editor_model" => cfg.settings.editor_model = None,
             "compaction_model" => cfg.settings.compaction_model = None,
             "approval_mode" => cfg.settings.approval_mode = String::new(),
-            "local_url" => cfg.settings.local_url = String::new(),
-            "gateway_url" => cfg.settings.gateway_url = String::new(),
-            "custom_base_url" => cfg.settings.custom_base_url = None,
+            // Legacy slot names: unsetting a URL removes the endpoint
+            // record whole; unsetting a key clears just that field.
+            "local_url" => {
+                remove_endpoint(&mut cfg, "local")?;
+            }
+            "gateway_url" => {
+                remove_endpoint(&mut cfg, "gateway")?;
+            }
+            "custom_base_url" => {
+                remove_endpoint(&mut cfg, "custom")?;
+            }
+            "default_endpoint" => cfg.settings.default_endpoint = None,
             "openai_api_key" => cfg.credentials.openai_api_key = None,
             "anthropic_api_key" => cfg.credentials.anthropic_api_key = None,
             "gemini_api_key" => cfg.credentials.gemini_api_key = None,
             "antigravity_api_key" => cfg.credentials.antigravity_api_key = None,
-            "local_api_key" => cfg.credentials.local_api_key = None,
-            "gateway_api_key" => cfg.credentials.gateway_api_key = None,
-            "custom_api_key" => cfg.credentials.custom_api_key = None,
+            "local_api_key" => clear_slot_key(&mut cfg, "local"),
+            "gateway_api_key" => clear_slot_key(&mut cfg, "gateway"),
+            "custom_api_key" => clear_slot_key(&mut cfg, "custom"),
             _ => return Err(format!("Unknown configuration key: {}", key)),
         }
 
@@ -714,7 +925,29 @@ pub fn resolve_effective_config<F: Fn(&str) -> Option<String>>(
         })
         .unwrap_or(ApprovalMode::SmartSandbox);
 
-    // URLs: CLI > Env > Persisted
+    // URLs: CLI > Env > Persisted. Transitional bridge of the provider-based
+    // migration: the legacy slots now live as named endpoint records, so the
+    // endpoint store is the final fallback for each slot's URL and key —
+    // every legacy consumer keeps working unchanged until Task 5 rewires
+    // them onto `endpoints` directly.
+    let endpoint_url = |name: &str| -> Option<String> {
+        persisted
+            .settings
+            .endpoints
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+            .map(|e| e.base_url.trim().to_string())
+            .filter(|u| !u.is_empty())
+    };
+    let endpoint_key = |name: &str| -> Option<String> {
+        persisted
+            .settings
+            .endpoints
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+            .and_then(|e| e.api_key.clone())
+    };
+
     let local_url = cli
         .local_url
         .clone()
@@ -726,6 +959,7 @@ pub fn resolve_effective_config<F: Fn(&str) -> Option<String>>(
                 Some(persisted.settings.local_url.clone())
             }
         })
+        .or_else(|| endpoint_url("local"))
         .map(|url| validate_endpoint_url(&url))
         .transpose()?;
 
@@ -737,15 +971,17 @@ pub fn resolve_effective_config<F: Fn(&str) -> Option<String>>(
                 Some(persisted.settings.gateway_url.clone())
             }
         })
+        .or_else(|| endpoint_url("gateway"))
         .map(|url| validate_endpoint_url(&url))
         .transpose()?;
 
     let custom_base_url = non_empty_env("HYPERCODE_CUSTOM_BASE_URL")
         .or(persisted.settings.custom_base_url.clone())
+        .or_else(|| endpoint_url("custom"))
         .map(|url| validate_endpoint_url(&url))
         .transpose()?;
 
-    // Credentials: Env > Persisted
+    // Credentials: Env > Persisted (legacy fields, then endpoint records)
     let credentials = HyperCodeCredentials {
         openai_api_key: non_empty_env("OPENAI_API_KEY")
             .or(persisted.credentials.openai_api_key.clone()),
@@ -756,11 +992,14 @@ pub fn resolve_effective_config<F: Fn(&str) -> Option<String>>(
         antigravity_api_key: non_empty_env("ANTIGRAVITY_API_KEY")
             .or(persisted.credentials.antigravity_api_key.clone()),
         local_api_key: non_empty_env("HYPERCODE_LOCAL_API_KEY")
-            .or(persisted.credentials.local_api_key.clone()),
+            .or(persisted.credentials.local_api_key.clone())
+            .or_else(|| endpoint_key("local")),
         gateway_api_key: non_empty_env("HYPERCODE_GATEWAY_API_KEY")
-            .or(persisted.credentials.gateway_api_key.clone()),
+            .or(persisted.credentials.gateway_api_key.clone())
+            .or_else(|| endpoint_key("gateway")),
         custom_api_key: non_empty_env("HYPERCODE_CUSTOM_API_KEY")
-            .or(persisted.credentials.custom_api_key.clone()),
+            .or(persisted.credentials.custom_api_key.clone())
+            .or_else(|| endpoint_key("custom")),
     };
 
     Ok(EffectiveRuntimeConfig {
@@ -1231,5 +1470,200 @@ mod tests {
         );
 
         assert!(!remove_endpoint(&mut cfg, "ollama").unwrap());
+    }
+
+    fn legacy_config() -> PersistedConfig {
+        PersistedConfig {
+            settings: HyperCodeSettings {
+                local_url: "http://127.0.0.1:11434".to_string(),
+                gateway_url: "https://gw.example.com".to_string(),
+                custom_base_url: Some("https://compat.example.com".to_string()),
+                ..Default::default()
+            },
+            credentials: HyperCodeCredentials {
+                local_api_key: None,
+                gateway_api_key: Some("gw-key".to_string()),
+                custom_api_key: Some("compat-key".to_string()),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn test_migrate_legacy_slots_moves_values_losslessly() {
+        let mut cfg = legacy_config();
+        let notices = migrate_legacy_slots(&mut cfg.settings, &mut cfg.credentials);
+
+        assert_eq!(notices.len(), 3, "one notice per legacy slot: {notices:?}");
+        let by_name = |cfg: &PersistedConfig, name: &str| {
+            cfg.settings
+                .endpoints
+                .iter()
+                .find(|e| e.name == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("endpoint {name} missing"))
+        };
+
+        let local = by_name(&cfg, "local");
+        assert_eq!(local.base_url, "http://127.0.0.1:11434");
+        assert_eq!(local.api_key, None);
+        assert_eq!(local.kind.as_deref(), Some("local"));
+
+        let gateway = by_name(&cfg, "gateway");
+        assert_eq!(gateway.base_url, "https://gw.example.com");
+        assert_eq!(gateway.api_key.as_deref(), Some("gw-key"));
+        assert_eq!(gateway.kind.as_deref(), Some("gateway"));
+
+        let custom = by_name(&cfg, "custom");
+        assert_eq!(custom.base_url, "https://compat.example.com");
+        assert_eq!(custom.api_key.as_deref(), Some("compat-key"));
+        assert_eq!(custom.kind.as_deref(), Some("custom"));
+
+        // Legacy fields and credentials are consumed — one source of truth.
+        assert!(cfg.settings.local_url.is_empty());
+        assert!(cfg.settings.gateway_url.is_empty());
+        assert_eq!(cfg.settings.custom_base_url, None);
+        assert_eq!(cfg.credentials.local_api_key, None);
+        assert_eq!(cfg.credentials.gateway_api_key, None);
+        assert_eq!(cfg.credentials.custom_api_key, None);
+    }
+
+    #[test]
+    fn test_migrate_legacy_slots_idempotent_and_existing_endpoints_win() {
+        let mut cfg = legacy_config();
+        // A pre-existing endpoint named like a legacy slot must not be
+        // overwritten by stale legacy values.
+        upsert_endpoint(
+            &mut cfg,
+            EndpointConfig {
+                name: "local".to_string(),
+                base_url: "http://my-ollama:11434".to_string(),
+                api_key: Some("fresh".to_string()),
+                kind: Some("local".to_string()),
+                headers: None,
+            },
+        )
+        .unwrap();
+        let before = cfg
+            .settings
+            .endpoints
+            .iter()
+            .find(|e| e.name == "local")
+            .cloned()
+            .unwrap();
+
+        let mut notices = migrate_legacy_slots(&mut cfg.settings, &mut cfg.credentials);
+        // local's legacy value is consumed, but its endpoint record wins.
+        assert_eq!(cfg.settings.endpoints.len(), 3, "notices: {notices:?}");
+        let local = cfg
+            .settings
+            .endpoints
+            .iter()
+            .find(|e| e.name == "local")
+            .unwrap();
+        assert_eq!(local.base_url, before.base_url, "existing endpoint wins");
+        assert_eq!(local.api_key, before.api_key);
+        assert!(cfg.settings.local_url.is_empty(), "legacy field cleared");
+
+        // Second run: nothing left to migrate.
+        notices = migrate_legacy_slots(&mut cfg.settings, &mut cfg.credentials);
+        assert!(notices.is_empty(), "migration must be idempotent");
+    }
+
+    #[test]
+    fn test_load_migrates_and_persists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(tmp.path().to_path_buf());
+
+        // Seed a legacy config file pair.
+        std::fs::create_dir_all(tmp.path()).unwrap();
+        std::fs::write(
+            store.config_path(),
+            "local_url = \"http://127.0.0.1:11434\"\n",
+        )
+        .unwrap();
+        std::fs::write(store.credentials_path(), "local_api_key = \"topsecret\"\n").unwrap();
+
+        let cfg = store.load().expect("load");
+        let local = cfg
+            .settings
+            .endpoints
+            .iter()
+            .find(|e| e.name == "local")
+            .expect("migrated endpoint");
+        assert_eq!(local.base_url, "http://127.0.0.1:11434");
+        assert_eq!(local.api_key.as_deref(), Some("topsecret"));
+
+        // The migration must be persisted back: settings file carries the
+        // moved key, credentials file no longer does.
+        let settings_disk = std::fs::read_to_string(store.config_path()).unwrap();
+        assert!(settings_disk.contains("[[endpoints]]"), "{settings_disk}");
+        assert!(
+            settings_disk.contains("topsecret"),
+            "key must live in config.toml now"
+        );
+        assert!(!settings_disk.contains("local_url"));
+        let creds_disk = std::fs::read_to_string(store.credentials_path()).unwrap();
+        assert!(!creds_disk.contains("topsecret"), "credential consumed");
+
+        // Idempotent on reload.
+        let cfg2 = store.load().expect("reload");
+        assert_eq!(
+            cfg2.settings.endpoints.len(),
+            1,
+            "second load must not duplicate"
+        );
+    }
+
+    #[test]
+    fn test_set_key_local_url_upserts_endpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(tmp.path().to_path_buf());
+
+        store
+            .set_key("local_url", "http://127.0.0.1:11434")
+            .unwrap();
+        let cfg = store.load().unwrap();
+        assert!(
+            cfg.settings.local_url.is_empty(),
+            "legacy field must not be written back"
+        );
+        let local = cfg
+            .settings
+            .endpoints
+            .iter()
+            .find(|e| e.name == "local")
+            .expect("endpoint upserted");
+        assert_eq!(local.base_url, "http://127.0.0.1:11434");
+        assert_eq!(local.kind.as_deref(), Some("local"));
+
+        // Field granularity: setting the api key keeps the URL.
+        store.set_key("local_api_key", "k3y").unwrap();
+        let cfg = store.load().unwrap();
+        let local = cfg
+            .settings
+            .endpoints
+            .iter()
+            .find(|e| e.name == "local")
+            .unwrap();
+        assert_eq!(local.base_url, "http://127.0.0.1:11434");
+        assert_eq!(local.api_key.as_deref(), Some("k3y"));
+
+        // Unset the URL → the endpoint record is removed whole.
+        store.unset_key("local_url").unwrap();
+        let cfg = store.load().unwrap();
+        assert!(!cfg.settings.endpoints.iter().any(|e| e.name == "local"));
+    }
+
+    #[test]
+    fn test_set_key_default_endpoint_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(tmp.path().to_path_buf());
+        store.set_key("default_endpoint", "ollama").unwrap();
+        let cfg = store.load().unwrap();
+        assert_eq!(cfg.settings.default_endpoint.as_deref(), Some("ollama"));
+        store.unset_key("default_endpoint").unwrap();
+        let cfg = store.load().unwrap();
+        assert_eq!(cfg.settings.default_endpoint, None);
     }
 }

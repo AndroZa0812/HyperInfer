@@ -3592,8 +3592,19 @@ async fn gateway_connect_handler(
     }
 
     let mut cfg = state.config_store.load().unwrap_or_default();
-    cfg.settings.gateway_url = validated_url;
-    cfg.credentials.gateway_api_key = Some(req.api_key.trim().to_string());
+    // Write the gateway as a named endpoint record (the provider-based
+    // store); direct legacy-field writes would be migrated away on the
+    // next load.
+    let _ = crate::config::upsert_endpoint(
+        &mut cfg,
+        crate::config::EndpointConfig {
+            name: "gateway".to_string(),
+            base_url: validated_url.clone(),
+            api_key: Some(req.api_key.trim().to_string()),
+            kind: Some("gateway".to_string()),
+            headers: None,
+        },
+    );
 
     if let Some(m) = req.default_model {
         if !m.trim().is_empty() {
@@ -3628,10 +3639,7 @@ async fn gateway_connect_handler(
         );
     }
 
-    match GatewayClient::new(
-        &cfg.settings.gateway_url,
-        cfg.credentials.gateway_api_key.clone(),
-    ) {
+    match GatewayClient::new(&validated_url, Some(req.api_key.trim().to_string())) {
         Ok(client) => {
             let status = client.probe().await;
             (StatusCode::OK, Json(status))
