@@ -22,12 +22,13 @@ conventions. Apply only the sections for the tool you are leaving.
 
 ## 2. Codex
 
-- **AGENTS.md** — HyperCode reads `AGENTS.md` at the repo root
-  directly, so no move is needed. To consolidate into one canonical
-  location instead: `cp AGENTS.md .hypercode/instructions.md` and trim
-  the root copy (or keep it — HyperCode will not double-load if the
-  contents are identical; when in doubt keep only
-  `.hypercode/instructions.md`).
+- **AGENTS.md** — HyperCode reads `AGENTS.md` at the repo root directly,
+  so no move is needed. To consolidate into one canonical location
+  instead: copy it to `.hypercode/instructions.md` and **delete the root
+  `AGENTS.md`** — HyperCode loads every instruction file it finds
+  (`AGENTS.md`, `HYPERCODE.md`, `CLAUDE.md`,
+  `.hypercode/instructions.md`), so keeping both copies would embed the
+  content twice in every prompt.
 - **.codex/ config** — prompts (`prompts/*.md`) become skills: save
   each as `.hypercode/skills/<name>.md` with frontmatter and load via
   `/skills <name>`. Multistep automation fits

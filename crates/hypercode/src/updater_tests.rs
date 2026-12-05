@@ -248,6 +248,20 @@ fn build_fake_release(binary: &[u8], version: &str) -> (Vec<u8>, String) {
 }
 
 #[test]
+fn test_detect_target_refuses_musl_and_unknown() {
+    // The release matrix ships glibc (gnu) Linux builds only; a musl host
+    // must be refused rather than silently fed a gnu binary.
+    assert!(target_for("linux", "x86_64", "gnu").is_some());
+    assert!(target_for("linux", "aarch64", "gnu").is_some());
+    assert!(target_for("linux", "x86_64", "musl").is_none());
+    assert!(target_for("linux", "aarch64", "musl").is_none());
+    assert!(target_for("macos", "x86_64", "").is_some());
+    assert!(target_for("windows", "x86_64", "msvc").is_some());
+    assert!(target_for("freebsd", "x86_64", "").is_none());
+    assert!(target_for("linux", "riscv64", "gnu").is_none());
+}
+
+#[test]
 fn test_verify_sha256_paths() {
     let data = b"hello world";
     let asset = "hypercode-v9.9.9-x86_64-unknown-linux-gnu.tar.gz";

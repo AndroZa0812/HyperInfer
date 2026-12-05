@@ -268,14 +268,29 @@ pub async fn check_with_cache(api_base: &str) -> Option<UpdateCheckOutcome> {
 // --- install path ------------------------------------------------------------
 
 /// Release target triple for the running binary, if prebuilt assets are
-/// published for it.
+/// published for it. Musl hosts are refused: the release matrix ships
+/// glibc (gnu) Linux builds, and silently installing a gnu binary on a
+/// musl host would break the working installation.
 pub fn detect_target() -> Option<&'static str> {
-    Some(match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
-        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
-        ("macos", "x86_64") => "x86_64-apple-darwin",
-        ("macos", "aarch64") => "aarch64-apple-darwin",
-        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+    let env = if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "msvc") {
+        "msvc"
+    } else {
+        "gnu"
+    };
+    target_for(std::env::consts::OS, std::env::consts::ARCH, env)
+}
+
+/// Target triple lookup, factored out of [`detect_target`] so the musl
+/// refusal and unknown-platform paths are testable.
+fn target_for(os: &str, arch: &str, env: &str) -> Option<&'static str> {
+    Some(match (os, arch, env) {
+        ("linux", "x86_64", "gnu") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64", "gnu") => "aarch64-unknown-linux-gnu",
+        ("macos", "x86_64", _) => "x86_64-apple-darwin",
+        ("macos", "aarch64", _) => "aarch64-apple-darwin",
+        ("windows", "x86_64", "msvc") => "x86_64-pc-windows-msvc",
         _ => return None,
     })
 }
@@ -474,13 +489,17 @@ pub async fn resolve_update(opts: &UpdateOptions) -> Result<ResolvedUpdate, Upda
             info.version
         }
     };
-    let target = detect_target().ok_or_else(|| {
-        UpdateError::UnsupportedTarget(format!(
-            "{}-{}",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ))
-    })?;
+    let target = match detect_target() {
+        Some(t) => t,
+        None => {
+            let detail = if cfg!(all(target_os = "linux", target_env = "musl")) {
+                "musl-linked Linux (prebuilt releases target glibc; install from source with `cargo install hypercode`)".to_string()
+            } else {
+                format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+            };
+            return Err(UpdateError::UnsupportedTarget(detail));
+        }
+    };
     let asset = asset_name(&version, target);
     let base = opts.download_base.trim_end_matches('/');
     Ok(ResolvedUpdate {

@@ -15,11 +15,17 @@ steps in order; each is independently verifiable.
 ```
 mkdir -p .hypercode
 cp CLAUDE.md .hypercode/instructions.md   # or merge into an existing file
+rm CLAUDE.md
 ```
 
+**Remove `CLAUDE.md` after copying.** HyperCode loads every instruction
+file it finds (`CLAUDE.md`, `AGENTS.md`, `HYPERCODE.md`,
+`.hypercode/instructions.md`), so keeping both copies embeds the content
+twice in every prompt.
+
 Keep `AGENTS.md`/`HYPERCODE.md` at the repo root only if other tooling
-needs them; HyperCode reads both roots and `.hypercode/instructions.md`,
-so one canonical copy is enough. Verify: `/docs` and the session banner
+needs them — and then don't duplicate their content in
+`.hypercode/instructions.md`. Verify: `/docs` and the session banner
 show the instructions are loaded.
 
 ## 2. Skills (.claude/skills/)

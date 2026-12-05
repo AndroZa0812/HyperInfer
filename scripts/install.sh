@@ -31,6 +31,11 @@ case "$os" in
   *) die "unsupported OS: ${os} (prebuilt binaries exist for Linux, macOS, and Windows)" ;;
 esac
 
+# Musl hosts (Alpine, etc.) cannot run the glibc (gnu) builds.
+if [ "$os" = "Linux" ] && ldd --version 2>/dev/null | grep -qi musl; then
+  die "musl-linked Linux detected; prebuilt releases target glibc. Install from source: cargo install hypercode"
+fi
+
 arch=$(uname -m)
 case "$arch" in
   x86_64|amd64) target_arch=x86_64 ;;

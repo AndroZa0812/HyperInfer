@@ -17,6 +17,7 @@ $ErrorActionPreference = "Stop"
 
 $Repo = "AndroZa0812/HyperInfer"
 $BinName = "hypercode"
+$UserAgent = "hypercode-installer"
 
 # TLS 1.2 for Windows PowerShell 5.1 defaults.
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
@@ -27,8 +28,11 @@ $ReleaseBase = if ($env:HYPERCODE_RELEASE_BASE) { $env:HYPERCODE_RELEASE_BASE } 
 $ApiBase = if ($env:HYPERCODE_API_BASE) { $env:HYPERCODE_API_BASE } else { "https://api.github.com" }
 
 function Fail([string]$Message) {
-    Write-Host "install.ps1: error: $Message" -ForegroundColor Red
-    exit 1
+    # `throw`, not `exit`: under `irm | iex` the script runs in the caller's
+    # session, and `exit` would close the user's entire console before the
+    # message could be read. A terminating error surfaces the message and,
+    # when run as a script file, still fails with a non-zero exit.
+    throw "install.ps1: error: $Message"
 }
 
 # --- OS / arch detection ----------------------------------------------------
@@ -42,7 +46,7 @@ switch ($env:PROCESSOR_ARCHITECTURE) {
 # --- Resolve version --------------------------------------------------------
 if (-not $Version) {
     try {
-        $latest = Invoke-RestMethod -Uri "$ApiBase/repos/$Repo/releases/latest"
+        $latest = Invoke-RestMethod -Uri "$ApiBase/repos/$Repo/releases/latest" -UserAgent $UserAgent
         $Version = ($latest.tag_name -replace '^v', '')
     } catch {
         Fail "could not resolve the latest release from $ApiBase (set -Version or `$env:HYPERCODE_VERSION to pin a version)"
@@ -60,12 +64,12 @@ New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
 
 try {
     try {
-        Invoke-WebRequest -Uri $downloadUrl -OutFile (Join-Path $tempDir $asset) -UseBasicParsing
+        Invoke-WebRequest -Uri $downloadUrl -OutFile (Join-Path $tempDir $asset) -UseBasicParsing -UserAgent $UserAgent
     } catch {
         Fail "download failed: $downloadUrl"
     }
     try {
-        Invoke-WebRequest -Uri "$ReleaseBase/download/v$Version/SHA256SUMS" -OutFile (Join-Path $tempDir "SHA256SUMS") -UseBasicParsing
+        Invoke-WebRequest -Uri "$ReleaseBase/download/v$Version/SHA256SUMS" -OutFile (Join-Path $tempDir "SHA256SUMS") -UseBasicParsing -UserAgent $UserAgent
     } catch {
         Fail "download failed: $ReleaseBase/download/v$Version/SHA256SUMS"
     }
