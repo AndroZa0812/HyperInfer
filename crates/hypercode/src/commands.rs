@@ -127,6 +127,12 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
         usage: "/workflow [list|<name> key=value ...]",
     },
     SlashCommandSpec {
+        name: "update",
+        aliases: &["self-update"],
+        description: "Check for and install HyperCode updates",
+        usage: "/update [--check|--version <ver>|--yes]",
+    },
+    SlashCommandSpec {
         name: "skills",
         aliases: &[],
         description: "List available skills (built-in, user, project) or load one",
@@ -190,6 +196,11 @@ pub enum ReplCommand {
     },
     Skills {
         name: Option<String>,
+    },
+    Update {
+        check: bool,
+        version: Option<String>,
+        yes: bool,
     },
 }
 
@@ -435,6 +446,38 @@ impl ReplCommand {
             "skills" => {
                 let name = parts.get(1).map(|s| s.to_string());
                 ReplCommand::Skills { name }
+            }
+            "update" | "self-update" => {
+                let toks: Vec<&str> = trimmed.split_whitespace().collect();
+                let mut check = false;
+                let mut version: Option<String> = None;
+                let mut yes = false;
+                let mut k = 1;
+                while k < toks.len() {
+                    match toks[k] {
+                        "--check" => check = true,
+                        "--yes" => yes = true,
+                        "--version" => {
+                            k += 1;
+                            if k >= toks.len() {
+                                return Some(Err("Missing value for --version".to_string()));
+                            }
+                            version = Some(toks[k].to_string());
+                        }
+                        other => {
+                            return Some(Err(format!(
+                                "Unknown flag '{}' for /update. Use --check, --version <ver>, and --yes.",
+                                other
+                            )))
+                        }
+                    }
+                    k += 1;
+                }
+                ReplCommand::Update {
+                    check,
+                    version,
+                    yes,
+                }
             }
             _ => return Some(Err(format!("Unknown command: /{}", cmd_name))),
         };
@@ -1004,6 +1047,58 @@ pub async fn execute_repl_command(
                         }
                     }
                 },
+            };
+            (result, false)
+        }
+        ReplCommand::Update {
+            check,
+            version,
+            yes,
+        } => {
+            // Generic (non-TUI) path: the TUI intercepts /update earlier for
+            // an interactive y/N prompt; web/scripted callers reach this arm.
+            let opts = crate::updater::UpdateOptions {
+                check_only: check,
+                version: version.clone(),
+                yes,
+                ..Default::default()
+            };
+            let result = if check {
+                match crate::updater::check_for_update(&opts.api_base).await {
+                    Ok(outcome) => {
+                        if outcome.update_available {
+                            format!(
+                                "Update available: {} → {}. Run /update --yes to install.",
+                                outcome.current, outcome.latest
+                            )
+                        } else {
+                            format!(
+                                "hypercode {} is up to date (latest: {}).",
+                                outcome.current, outcome.latest
+                            )
+                        }
+                    }
+                    Err(e) => format!("Update check failed: {e}"),
+                }
+            } else if yes {
+                match std::env::current_exe() {
+                    Ok(exe) => {
+                        let mut progress = Vec::new();
+                        let res = crate::updater::perform_update(&opts, &exe, &mut |s| {
+                            progress.push(s.to_string())
+                        })
+                        .await;
+                        match res {
+                            Ok(msg) => format!("{}\n{}", progress.join("\n"), msg),
+                            Err(e) => format!("Update failed: {e}"),
+                        }
+                    }
+                    Err(e) => format!("Cannot locate the current binary: {e}"),
+                }
+            } else {
+                "Update requires confirmation: re-run with /update --yes \
+                 (or run `hypercode update` interactively)."
+                    .to_string()
             };
             (result, false)
         }
@@ -1644,6 +1739,41 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_update() {
+        assert!(matches!(
+            parse_repl_command("/update").unwrap().unwrap(),
+            ReplCommand::Update {
+                check: false,
+                version: None,
+                yes: false
+            }
+        ));
+        assert!(matches!(
+            parse_repl_command("/update --check").unwrap().unwrap(),
+            ReplCommand::Update {
+                check: true,
+                version: None,
+                yes: false
+            }
+        ));
+        assert!(matches!(
+            parse_repl_command("/update --version 0.3.0 --yes").unwrap().unwrap(),
+            ReplCommand::Update { check: false, version: Some(v), yes: true } if v == "0.3.0"
+        ));
+        assert!(matches!(
+            parse_repl_command("/self-update --yes").unwrap().unwrap(),
+            ReplCommand::Update {
+                check: false,
+                version: None,
+                yes: true
+            }
+        ));
+        // Parse errors surface as Err, not None.
+        assert!(parse_repl_command("/update --wat").unwrap().is_err());
+        assert!(parse_repl_command("/update --version").unwrap().is_err());
+    }
+
+    #[test]
     fn test_command_registry_new_commands() {
         assert!(find_command("worktree").is_some());
         assert!(find_command("wt").is_some());
@@ -1652,5 +1782,7 @@ mod tests {
         assert!(find_command("docs").is_some());
         assert!(find_command("conventions").is_some());
         assert!(find_command("skills").is_some());
+        assert!(find_command("update").is_some());
+        assert!(find_command("self-update").is_some());
     }
 }

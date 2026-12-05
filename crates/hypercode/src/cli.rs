@@ -560,6 +560,8 @@ REPL COMMANDS:
     /config list|set|unset|path  Manage configuration
     /reset                       Clear conversation history (keeps system prompt)
     /skills [name]               List available skills or load one
+    /update [--check|--version <ver>|--yes]
+                                 Check for and install HyperCode updates
     /help                        Show available REPL slash commands
     /quit, /exit                 Exit HyperCode"
     }
@@ -1215,6 +1217,27 @@ async fn process_repl_input(
                     vp.push_transcript(msg);
                 }
             }
+            Ok(ReplCommand::Update {
+                check,
+                version,
+                yes,
+            }) => {
+                // TUI path: reuse the CLI update flow, which prompts y/N
+                // unless --yes is passed. Progress prints below the input.
+                let cmd = crate::cli::UpdateCommand {
+                    check,
+                    version,
+                    yes,
+                };
+                let msg = match crate::cli::run_update_command(&cmd).await {
+                    Ok(out) => out,
+                    Err(err) => format!("\x1b[31m{}\x1b[0m", err),
+                };
+                println!("{}", msg);
+                if let Some(vp) = viewport {
+                    vp.push_transcript(msg);
+                }
+            }
             Ok(cmd) => {
                 let (msg, should_exit) = execute_repl_command(agent, cmd, sandbox_label).await;
                 if should_exit {
@@ -1590,7 +1613,36 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             max_results: 20,
         });
 
+        // Non-blocking background update check. The notice is surfaced on
+        // the status line at the next loop iteration (i.e. after the next
+        // keypress or turn), never blocking startup.
+        let update_slot: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        if crate::updater::update_check_enabled(&|key| std::env::var(key).ok()) {
+            let slot = Arc::clone(&update_slot);
+            tokio::spawn(async move {
+                if let Some(outcome) =
+                    crate::updater::check_with_cache(crate::updater::DEFAULT_API_BASE).await
+                {
+                    if outcome.update_available {
+                        if let Ok(mut slot) = slot.lock() {
+                            *slot = Some(format!(
+                                "update available: v{} — run /update or hypercode update",
+                                outcome.latest
+                            ));
+                        }
+                    }
+                }
+            });
+        }
+
         loop {
+            // Surface a completed background update check, if any.
+            if let Ok(mut slot) = update_slot.lock() {
+                if let Some(notice) = slot.take() {
+                    viewport.set_update_notice(notice);
+                }
+            }
             match crate::tui::read_interactive_line(&mut viewport) {
                 Ok(Some(input)) => {
                     // Apply any mode changes made during input

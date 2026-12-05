@@ -498,7 +498,7 @@ pub async fn resolve_update(opts: &UpdateOptions) -> Result<ResolvedUpdate, Upda
 pub async fn perform_update(
     opts: &UpdateOptions,
     current_exe: &Path,
-    on_step: &mut dyn FnMut(&str),
+    on_step: &mut (dyn FnMut(&str) + Send),
 ) -> Result<String, UpdateError> {
     let resolved = resolve_update(opts).await?;
     if opts.check_only {

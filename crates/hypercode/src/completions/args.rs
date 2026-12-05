@@ -327,6 +327,18 @@ pub(super) fn complete_slash_args(
                 );
             }
         }
+        "update" | "self-update" => {
+            if arg_idx == 0 {
+                let flags = ["--check", "--version", "--yes"];
+                candidates = arg_candidates(
+                    &flags,
+                    arg_query,
+                    CompletionKind::Argument,
+                    replace_start,
+                    replace_end,
+                );
+            }
+        }
         "skills" | "docs" if arg_idx == 0 && !ctx.skills.is_empty() => {
             let skill_labels: Vec<&str> = ctx.skills.iter().map(|s| s.as_str()).collect();
             candidates = arg_candidates(

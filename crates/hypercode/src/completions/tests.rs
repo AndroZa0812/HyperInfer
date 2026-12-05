@@ -231,3 +231,12 @@ fn apply_completion_utf8_safety() {
     assert!(new_input.contains("@src/main.rs"));
     assert_eq!(new_cursor, new_input.chars().count());
 }
+
+#[test]
+fn update_command_completes_flags() {
+    let results = complete("/update --", "/update --".chars().count(), &ctx());
+    let labels: Vec<&str> = results.iter().map(|c| c.label.as_str()).collect();
+    assert!(labels.contains(&"--check"), "got: {labels:?}");
+    assert!(labels.contains(&"--yes"), "got: {labels:?}");
+    assert!(labels.contains(&"--version"), "got: {labels:?}");
+}

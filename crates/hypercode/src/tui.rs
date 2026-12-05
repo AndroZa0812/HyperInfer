@@ -398,6 +398,9 @@ pub struct TuiViewport {
     pub approval_mode: ApprovalMode,
     /// The approval mode to restore when cycling back to Build mode.
     pub build_approval_mode: ApprovalMode,
+    /// One-line update notice (set once per session by the background
+    /// update check), appended dimmed to the status line.
+    pub update_notice: Option<String>,
 }
 
 impl TuiViewport {
@@ -429,6 +432,7 @@ impl TuiViewport {
             completion_selected: 0,
             approval_mode: ApprovalMode::default(),
             build_approval_mode: ApprovalMode::default(),
+            update_notice: None,
         }
     }
 
@@ -499,6 +503,10 @@ impl TuiViewport {
             mode_badge.to_string()
         } else {
             format!("{} {}", mode_badge, self.status_bar)
+        };
+        let full_status = match &self.update_notice {
+            Some(notice) => format!("{} \x1b[90m│ ↻ {}\x1b[0m", full_status, notice),
+            None => full_status,
         };
         wrap_text(&full_status, self.size.cols as usize)
     }
@@ -675,6 +683,11 @@ impl TuiViewport {
     /// Set the available skill names for `/skills` / `/docs` completion
     pub fn set_completion_skills(&mut self, skills: Vec<String>) {
         self.completion_context.skills = skills;
+    }
+
+    /// Set the one-line update notice shown dimmed on the status line.
+    pub fn set_update_notice(&mut self, notice: String) {
+        self.update_notice = Some(notice);
     }
 
     /// Clear all completion candidates
@@ -1908,6 +1921,36 @@ mod tests {
         let action = vp.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert!(matches!(action, EditorAction::Redraw));
         assert_eq!(vp.input_buffer, "/skills migrate-from-cursor");
+    }
+
+    #[test]
+    fn test_update_notice_status_line() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_transcript("hello");
+
+        vp.set_update_notice("update available: v9.9.9 — run /update".to_string());
+        let status = vp.status_lines();
+        assert!(
+            status[0].contains("↻ update available: v9.9.9"),
+            "status line: {:?}",
+            status[0]
+        );
+        assert!(status[0].contains("\x1b[90m"), "notice must be dimmed");
+
+        // The frame renders the notice.
+        let frame = vp.render_frame();
+        assert!(frame.contains("update available: v9.9.9"));
+
+        // On a narrow terminal the status block wraps and the transcript
+        // budget shrinks accordingly (row math flows through status_lines).
+        let mut narrow = TuiViewport::new("Test", TerminalSize { cols: 30, rows: 24 });
+        narrow.push_transcript("hello");
+        let before = narrow.available_transcript_rows();
+        narrow.set_update_notice("update available: v9.9.9 — run /update".to_string());
+        assert!(
+            narrow.available_transcript_rows() < before,
+            "wrapped notice must consume transcript rows"
+        );
     }
 
     #[test]
