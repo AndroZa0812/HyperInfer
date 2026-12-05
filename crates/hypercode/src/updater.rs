@@ -392,7 +392,10 @@ pub fn extract_binary(archive: &[u8]) -> Result<Vec<u8>, UpdateError> {
         let mut entry = zip
             .by_index(i)
             .map_err(|e| UpdateError::Archive(e.to_string()))?;
-        if entry.name() == "hypercode.exe" {
+        let name = entry
+            .name()
+            .map_err(|e| UpdateError::Archive(e.to_string()))?;
+        if name.as_ref() == "hypercode.exe" {
             let mut buf = Vec::new();
             entry
                 .read_to_end(&mut buf)
@@ -413,12 +416,12 @@ pub fn extract_binary(archive: &[u8]) -> Result<Vec<u8>, UpdateError> {
 /// to `hypercode.exe.old` first (best-effort cleanup).
 pub fn replace_binary(current_exe: &Path, new_bytes: &[u8]) -> Result<(), UpdateError> {
     let io = |e: std::io::Error| UpdateError::Io(e.to_string());
-    let dir = current_exe
-        .parent()
-        .ok_or_else(|| UpdateError::Io("binary has no parent directory".to_string()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let dir = current_exe
+            .parent()
+            .ok_or_else(|| UpdateError::Io("binary has no parent directory".to_string()))?;
         let temp = dir.join(format!("hypercode.new-{}", std::process::id()));
         std::fs::write(&temp, new_bytes).map_err(io)?;
         std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).map_err(io)?;
@@ -434,7 +437,7 @@ pub fn replace_binary(current_exe: &Path, new_bytes: &[u8]) -> Result<(), Update
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (dir, new_bytes);
+        let _ = new_bytes;
         return Err(UpdateError::UnsupportedTarget(
             std::env::consts::OS.to_string(),
         ));

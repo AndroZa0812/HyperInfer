@@ -223,6 +223,10 @@ fn sha256_hex(data: &[u8]) -> String {
 
 /// Build a fake `hypercode-v{version}-{target}` release archive containing
 /// the given binary bytes, plus the matching SHA256SUMS text.
+///
+/// Unix-only: the fixture is a tar.gz (flate2 + tar are unix-gated deps;
+/// Windows builds `.zip` assets, so no equivalent fixture exists there).
+#[cfg(unix)]
 fn build_fake_release(binary: &[u8], version: &str) -> (Vec<u8>, String) {
     use std::io::Write;
     let asset = asset_name(version, detect_target().expect("host is a release target"));
@@ -282,6 +286,7 @@ fn test_verify_sha256_paths() {
 }
 
 #[test]
+#[cfg(unix)]
 fn test_extract_binary_tar_gz() {
     let binary = b"#!/bin/sh\necho fake-hypercode\n";
     let (archive, _) = build_fake_release(binary, "9.9.9");
@@ -340,6 +345,7 @@ fn test_asset_name_and_detect_target_consistency() {
 // --- perform_update end-to-end (mock release server) -------------------------
 
 #[tokio::test]
+#[cfg(unix)]
 async fn test_perform_update_end_to_end() {
     let binary = b"#!/bin/sh\necho fake-hypercode 9.9.9\n".to_vec();
     let (archive, sums) = build_fake_release(&binary, "9.9.9");
@@ -393,6 +399,7 @@ async fn test_perform_update_end_to_end() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn test_perform_update_tampered_sums_leave_binary_untouched() {
     let binary = b"#!/bin/sh\necho evil\n".to_vec();
     let (archive, _real_sums) = build_fake_release(&binary, "9.9.9");
