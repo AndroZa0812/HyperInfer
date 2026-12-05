@@ -761,13 +761,14 @@ impl TuiViewport {
 
     /// Compute the absolute terminal cursor position (0-based row, col) in the rendered frame.
     ///
-    /// The cursor is anchored in the prompt input line, which sits *above*
-    /// the selection panel, so panel height is deliberately excluded here.
+    /// The cursor is anchored in the prompt input line, which sits directly
+    /// above the status strip and selection panel, so neither is counted
+    /// here.
     pub fn terminal_cursor_position(&self) -> (u16, u16) {
         let available = self.available_transcript_rows();
         let total = self.wrapped_transcript().len();
         let visible_transcript_count = total.min(available);
-        let base_row = 3 + visible_transcript_count + self.status_lines().len();
+        let base_row = 3 + visible_transcript_count;
         let (prompt_row, prompt_col) = self.cursor_row_col();
         let row =
             (base_row + prompt_row as usize).min(self.size.rows.saturating_sub(1) as usize) as u16;
@@ -1027,9 +1028,10 @@ impl TuiViewport {
 
     /// Render the full viewport frame.
     ///
-    /// Layout order: banner, transcript, status lines, prompt input line,
-    /// then the active selection panel (popup / command palette /
-    /// completions) *below* the prompt, agy-style.
+    /// Layout order: banner, transcript, prompt input line, status strip
+    /// (mode + model/workspace/sandbox, plus any update notice), then the
+    /// active selection panel (popup / command palette / completions) at
+    /// the bottom, agy-style.
     pub fn render_frame(&self) -> String {
         let mut out = String::new();
 
@@ -1049,11 +1051,6 @@ impl TuiViewport {
             out.push('\n');
         }
 
-        for line in &self.status_lines() {
-            out.push_str(line);
-            out.push('\n');
-        }
-
         let prompt_lines = self.prompt_lines();
         let prompt_len = prompt_lines.len();
         for (i, line) in prompt_lines.iter().enumerate() {
@@ -1063,7 +1060,18 @@ impl TuiViewport {
             out.push_str(line);
         }
 
-        // Selection panel beneath the prompt input line.
+        // Status strip beneath the prompt input line.
+        if prompt_len > 0 {
+            out.push('\n');
+        }
+        for (i, line) in self.status_lines().iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+
+        // Selection panel beneath the status strip.
         if let Some(kind) = self.active_panel() {
             let title = match kind {
                 PanelKind::Popup => "select",
@@ -1078,14 +1086,10 @@ impl TuiViewport {
                 self.size.cols as usize,
             );
             if !panel.is_empty() {
-                if prompt_len > 0 {
-                    out.push('\n');
-                }
-                for (i, line) in panel.iter().enumerate() {
-                    if i > 0 {
-                        out.push('\n');
-                    }
+                out.push('\n');
+                for line in &panel {
                     out.push_str(line);
+                    out.push('\n');
                 }
             }
         }
@@ -1446,6 +1450,35 @@ mod tests {
         vp.set_popup_items(vec!["/a".into(), "/b".into()]);
         vp.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(vp.popup_items.is_empty());
+    }
+
+    #[test]
+    fn test_status_renders_below_prompt() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_transcript("some transcript line");
+        vp.set_update_notice("update available: v9.9.9".to_string());
+
+        let frame = vp.render_frame();
+        let lines: Vec<String> = frame.lines().map(strip_ansi).collect();
+        let prompt_idx = lines
+            .iter()
+            .position(|l| l.contains("hypercode> "))
+            .expect("prompt rendered");
+        let status_idx = lines
+            .iter()
+            .position(|l| l.contains("[BUILD]"))
+            .expect("status rendered");
+        assert!(
+            status_idx > prompt_idx,
+            "status must render below the prompt input line (status @ {}, prompt @ {})",
+            status_idx,
+            prompt_idx
+        );
+
+        // Cursor stays anchored in the input line, which now sits directly
+        // above the status strip.
+        let (crow, _ccol) = vp.terminal_cursor_position();
+        assert_eq!(crow as usize, prompt_idx);
     }
 
     #[test]
