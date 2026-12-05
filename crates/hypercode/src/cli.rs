@@ -64,6 +64,7 @@ pub struct CliOptions {
     pub models_provider: Option<String>,
     pub models_search: Option<String>,
     pub login_command: Option<LoginCommand>,
+    pub providers_command: Option<crate::providers::ProvidersCommand>,
     pub resume: Option<String>,
     pub worktree: Option<String>,
     pub max_cost_usd: Option<f64>,
@@ -99,6 +100,7 @@ impl Default for CliOptions {
             models_provider: None,
             models_search: None,
             login_command: None,
+            providers_command: None,
             resume: None,
             worktree: None,
             max_cost_usd: None,
@@ -422,6 +424,82 @@ impl CliOptions {
                         api_key: key,
                     });
                 }
+                "providers" if opts.prompt.is_none() && opts.providers_command.is_none() => {
+                    // providers [list|add <preset>|use <name>|remove <name>]
+                    // [add flags: --url --name --key --no-probe]
+                    let mut verb = "list".to_string();
+                    let mut target: Option<String> = None;
+                    let mut url = None;
+                    let mut name = None;
+                    let mut key = None;
+                    let mut no_probe = false;
+                    while i + 1 < args.len() {
+                        i += 1;
+                        let arg = args[i].clone();
+                        match arg.as_str() {
+                            "list" => verb = "list".to_string(),
+                            "add" | "use" | "remove" => {
+                                let which = arg.as_str();
+                                verb = which.to_string();
+                                if i + 1 < args.len() {
+                                    i += 1;
+                                    target = Some(args[i].clone());
+                                } else if which != "add" {
+                                    return Err(format!("'{}' requires a name.", which));
+                                }
+                                // Interactive `add` with no preset is valid.
+                            }
+                            "--url" => {
+                                i += 1;
+                                if i >= args.len() {
+                                    return Err("Missing value for --url".to_string());
+                                }
+                                url = Some(args[i].clone());
+                            }
+                            "--name" => {
+                                i += 1;
+                                if i >= args.len() {
+                                    return Err("Missing value for --name".to_string());
+                                }
+                                name = Some(args[i].clone());
+                            }
+                            "--key" => {
+                                i += 1;
+                                if i >= args.len() {
+                                    return Err("Missing value for --key".to_string());
+                                }
+                                key = Some(args[i].clone());
+                            }
+                            "--no-probe" => no_probe = true,
+                            other => {
+                                return Err(format!(
+                                    "Unknown argument '{}' after 'providers'. Usage: hypercode \
+                                     providers [list|add <preset>|use <name>|remove <name>]",
+                                    other
+                                ));
+                            }
+                        }
+                    }
+                    if (verb == "use" || verb == "remove") && target.is_none() {
+                        return Err(format!("'{}' requires a name.", verb));
+                    }
+                    opts.providers_command = Some(match verb.as_str() {
+                        "add" => crate::providers::ProvidersCommand::Add {
+                            preset: target,
+                            name,
+                            url,
+                            key,
+                            no_probe,
+                        },
+                        "use" => crate::providers::ProvidersCommand::Use {
+                            name: target.expect("checked above"),
+                        },
+                        "remove" => crate::providers::ProvidersCommand::Remove {
+                            name: target.expect("checked above"),
+                        },
+                        _ => crate::providers::ProvidersCommand::List,
+                    });
+                }
                 positional => {
                     // Treat trailing positional argument as single-shot prompt if `-p` wasn't set
                     if opts.prompt.is_none() {
@@ -444,6 +522,7 @@ HyperCode — Provider-agnostic coding agent harness built on HyperInfer
 
 USAGE:
     hypercode [OPTIONS] [PROMPT]
+    hypercode providers [list|add <preset>|use <name>|remove <name>]
     hypercode config list|set|unset|path
     hypercode models [--provider <NAME>] [--search <TERM>]
     hypercode login --gateway <url> --key <vkey>
@@ -1177,6 +1256,13 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
     if let Some(ref cmd) = opts.login_command {
         let store = ConfigStore::default_location()?;
         let out = run_login_command(&store, cmd).await?;
+        println!("{}", out);
+        return Ok(());
+    }
+
+    // Handle providers subcommand before building any LLM client
+    if let Some(ref cmd) = opts.providers_command {
+        let out = crate::providers::run_providers_command(cmd.clone()).await?;
         println!("{}", out);
         return Ok(());
     }
