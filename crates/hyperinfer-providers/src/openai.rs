@@ -12,6 +12,7 @@ pub struct OpenAiProvider {
     http_client: Client,
     name: String,
     base_url: String,
+    extra_headers: Vec<(String, String)>,
 }
 
 impl OpenAiProvider {
@@ -27,6 +28,16 @@ impl OpenAiProvider {
         name: impl Into<String>,
         base_url: impl Into<String>,
     ) -> Result<Self, reqwest::Error> {
+        Self::with_name_base_url_and_headers(name, base_url, Vec::new())
+    }
+
+    /// Like [`with_name_and_base_url`], but every outgoing request also
+    /// carries `extra_headers` (e.g. gateway-mandated session headers).
+    pub fn with_name_base_url_and_headers(
+        name: impl Into<String>,
+        base_url: impl Into<String>,
+        extra_headers: Vec<(String, String)>,
+    ) -> Result<Self, reqwest::Error> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         Ok(Self {
             http_client: Client::builder()
@@ -34,8 +45,28 @@ impl OpenAiProvider {
                 .build()?,
             name: name.into(),
             base_url,
+            extra_headers,
         })
     }
+
+    /// The extra headers attached to every request (empty by default).
+    pub fn extra_headers(&self) -> &[(String, String)] {
+        &self.extra_headers
+    }
+}
+
+/// Attach `extra_headers` to a request builder. Applied BEFORE the standard
+/// headers so a preset header can never clobber `Authorization` or
+/// `Content-Type` (reqwest is last-write-wins).
+fn apply_extra_headers(
+    req_builder: reqwest::RequestBuilder,
+    extra_headers: &[(String, String)],
+) -> reqwest::RequestBuilder {
+    let mut req_builder = req_builder;
+    for (name, value) in extra_headers {
+        req_builder = req_builder.header(name, value);
+    }
+    req_builder
 }
 
 // Clone is required by LlmProvider supertrait. The HTTP client is cheap to clone.
@@ -45,6 +76,7 @@ impl Clone for OpenAiProvider {
             http_client: self.http_client.clone(),
             name: self.name.clone(),
             base_url: self.base_url.clone(),
+            extra_headers: self.extra_headers.clone(),
         }
     }
 }
@@ -167,12 +199,9 @@ impl LlmProvider for OpenAiProvider {
         } else {
             format!("{}/v1/models", self.base_url)
         };
-        let resp = self
-            .http_client
-            .get(&url)
-            .bearer_auth(api_key)
-            .send()
-            .await?;
+        let req = self.http_client.get(&url);
+        let req = apply_extra_headers(req, &self.extra_headers);
+        let resp = req.bearer_auth(api_key).send().await?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -238,6 +267,8 @@ impl LlmProvider for OpenAiProvider {
             .http_client
             .post(&url)
             .header("Content-Type", "application/json");
+        // Extras first so they can never clobber the standard headers.
+        req_builder = apply_extra_headers(req_builder, &self.extra_headers);
         if !api_key.is_empty() {
             req_builder = req_builder.header("Authorization", format!("Bearer {}", api_key));
         }
@@ -371,11 +402,16 @@ impl LlmProvider for OpenAiProvider {
         let body = body_val;
         let client = self.http_client.clone();
         let api_key = api_key.to_string();
+        let extra_headers = self.extra_headers.clone();
 
         let stream = async_stream::try_stream! {
             let mut req_builder = client
                 .post(&url)
                 .header("Content-Type", "application/json");
+            // Extras first so they can never clobber the standard headers.
+            for (name, value) in &extra_headers {
+                req_builder = req_builder.header(name, value);
+            }
             if !api_key.is_empty() {
                 req_builder = req_builder.header("Authorization", format!("Bearer {}", api_key));
             }
@@ -564,6 +600,35 @@ mod tests {
     fn test_openai_provider_name() {
         let provider = OpenAiProvider::new().unwrap();
         assert_eq!(provider.name(), "openai");
+    }
+
+    #[test]
+    fn test_openai_provider_with_extra_headers() {
+        let provider = OpenAiProvider::with_name_base_url_and_headers(
+            "opencode-go",
+            "https://opencode.ai/inference/go/openai/",
+            vec![("x-opencode-session".to_string(), "ses_test123".to_string())],
+        )
+        .unwrap();
+
+        assert_eq!(provider.name(), "opencode-go");
+        assert_eq!(
+            provider.base_url(),
+            "https://opencode.ai/inference/go/openai"
+        );
+        let headers = provider.extra_headers();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "x-opencode-session");
+        assert_eq!(headers[0].1, "ses_test123");
+    }
+
+    #[test]
+    fn test_openai_provider_default_constructors_have_no_extra_headers() {
+        let plain = OpenAiProvider::with_name_and_base_url("ollama", "http://x:11434").unwrap();
+        assert!(plain.extra_headers().is_empty());
+
+        let new = OpenAiProvider::new().unwrap();
+        assert!(new.extra_headers().is_empty());
     }
 
     #[test]
