@@ -865,7 +865,7 @@ impl TuiViewport {
                     self.clear_popup();
                     return EditorAction::Redraw;
                 }
-                KeyCode::Tab => {
+                KeyCode::Tab | KeyCode::Enter => {
                     if let Some(item) = self
                         .popup_selected
                         .and_then(|idx| self.popup_items.get(idx))
@@ -909,7 +909,7 @@ impl TuiViewport {
                     self.clear_completions();
                     return EditorAction::Redraw;
                 }
-                KeyCode::Tab => {
+                KeyCode::Tab | KeyCode::Enter => {
                     self.apply_selected_completion();
                     return EditorAction::Redraw;
                 }
@@ -1796,6 +1796,53 @@ mod tests {
 
         assert!(!vp.command_palette_mode);
         assert_eq!(vp.input_buffer, "/help");
+    }
+
+    #[test]
+    fn test_enter_accepts_completion_without_submitting() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.input_buffer = "/approval au".to_string();
+        vp.cursor_chars = vp.input_buffer.chars().count();
+        vp.refresh_completions();
+        assert!(!vp.completion_candidates.is_empty());
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            !matches!(action, EditorAction::Submit(_)),
+            "Enter must accept the completion, not submit"
+        );
+        assert!(matches!(action, EditorAction::Redraw));
+        assert_eq!(vp.input_buffer, "/approval auto");
+        assert!(
+            vp.completion_candidates.is_empty(),
+            "panel must close after accept"
+        );
+    }
+
+    #[test]
+    fn test_enter_accepts_popup_item() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_popup_items(vec!["choice-a".into(), "choice-b".into()]);
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!matches!(action, EditorAction::Submit(_)));
+        assert_eq!(vp.input_buffer, "choice-a");
+        assert!(vp.popup_items.is_empty());
+    }
+
+    #[test]
+    fn test_palette_enter_still_submits_command() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.input_buffer = "/mod".to_string();
+        vp.enter_command_palette("mod");
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match action {
+            EditorAction::Submit(line) => {
+                assert!(line.starts_with("/model"), "expected /model…, got {}", line)
+            }
+            other => panic!("palette Enter must submit, got {:?}", other),
+        }
     }
 
     #[test]
