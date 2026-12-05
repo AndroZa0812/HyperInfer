@@ -220,7 +220,13 @@ fn truncate_to_width(s: &str, width: usize) -> String {
     out
 }
 
-/// One selectable row rendered in a TUI selection panel.
+/// Full-width dim horizontal rule separating frame zones (history /
+/// command input / status strip).
+fn separator_line(cols: usize) -> String {
+    format!("\x1b[90m{}\x1b[0m", "─".repeat(cols.max(1)))
+}
+
+/// One selectable row in a TUI selection panel.
 struct PickerRow {
     label: String,
     description: String,
@@ -584,8 +590,9 @@ impl TuiViewport {
     }
 
     fn available_transcript_rows(&self) -> usize {
+        // 3 banner rows + 2 zone separators (history|input, input|status).
         (self.size.rows as usize).saturating_sub(
-            3 + self.prompt_lines().len() + self.status_lines().len() + self.panel_height(),
+            3 + 2 + self.prompt_lines().len() + self.status_lines().len() + self.panel_height(),
         )
     }
 
@@ -761,14 +768,14 @@ impl TuiViewport {
 
     /// Compute the absolute terminal cursor position (0-based row, col) in the rendered frame.
     ///
-    /// The cursor is anchored in the prompt input line, which sits directly
-    /// above the status strip and selection panel, so neither is counted
-    /// here.
+    /// The cursor is anchored in the prompt input line, which sits below
+    /// the history/input separator and above the input/status separator,
+    /// so only the first separator is counted here.
     pub fn terminal_cursor_position(&self) -> (u16, u16) {
         let available = self.available_transcript_rows();
         let total = self.wrapped_transcript().len();
         let visible_transcript_count = total.min(available);
-        let base_row = 3 + visible_transcript_count;
+        let base_row = 3 + 1 + visible_transcript_count;
         let (prompt_row, prompt_col) = self.cursor_row_col();
         let row =
             (base_row + prompt_row as usize).min(self.size.rows.saturating_sub(1) as usize) as u16;
@@ -1028,10 +1035,10 @@ impl TuiViewport {
 
     /// Render the full viewport frame.
     ///
-    /// Layout order: banner, transcript, prompt input line, status strip
-    /// (mode + model/workspace/sandbox, plus any update notice), then the
-    /// active selection panel (popup / command palette / completions) at
-    /// the bottom, agy-style.
+    /// Layout order: banner, transcript (history), a dim separator, the
+    /// prompt input line, a second dim separator, the status strip (mode +
+    /// model/workspace/sandbox, plus any update notice), then the active
+    /// selection panel at the bottom, agy-style.
     pub fn render_frame(&self) -> String {
         let mut out = String::new();
 
@@ -1051,8 +1058,11 @@ impl TuiViewport {
             out.push('\n');
         }
 
+        // Separator: history above, command input below.
+        out.push_str(&separator_line(self.size.cols as usize));
+        out.push('\n');
+
         let prompt_lines = self.prompt_lines();
-        let prompt_len = prompt_lines.len();
         for (i, line) in prompt_lines.iter().enumerate() {
             if i > 0 {
                 out.push('\n');
@@ -1060,10 +1070,11 @@ impl TuiViewport {
             out.push_str(line);
         }
 
-        // Status strip beneath the prompt input line.
-        if prompt_len > 0 {
-            out.push('\n');
-        }
+        // Separator: command input above, status strip below.
+        out.push('\n');
+        out.push_str(&separator_line(self.size.cols as usize));
+        out.push('\n');
+
         for (i, line) in self.status_lines().iter().enumerate() {
             if i > 0 {
                 out.push('\n');
@@ -1453,6 +1464,72 @@ mod tests {
     }
 
     #[test]
+    fn test_separators_distinguish_zones() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_transcript("history line");
+
+        let frame = vp.render_frame();
+        let lines: Vec<String> = frame.lines().map(strip_ansi).collect();
+        let seps: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !l.is_empty() && l.chars().all(|c| c == '─'))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            seps.len(),
+            2,
+            "expected 2 zone separators (history|input, input|status), found at {:?}",
+            seps
+        );
+
+        let transcript_idx = lines
+            .iter()
+            .position(|l| l.contains("history line"))
+            .expect("transcript");
+        let prompt_idx = lines
+            .iter()
+            .position(|l| l.contains("hypercode> "))
+            .expect("prompt");
+        let status_idx = lines
+            .iter()
+            .position(|l| l.contains("[BUILD]"))
+            .expect("status");
+
+        assert!(
+            seps[0] > transcript_idx && seps[0] < prompt_idx,
+            "first separator must sit between history and input (sep @ {}, history @ {}, prompt @ {})",
+            seps[0],
+            transcript_idx,
+            prompt_idx
+        );
+        assert!(
+            seps[1] > prompt_idx && seps[1] < status_idx,
+            "second separator must sit between input and status (sep @ {}, prompt @ {}, status @ {})",
+            seps[1],
+            prompt_idx,
+            status_idx
+        );
+
+        // Separators are full-width dim rules.
+        let raw_lines: Vec<&str> = frame.lines().collect();
+        for &i in &seps {
+            assert!(
+                raw_lines[i].starts_with("\x1b[90m") && raw_lines[i].contains("\x1b[0m"),
+                "separator must be dimmed: {:?}",
+                raw_lines[i]
+            );
+            assert_eq!(str_display_width(&lines[i]), 80);
+        }
+
+        // The transcript budget accounts for the two separator rows, and
+        // the cursor stays anchored on the input line (which now sits one
+        // row below the first separator).
+        let (crow, _ccol) = vp.terminal_cursor_position();
+        assert_eq!(crow as usize, prompt_idx);
+    }
+
+    #[test]
     fn test_status_renders_below_prompt() {
         let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
         vp.push_transcript("some transcript line");
@@ -1551,6 +1628,7 @@ mod tests {
         vp.enter_command_palette("");
 
         let used = 3
+            + 2 // zone separators (history|input, input|status)
             + vp.available_transcript_rows()
             + vp.status_lines().len()
             + vp.prompt_lines().len()
