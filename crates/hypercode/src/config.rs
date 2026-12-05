@@ -234,6 +234,9 @@ pub struct RedactedConfigView {
     pub custom_base_url: Option<String>,
     /// Named endpoints — the provider-based store (masked keys only).
     pub endpoints: Vec<EndpointStatus>,
+    /// The endpoint bare ids route to (`providers use <name>`), if set.
+    #[serde(default)]
+    pub default_endpoint: Option<String>,
     pub providers: RedactedProviders,
 }
 
@@ -862,6 +865,7 @@ impl ConfigStore {
             gateway_url,
             custom_base_url,
             endpoints,
+            default_endpoint: cfg.settings.default_endpoint.clone(),
             providers,
         })
     }
@@ -1199,11 +1203,17 @@ pub async fn build_client_from_effective(
         if eff.model.is_none() {
             let timeout = std::time::Duration::from_secs(3);
             let key = default_ep.api_key.as_deref().map(|k| k.to_string());
-            match crate::models::discover_endpoint_models(
+            let headers: Vec<(String, String)> = default_ep
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            match crate::models::discover_endpoint_models_with_headers(
                 &default_ep.base_url,
                 key.as_deref(),
                 &default_ep.name,
                 timeout,
+                &headers,
             )
             .await
             {
@@ -1763,6 +1773,44 @@ mod tests {
     }
 
     #[test]
+    fn test_save_writes_settings_before_credentials_crash_safe_ordering() {
+        // RF2: if the credentials write fails after settings are written,
+        // a migrated key must remain recoverable from config.toml (never
+        // lose it between the two files).
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(tmp.path().to_path_buf());
+
+        // Force the credentials write to fail: a directory sits where the
+        // credentials file must be created.
+        fs::create_dir_all(store.credentials_path()).unwrap();
+
+        let mut cfg = PersistedConfig {
+            settings: HyperCodeSettings {
+                local_url: "http://127.0.0.1:11434".to_string(),
+                ..Default::default()
+            },
+            credentials: HyperCodeCredentials {
+                local_api_key: Some("crash-safe-key".to_string()),
+                ..Default::default()
+            },
+        };
+        let notices = migrate_legacy_slots(&mut cfg.settings, &mut cfg.credentials);
+        assert_eq!(notices.len(), 1);
+
+        let result = store.save(&cfg);
+        assert!(
+            result.is_err(),
+            "credentials write must fail against a directory"
+        );
+
+        let settings_disk = fs::read_to_string(store.config_path()).unwrap();
+        assert!(
+            settings_disk.contains("crash-safe-key"),
+            "moved key must be durable in config.toml before credentials are rewritten: {settings_disk}"
+        );
+    }
+
+    #[test]
     fn test_set_key_local_url_upserts_endpoint() {
         let tmp = tempfile::tempdir().unwrap();
         let store = ConfigStore::new(tmp.path().to_path_buf());
@@ -1889,6 +1937,39 @@ mod tests {
         assert_eq!(local.base_url, "http://env-url:11434");
         assert_eq!(local.source, "env", "env override must be tagged");
         assert_eq!(eff.endpoints.len(), 1, "override replaces, not duplicates");
+    }
+
+    #[test]
+    fn test_env_key_only_override_applies_to_existing_endpoint() {
+        let mut cfg = PersistedConfig::default();
+        upsert_endpoint(
+            &mut cfg,
+            EndpointConfig {
+                name: "local".to_string(),
+                base_url: "http://file-url:11434".to_string(),
+                api_key: Some("file-key".to_string()),
+                kind: Some("local".to_string()),
+                headers: None,
+            },
+        )
+        .unwrap();
+
+        let eff = resolve_effective_config(&cfg, &CliConfigOverrides::default(), |k| {
+            if k == "HYPERCODE_LOCAL_API_KEY" {
+                Some("env-key".to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+
+        let local = eff.endpoints.iter().find(|e| e.name == "local").unwrap();
+        assert_eq!(
+            local.base_url, "http://file-url:11434",
+            "URL stays from file"
+        );
+        assert_eq!(local.api_key.as_deref(), Some("env-key"));
+        assert_eq!(eff.credentials.local_api_key.as_deref(), Some("env-key"));
     }
 
     #[test]
@@ -2075,6 +2156,82 @@ mod tests {
             Some("Bearer oc_sk-test"),
             "auth header must not be clobbered: {:?}",
             *captured
+        );
+    }
+
+    #[tokio::test]
+    async fn test_endpoint_headers_reach_discovery() {
+        use std::sync::Arc as StdArc;
+
+        // The mock REQUIRES the session header: without it, 401 — with it,
+        // a one-model catalog. This pins the whole discovery path.
+        let app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                if headers.get("x-opencode-session").is_none() {
+                    return (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        axum::Json(serde_json::json!({"error": "MissingSessionID"})),
+                    );
+                }
+                let session_ok = headers
+                    .get("x-opencode-session")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v == "ses_test456")
+                    .unwrap_or(false);
+                let auth_ok = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v == "Bearer oc_sk-discovery")
+                    .unwrap_or(false);
+                if !(session_ok && auth_ok) {
+                    return (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        axum::Json(serde_json::json!({"error": "bad header values"})),
+                    );
+                }
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({ "data": [{ "id": "glm-5.3" }] })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let _ = StdArc::new(()); // keep StdArc import used if later needed
+
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("x-opencode-session".to_string(), "ses_test456".to_string());
+        let eff = EffectiveRuntimeConfig {
+            endpoints: vec![EffectiveEndpoint {
+                name: "opencode-go".to_string(),
+                base_url: format!("http://{addr}"),
+                api_key: Some("oc_sk-discovery".to_string()),
+                kind: "gateway".to_string(),
+                headers,
+                source: "file",
+            }],
+            ..Default::default()
+        };
+
+        // The `discover_models_from_config` path (models listing).
+        let models = crate::models::discover_models_from_config(&eff)
+            .await
+            .unwrap();
+        assert!(
+            models.iter().any(|m| m.id == "glm-5.3"),
+            "session header must reach discovery: {models:?}"
+        );
+
+        // The default-model auto-detection path (build_client probes the
+        // default endpoint).
+        let (_client, model) = build_client_from_effective(&eff).await.unwrap();
+        assert_eq!(
+            model, "glm-5.3",
+            "auto-detection must succeed through headers"
         );
     }
 

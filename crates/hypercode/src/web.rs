@@ -1202,10 +1202,13 @@ async fn onboarding_probe_handler(
     let targets = crate::probe::default_local_probe_targets();
     let runtimes = crate::probe::probe_local_runtimes(&targets, Duration::from_millis(450)).await;
 
-    // Check if any provider is configured using redacted view
+    // Check if any provider is configured using redacted view. Named
+    // endpoints count even without a key (a keyless local endpoint is a
+    // configured provider; the legacy slot statuses are key-based).
     let any_provider_configured = match state.config_store.redacted_view() {
         Ok(view) => {
-            view.providers.openai.configured
+            !view.endpoints.is_empty()
+                || view.providers.openai.configured
                 || view.providers.anthropic.configured
                 || view.providers.gemini.configured
                 || view.providers.antigravity.configured
@@ -3458,14 +3461,19 @@ async fn put_config_handler(
     if let Some(v) = req.antigravity_api_key {
         cfg.credentials.antigravity_api_key = if v.trim().is_empty() { None } else { Some(v) };
     }
-    if let Some(v) = req.local_api_key {
-        apply_slot_key(&mut cfg, "local", &v);
-    }
-    if let Some(v) = req.gateway_api_key {
-        apply_slot_key(&mut cfg, "gateway", &v);
-    }
-    if let Some(v) = req.custom_api_key {
-        apply_slot_key(&mut cfg, "custom", &v);
+    for (value, slot) in [
+        (req.local_api_key, "local"),
+        (req.gateway_api_key, "gateway"),
+        (req.custom_api_key, "custom"),
+    ] {
+        if let Some(v) = value {
+            if let Err(e) = apply_slot_key(&mut cfg, slot, &v) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e })),
+                );
+            }
+        }
     }
 
     // Save
@@ -3498,9 +3506,14 @@ async fn put_config_handler(
 }
 
 /// Attach (or clear) a legacy slot's API key on its named endpoint record.
-/// Empty value clears the field; a missing endpoint is created lazily is
-/// NOT allowed here — the URL must be set first (matching `config set`).
-fn apply_slot_key(cfg: &mut crate::config::PersistedConfig, name: &str, value: &str) {
+/// Empty value clears the field (a no-op when no endpoint exists); a
+/// non-empty value without an endpoint is an error — the URL must be set
+/// first (matching `config set`), never silently dropped.
+fn apply_slot_key(
+    cfg: &mut crate::config::PersistedConfig,
+    name: &str,
+    value: &str,
+) -> Result<(), String> {
     if value.trim().is_empty() {
         if let Some(ep) = cfg
             .settings
@@ -3510,26 +3523,39 @@ fn apply_slot_key(cfg: &mut crate::config::PersistedConfig, name: &str, value: &
         {
             ep.api_key = None;
         }
-    } else {
-        let existing_url = cfg
-            .settings
-            .endpoints
-            .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(name))
-            .map(|e| e.base_url.clone());
-        if let Some(base_url) = existing_url {
-            let _ = crate::config::upsert_endpoint(
-                cfg,
-                crate::config::EndpointConfig {
-                    name: name.to_string(),
-                    base_url,
-                    api_key: Some(value.trim().to_string()),
-                    kind: None,
-                    headers: None,
-                },
-            );
-        }
+        return Ok(());
     }
+    let existing_url = cfg
+        .settings
+        .endpoints
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(name))
+        .map(|e| e.base_url.clone());
+    let Some(base_url) = existing_url else {
+        let setting = if name == "custom" {
+            "custom_base_url"
+        } else {
+            "local_url"
+        };
+        let setting = if name == "gateway" {
+            "gateway_url"
+        } else {
+            setting
+        };
+        return Err(format!(
+            "No '{name}' endpoint to attach the key to — set {setting} first"
+        ));
+    };
+    crate::config::upsert_endpoint(
+        cfg,
+        crate::config::EndpointConfig {
+            name: name.to_string(),
+            base_url,
+            api_key: Some(value.trim().to_string()),
+            kind: None,
+            headers: None,
+        },
+    )
 }
 
 async fn gateway_status_handler(
@@ -4677,6 +4703,74 @@ mod tests {
             .json(&serde_json::json!({ "approval_mode": "bogus" }))
             .await;
         resp.assert_status(StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_config_put_slot_key_requires_endpoint_then_upserts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_web, server, token, _backend) = test_web_server(dir.path());
+        let store = ConfigStore::new(dir.path().join(".hypercode-config"));
+
+        // A slot key with no endpoint must fail loudly (400), not be
+        // silently dropped.
+        let resp = server
+            .put("/api/config")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "local_api_key": "orphan-secret-12345" }))
+            .await;
+        resp.assert_status(StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = resp.json();
+        let error = body["error"].as_str().unwrap_or("");
+        assert!(error.contains("'local'"), "{body}");
+        assert!(error.contains("local_url"), "{body}");
+        assert!(
+            store.load().unwrap().settings.endpoints.is_empty(),
+            "rejected key must not be persisted anywhere"
+        );
+
+        // Positive path: set the URL first, then the key attaches.
+        let resp = server
+            .put("/api/config")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "local_url": "http://127.0.0.1:11434" }))
+            .await;
+        resp.assert_status_ok();
+        let resp = server
+            .put("/api/config")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "local_api_key": "local-secret-12345" }))
+            .await;
+        resp.assert_status_ok();
+
+        let persisted = store.load().unwrap();
+        let local = persisted
+            .settings
+            .endpoints
+            .iter()
+            .find(|e| e.name == "local")
+            .expect("local endpoint upserted by PUT");
+        assert_eq!(local.base_url, "http://127.0.0.1:11434");
+        assert_eq!(local.api_key.as_deref(), Some("local-secret-12345"));
+
+        // The GET view exposes masked endpoint status, never the raw key.
+        let get_resp = server
+            .get("/api/config")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        get_resp.assert_status_ok();
+        let get_body = get_resp.text();
+        assert!(!get_body.contains("local-secret-12345"));
+        let get_json: serde_json::Value = get_resp.json();
+        let endpoints = get_json["endpoints"].as_array().expect("endpoints array");
+        let local_status = endpoints
+            .iter()
+            .find(|e| e["name"] == "local")
+            .expect("local endpoint status");
+        assert_eq!(
+            local_status["base_url"].as_str().unwrap(),
+            "http://127.0.0.1:11434"
+        );
+        assert!(local_status["api_key_configured"].as_bool().unwrap());
     }
 
     #[tokio::test]

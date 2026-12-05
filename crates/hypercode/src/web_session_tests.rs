@@ -88,6 +88,38 @@ async fn test_onboarding_probe_requires_auth_and_returns_runtimes() {
 }
 
 #[tokio::test]
+async fn test_onboarding_probe_counts_keyless_named_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Seed the exact store test_web_server will use with a keyless,
+    // non-legacy-slot endpoint (`ollama`): no cloud key and no slot key,
+    // so only the endpoint store can make this configured.
+    let store = crate::config::ConfigStore::new(dir.path().join(".hypercode-config"));
+    let mut cfg = crate::config::PersistedConfig::default();
+    crate::config::upsert_endpoint(
+        &mut cfg,
+        crate::config::EndpointConfig {
+            name: "ollama".to_string(),
+            base_url: "http://127.0.0.1:11434".to_string(),
+            api_key: None,
+            kind: Some("local".to_string()),
+            headers: None,
+        },
+    )
+    .unwrap();
+    store.save(&cfg).unwrap();
+
+    let (_web, server, token) = test_web_server(dir.path());
+    let auth = server
+        .get("/api/onboarding/probe")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .await;
+    auth.assert_status_ok();
+    let body: serde_json::Value = auth.json();
+    assert_eq!(body["any_provider_configured"], serde_json::json!(true));
+}
+
+#[tokio::test]
 async fn test_web_sessions_persist_and_reload_across_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("sessions.db");

@@ -925,6 +925,31 @@ pub fn format_redacted_config(view: &crate::config::RedactedConfigView) -> Strin
             out.push_str(&format!("  {} = not configured\n", name));
         }
     }
+    out.push_str("\nEndpoints:\n");
+    if view.endpoints.is_empty() {
+        out.push_str("  (none)\n");
+    }
+    for endpoint in &view.endpoints {
+        let star = if view
+            .default_endpoint
+            .as_deref()
+            .map(|d| d.eq_ignore_ascii_case(&endpoint.name))
+            .unwrap_or(false)
+        {
+            " ★"
+        } else {
+            ""
+        };
+        let key_display = if endpoint.api_key_configured {
+            endpoint.masked_key.as_deref().unwrap_or("[redacted]")
+        } else {
+            "—"
+        };
+        out.push_str(&format!(
+            "  {} [{}] {} key: {}{}\n",
+            endpoint.name, endpoint.kind, endpoint.base_url, key_display, star
+        ));
+    }
     out
 }
 
@@ -1662,6 +1687,7 @@ mod tests {
             gateway_url: "https://gateway.example.com".to_string(),
             custom_base_url: None,
             endpoints: Vec::new(),
+            default_endpoint: None,
             providers: RedactedProviders {
                 openai: ProviderSecretStatus {
                     configured: true,
@@ -1717,6 +1743,41 @@ mod tests {
         let view = make_redacted_view(None);
         let output = format_redacted_config(&view);
         assert!(output.contains("(none)"));
+    }
+
+    #[test]
+    fn test_format_redacted_config_lists_endpoints() {
+        let mut view = make_redacted_view(None);
+        view.endpoints = vec![
+            crate::config::EndpointStatus {
+                name: "nim".to_string(),
+                base_url: "https://integrate.api.nvidia.com/v1".to_string(),
+                kind: "custom".to_string(),
+                api_key_configured: true,
+                masked_key: Some("nvap...cret".to_string()),
+            },
+            crate::config::EndpointStatus {
+                name: "ollama".to_string(),
+                base_url: "http://127.0.0.1:11434".to_string(),
+                kind: "local".to_string(),
+                api_key_configured: false,
+                masked_key: None,
+            },
+        ];
+        view.default_endpoint = Some("nim".to_string());
+
+        let output = format_redacted_config(&view);
+        assert!(output.contains("Endpoints:"), "{output}");
+        assert!(
+            output.contains("nim [custom] https://integrate.api.nvidia.com/v1"),
+            "{output}"
+        );
+        assert!(output.contains("nvap...cret"), "{output}");
+        assert!(output.contains("★"), "{output}");
+        assert!(
+            output.contains("ollama [local] http://127.0.0.1:11434 key: —"),
+            "{output}"
+        );
     }
 
     #[test]

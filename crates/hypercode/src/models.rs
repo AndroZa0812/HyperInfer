@@ -82,11 +82,17 @@ pub async fn discover_models_from_config(
             .api_key
             .clone()
             .unwrap_or_else(|| format!("endpoint:{}", endpoint.name));
-        match discover_endpoint_models(
+        let headers: Vec<(String, String)> = endpoint
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        match discover_endpoint_models_with_headers(
             &endpoint.base_url,
             Some(&api_key),
             &endpoint.name,
             std::time::Duration::from_secs(5),
+            &headers,
         )
         .await
         {
@@ -108,6 +114,18 @@ pub async fn discover_endpoint_models(
     label: &str,
     timeout: std::time::Duration,
 ) -> Result<Vec<DiscoveredModel>, String> {
+    discover_endpoint_models_with_headers(url, api_key, label, timeout, &[]).await
+}
+
+/// [`discover_endpoint_models`] with extra request headers (e.g. a preset's
+/// `x-opencode-session`) attached to the models request.
+pub async fn discover_endpoint_models_with_headers(
+    url: &str,
+    api_key: Option<&str>,
+    label: &str,
+    timeout: std::time::Duration,
+    extra_headers: &[(String, String)],
+) -> Result<Vec<DiscoveredModel>, String> {
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .build()
@@ -116,6 +134,10 @@ pub async fn discover_endpoint_models(
     let base = crate::config::normalize_endpoint_url(url);
     let endpoint = format!("{}/v1/models", base);
     let mut request = client.get(&endpoint);
+    // Extras first so they can never clobber Authorization.
+    for (name, value) in extra_headers {
+        request = request.header(name, value);
+    }
 
     if let Some(key) = api_key {
         request = request.bearer_auth(key);
@@ -400,8 +422,19 @@ pub async fn discover_models_detailed(
             .api_key
             .clone()
             .unwrap_or_else(|| format!("endpoint:{}", endpoint.name));
-        match discover_endpoint_models(&endpoint.base_url, Some(&api_key), &endpoint.name, timeout)
-            .await
+        let headers: Vec<(String, String)> = endpoint
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        match discover_endpoint_models_with_headers(
+            &endpoint.base_url,
+            Some(&api_key),
+            &endpoint.name,
+            timeout,
+            &headers,
+        )
+        .await
         {
             Ok(models) => {
                 for m in models {

@@ -96,9 +96,18 @@ fn format_list(cfg: &PersistedConfig) -> String {
     out
 }
 
-async fn probe_endpoint(url: &str, key: Option<&str>, name: &str) -> Result<usize, String> {
+async fn probe_endpoint(
+    url: &str,
+    key: Option<&str>,
+    name: &str,
+    headers: &std::collections::HashMap<String, String>,
+) -> Result<usize, String> {
     let timeout = std::time::Duration::from_secs(5);
-    crate::models::discover_endpoint_models(url, key, name, timeout)
+    let extra: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    crate::models::discover_endpoint_models_with_headers(url, key, name, timeout, &extra)
         .await
         .map(|models| models.len())
 }
@@ -242,13 +251,24 @@ pub async fn run_providers_command_with_store(
             if no_probe {
                 return Ok(out);
             }
-            let stored_key = cfg
+            let stored = cfg
                 .settings
                 .endpoints
                 .iter()
                 .find(|e| e.name.eq_ignore_ascii_case(&endpoint_name))
-                .and_then(|e| e.api_key.clone());
-            match probe_endpoint(&base_url, stored_key.as_deref(), &endpoint_name).await {
+                .cloned();
+            let (stored_key, stored_headers) = match &stored {
+                Some(ep) => (ep.api_key.clone(), ep.headers.clone().unwrap_or_default()),
+                None => (None, std::collections::HashMap::new()),
+            };
+            match probe_endpoint(
+                &base_url,
+                stored_key.as_deref(),
+                &endpoint_name,
+                &stored_headers,
+            )
+            .await
+            {
                 Ok(count) => out.push_str(&format!("Probe: {count} models reachable.\n")),
                 Err(e) => out.push_str(&format!("Saved, but probe failed: {e}\n")),
             }
@@ -589,6 +609,54 @@ mod tests {
         let ollama = &cfg.settings.endpoints[0];
         assert_eq!(ollama.base_url, "http://127.0.0.1:10");
         assert_eq!(ollama.api_key.as_deref(), Some("treasured-key"));
+    }
+
+    #[tokio::test]
+    async fn test_add_cloud_preset_writes_credential_not_endpoint() {
+        let (_tmp, store) = temp_store();
+
+        // Keyless cloud add fails with guidance.
+        let err = run_providers_command_with_store(
+            &store,
+            ProvidersCommand::Add {
+                preset: Some("openai".to_string()),
+                name: None,
+                url: None,
+                key: None,
+                no_probe: true,
+            },
+        )
+        .await
+        .expect_err("cloud preset requires a key");
+        assert!(err.contains("requires an API key"), "{err}");
+
+        let out = run_providers_command_with_store(
+            &store,
+            ProvidersCommand::Add {
+                preset: Some("openai".to_string()),
+                name: None,
+                url: None,
+                key: Some("sk-cloud-secret".to_string()),
+                no_probe: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("stored in credentials"), "{out}");
+        assert!(
+            !out.contains("sk-cloud-secret"),
+            "raw key must not be printed: {out}"
+        );
+
+        let cfg = store.load().unwrap();
+        assert_eq!(
+            cfg.credentials.openai_api_key.as_deref(),
+            Some("sk-cloud-secret")
+        );
+        assert!(
+            cfg.settings.endpoints.is_empty(),
+            "cloud keys must not create endpoint records"
+        );
     }
 
     #[tokio::test]
