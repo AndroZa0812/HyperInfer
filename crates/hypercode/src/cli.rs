@@ -583,6 +583,7 @@ REPL COMMANDS:
     /model editor <name>         Set the editor model
     /model compaction <name>     Set the compaction model
     /config list|set|unset|path  Manage configuration
+    /providers                  List connected providers and presets
     /reset                       Clear conversation history (keeps system prompt)
     /help                        Show available REPL slash commands
     /quit, /exit                 Exit HyperCode"
