@@ -22,6 +22,27 @@ description: What this skill does
 ```
 Followed by markdown body with instructions. Load via `load_skill("my-skill")`.
 
+Skills can also live at the user level (`~/.hypercode/skills/<name>.md`),
+applying across all projects. Resolution order for duplicate names:
+project `.hypercode/skills/` > user `~/.hypercode/skills/` > built-in.
+
+## Built-in skills
+The binary bundles ready-to-use skills (always available, overridable by a
+same-named project or user file):
+- `hypercode-setup` — configure providers, local LLMs/gateway,
+  instructions, hooks, gates, worktrees, and the WebUI
+- `migrate-from-claude-code` — migrate CLAUDE.md, .claude/skills/,
+  .claude/commands/, .mcp.json, and hooks
+- `migrate-from-cursor` — migrate .cursorrules, .cursor/rules/*.mdc,
+  and .cursor/mcp.json
+- `migrate-from-agy-codex` — migrate Antigravity, Codex, and
+  Windsurf/OpenCode configs
+- `create-hypercode-skill` — author custom skills, workflows, hooks,
+  and gates
+
+Run `/skills` to list every available skill (with its source) or
+`/skills <name>` to load one; Tab completes skill names.
+
 ## .hypercode/agents/<name>.md
 Custom agent profiles with YAML frontmatter:
 ```yaml
