@@ -49,6 +49,14 @@ pub struct HyperCodeSettings {
     pub local_url: String,
     pub gateway_url: String,
     pub custom_base_url: Option<String>,
+    /// Named OpenAI-compatible endpoints — the provider-based store that
+    /// supersedes the single-URL legacy slots above (kept only so old
+    /// files load and can migrate losslessly).
+    #[serde(default)]
+    pub endpoints: Vec<EndpointConfig>,
+    /// The endpoint bare model ids route to (`providers use <name>`).
+    #[serde(default)]
+    pub default_endpoint: Option<String>,
 }
 
 /// API keys and secrets.
@@ -69,6 +77,114 @@ pub struct HyperCodeCredentials {
 pub struct PersistedConfig {
     pub settings: HyperCodeSettings,
     pub credentials: HyperCodeCredentials,
+}
+
+/// One named OpenAI-compatible endpoint (a provider record). The unit of
+/// `hypercode providers add` — upserted by name, never silently replaced.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct EndpointConfig {
+    pub name: String,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// Coarse category: `local` | `gateway` | `custom`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Extra request headers (e.g. an `x-opencode-session` for OpenCode Go).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<std::collections::HashMap<String, String>>,
+}
+
+/// Endpoint names that would hijack a built-in cloud provider's
+/// `api_keys`/registry slot — forbidden.
+pub const RESERVED_ENDPOINT_NAMES: &[&str] =
+    &["openai", "anthropic", "gemini", "antigravity", "other"];
+
+/// Validate an endpoint name: non-blank, slash-free, whitespace-free, and
+/// not a reserved built-in provider name (case-insensitive).
+pub fn validate_endpoint_name(name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("endpoint name must not be empty".to_string());
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(format!(
+            "endpoint name must not contain '/' or '\\\\': {name:?}"
+        ));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "endpoint name must not contain whitespace: {name:?}"
+        ));
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if RESERVED_ENDPOINT_NAMES.contains(&lowered.as_str()) {
+        return Err(format!(
+            "'{trimmed}' is reserved for a built-in provider; pick another name"
+        ));
+    }
+    Ok(())
+}
+
+/// Upsert an endpoint by name with **field-merge** semantics: an existing
+/// entry keeps any field the incoming record leaves unset (`api_key`,
+/// `kind`, `headers`), so a re-add can never silently drop a stored key.
+/// `base_url` is required on every record (it is always known: preset
+/// default or `--url`). New names are validated first. Insertion order is
+/// preserved.
+pub fn upsert_endpoint(cfg: &mut PersistedConfig, incoming: EndpointConfig) -> Result<(), String> {
+    let name = incoming.name.trim().to_string();
+    if name.is_empty() {
+        return Err("endpoint name must not be empty".to_string());
+    }
+    let lowered = name.to_ascii_lowercase();
+    if let Some(existing) = cfg
+        .settings
+        .endpoints
+        .iter_mut()
+        .find(|e| e.name.to_ascii_lowercase() == lowered)
+    {
+        existing.base_url = incoming.base_url;
+        if incoming.api_key.is_some() {
+            existing.api_key = incoming.api_key;
+        }
+        if incoming.kind.is_some() {
+            existing.kind = incoming.kind;
+        }
+        if incoming.headers.is_some() {
+            existing.headers = incoming.headers;
+        }
+        return Ok(());
+    }
+    validate_endpoint_name(&name)?;
+    let mut record = incoming;
+    record.name = name;
+    cfg.settings.endpoints.push(record);
+    Ok(())
+}
+
+/// Remove an endpoint by name (case-insensitive). Returns whether it
+/// existed. If it was the configured default, the default is cleared so a
+/// stale setting can never point at a removed provider.
+pub fn remove_endpoint(cfg: &mut PersistedConfig, name: &str) -> Result<bool, String> {
+    let lowered = name.trim().to_ascii_lowercase();
+    let before = cfg.settings.endpoints.len();
+    cfg.settings
+        .endpoints
+        .retain(|e| e.name.to_ascii_lowercase() != lowered);
+    let removed = cfg.settings.endpoints.len() < before;
+    if removed {
+        let is_default = cfg
+            .settings
+            .default_endpoint
+            .as_deref()
+            .map(|d| d.trim().to_ascii_lowercase())
+            .is_some_and(|d| d == lowered);
+        if is_default {
+            cfg.settings.default_endpoint = None;
+        }
+    }
+    Ok(removed)
 }
 
 /// Status of a single provider's secret configuration.
@@ -1024,5 +1140,96 @@ mod tests {
         assert_eq!(model, "first-model");
         // Client should be built successfully
         let _ = client;
+    }
+
+    fn endpoint(name: &str, base_url: &str) -> EndpointConfig {
+        EndpointConfig {
+            name: name.to_string(),
+            base_url: base_url.to_string(),
+            api_key: None,
+            kind: None,
+            headers: None,
+        }
+    }
+
+    #[test]
+    fn test_validate_endpoint_name() {
+        for good in ["ollama", "nim", "opencode-go", "local", "gateway"] {
+            assert!(validate_endpoint_name(good).is_ok(), "{good} rejected");
+        }
+        for bad in [
+            "",
+            "   ",
+            "a/b",
+            "OpenAI",
+            "ANTHROPIC",
+            "Other",
+            "gem ini",
+            "back\\slash",
+        ] {
+            assert!(
+                validate_endpoint_name(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_upsert_endpoint_field_merge_keeps_unpassed_fields() {
+        let mut cfg = PersistedConfig::default();
+        let mut first = endpoint("ollama", "http://127.0.0.1:11434");
+        first.api_key = Some("secret".to_string());
+        first.kind = Some("local".to_string());
+        upsert_endpoint(&mut cfg, first).unwrap();
+
+        // Re-add with ONLY a new URL: key and kind must survive.
+        upsert_endpoint(&mut cfg, endpoint("ollama", "http://localhost:11434")).unwrap();
+
+        assert_eq!(cfg.settings.endpoints.len(), 1);
+        let ep = &cfg.settings.endpoints[0];
+        assert_eq!(ep.base_url, "http://localhost:11434");
+        assert_eq!(ep.api_key.as_deref(), Some("secret"));
+        assert_eq!(ep.kind.as_deref(), Some("local"));
+    }
+
+    #[test]
+    fn test_upsert_endpoint_validates_and_appends() {
+        let mut cfg = PersistedConfig::default();
+        assert!(upsert_endpoint(&mut cfg, endpoint("OpenAI", "https://x")).is_err());
+        assert!(
+            cfg.settings.endpoints.is_empty(),
+            "rejected name must not append"
+        );
+
+        upsert_endpoint(
+            &mut cfg,
+            endpoint("nim", "https://integrate.api.nvidia.com/v1"),
+        )
+        .unwrap();
+        assert_eq!(cfg.settings.endpoints.len(), 1);
+        assert_eq!(cfg.settings.endpoints[0].name, "nim");
+
+        // Case-insensitive match on re-add.
+        let mut second = endpoint("NIM", "https://override");
+        second.api_key = Some("nvapi-x".to_string());
+        upsert_endpoint(&mut cfg, second).unwrap();
+        assert_eq!(cfg.settings.endpoints.len(), 1, "case-insensitive upsert");
+        assert_eq!(cfg.settings.endpoints[0].base_url, "https://override");
+    }
+
+    #[test]
+    fn test_remove_endpoint_clears_default() {
+        let mut cfg = PersistedConfig::default();
+        upsert_endpoint(&mut cfg, endpoint("ollama", "http://127.0.0.1:11434")).unwrap();
+        cfg.settings.default_endpoint = Some("ollama".to_string());
+
+        assert!(remove_endpoint(&mut cfg, "OLLAMA").unwrap());
+        assert!(cfg.settings.endpoints.is_empty());
+        assert_eq!(
+            cfg.settings.default_endpoint, None,
+            "removing the default endpoint must clear the default setting"
+        );
+
+        assert!(!remove_endpoint(&mut cfg, "ollama").unwrap());
     }
 }
