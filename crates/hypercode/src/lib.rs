@@ -55,6 +55,7 @@ pub mod output_filter;
 pub mod sandbox;
 pub mod tool;
 pub mod tools;
+pub mod updater;
 pub mod worktree;
 pub use worktree::{WorktreeError, WorktreeInfo, WorktreeManager, WorktreeStatus};
 pub mod tui;
