@@ -38,6 +38,8 @@ pub struct CompletionContext {
     pub workspace_root: Option<PathBuf>,
     pub models: Vec<String>,
     pub mcp_servers: Vec<String>,
+    /// Skill names available to `/skills <name>` and `/docs <name>`.
+    pub skills: Vec<String>,
     pub max_results: usize,
 }
 

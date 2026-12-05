@@ -505,6 +505,7 @@ REPL COMMANDS:
     /model compaction <name>     Set the compaction model
     /config list|set|unset|path  Manage configuration
     /reset                       Clear conversation history (keeps system prompt)
+    /skills [name]               List available skills or load one
     /help                        Show available REPL slash commands
     /quit, /exit                 Exit HyperCode"
     }
@@ -1454,6 +1455,10 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             workspace_root: Some(ws_context.workspace_root.clone()),
             models: vec![model.clone()],
             mcp_servers: Vec::new(),
+            skills: crate::conventions::list_skills(&ws_context.workspace_root)
+                .into_iter()
+                .map(|l| l.skill.name)
+                .collect(),
             max_results: 20,
         });
 

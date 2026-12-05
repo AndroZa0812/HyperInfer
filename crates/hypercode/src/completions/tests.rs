@@ -8,8 +8,31 @@ fn ctx() -> CompletionContext {
         workspace_root: None,
         models: vec!["gpt-4".into(), "claude-3".into()],
         mcp_servers: vec!["fs".into(), "web".into()],
+        skills: Vec::new(),
         max_results: 0,
     }
+}
+
+#[test]
+fn skills_and_docs_complete_skill_names() {
+    let mut c = ctx();
+    c.skills = vec![
+        "hypercode-setup".into(),
+        "migrate-from-cursor".into(),
+        "create-hypercode-skill".into(),
+    ];
+
+    let skills_cands = complete("/skills mi", "/skills mi".chars().count(), &c);
+    assert!(
+        skills_cands
+            .iter()
+            .any(|x| x.label == "migrate-from-cursor"),
+        "got: {:?}",
+        skills_cands
+    );
+
+    let docs_cands = complete("/docs migrate", "/docs migrate".chars().count(), &c);
+    assert!(docs_cands.iter().any(|x| x.label == "migrate-from-cursor"));
 }
 
 #[test]

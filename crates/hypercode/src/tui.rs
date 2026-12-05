@@ -422,6 +422,7 @@ impl TuiViewport {
                 workspace_root: None,
                 models: Vec::new(),
                 mcp_servers: Vec::new(),
+                skills: Vec::new(),
                 max_results: 20,
             },
             completion_candidates: Vec::new(),
@@ -669,6 +670,11 @@ impl TuiViewport {
     /// Set the available models for completion
     pub fn set_completion_models(&mut self, models: Vec<String>) {
         self.completion_context.models = models;
+    }
+
+    /// Set the available skill names for `/skills` / `/docs` completion
+    pub fn set_completion_skills(&mut self, skills: Vec<String>) {
+        self.completion_context.skills = skills;
     }
 
     /// Clear all completion candidates
@@ -1891,6 +1897,20 @@ mod tests {
     }
 
     #[test]
+    fn test_tui_skills_completion_tab() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_completion_skills(vec!["hypercode-setup".into(), "migrate-from-cursor".into()]);
+        vp.input_buffer = "/skills migrate".to_string();
+        vp.cursor_chars = vp.input_buffer.chars().count();
+        vp.refresh_completions();
+        assert!(!vp.completion_candidates.is_empty());
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(action, EditorAction::Redraw));
+        assert_eq!(vp.input_buffer, "/skills migrate-from-cursor");
+    }
+
+    #[test]
     fn test_tui_at_path_completion_midline_tab() {
         let tmp = tempfile::tempdir().unwrap();
         let src_dir = tmp.path().join("src");
@@ -1902,6 +1922,7 @@ mod tests {
             workspace_root: Some(tmp.path().to_path_buf()),
             models: Vec::new(),
             mcp_servers: Vec::new(),
+            skills: Vec::new(),
             max_results: 20,
         });
 
