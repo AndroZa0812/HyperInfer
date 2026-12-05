@@ -32,6 +32,32 @@ Built in Rust for performance and safety, with Python bindings for ML workflows.
 
 ## 🚀 Quick Start
 
+### HyperCode (CLI)
+
+One-line install — Linux and macOS (detects OS/arch, verifies SHA-256, installs to `~/.hypercode/bin`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AndroZa0812/HyperInfer/main/scripts/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/AndroZa0812/HyperInfer/main/scripts/install.ps1 | iex
+```
+
+Or with cargo (prebuilt binaries, no compile):
+
+```bash
+cargo install cargo-binstall
+cargo binstall hypercode
+```
+
+Prebuilt binaries for Linux (x86_64/aarch64), macOS (x86_64/aarch64), and
+Windows (x86_64) — including the embedded WebUI — are attached to every
+[GitHub release](https://github.com/AndroZa0812/HyperInfer/releases) with
+`SHA256SUMS`. Keep it current with `hypercode update`.
+
 ### Rust (Client Library)
 
 ```bash
