@@ -74,8 +74,9 @@ pub fn render_banner(title: &str, width: u16) -> String {
     let middle = format!("│{}│", display_title);
     let bottom = format!("╰{}╯", "─".repeat(inner as usize));
 
+    // Default theme follows the HyperCode logo (purple + yellow).
     format!(
-        "\x1b[1;36m{}\x1b[0m\n\x1b[1;36m{}\x1b[0m\n\x1b[1;36m{}\x1b[0m",
+        "\x1b[1;35m{}\x1b[0m\n\x1b[1;35m{}\x1b[0m\n\x1b[1;35m{}\x1b[0m",
         top, middle, bottom
     )
 }
@@ -416,7 +417,7 @@ impl TuiViewport {
             title: title.into(),
             transcript: Vec::new(),
             status_bar: String::new(),
-            prompt_label: "hypercode> ".to_string(),
+            prompt_label: "> ".to_string(),
             input_buffer: String::new(),
             cursor_chars: 0,
             popup_items: Vec::new(),
@@ -1062,10 +1063,20 @@ impl TuiViewport {
         out.push_str(&separator_line(self.size.cols as usize));
         out.push('\n');
 
+        // Prompt input line, with the `>` marker in theme yellow.
         let prompt_lines = self.prompt_lines();
         for (i, line) in prompt_lines.iter().enumerate() {
             if i > 0 {
                 out.push('\n');
+            }
+            if i == 0 {
+                if let Some(rest) = line.strip_prefix(self.prompt_label.as_str()) {
+                    out.push_str("\x1b[1;33m");
+                    out.push_str(&self.prompt_label);
+                    out.push_str("\x1b[0m");
+                    out.push_str(rest);
+                    continue;
+                }
             }
             out.push_str(line);
         }
@@ -1464,6 +1475,48 @@ mod tests {
     }
 
     #[test]
+    fn test_prompt_is_yellow_chevron() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        assert_eq!(vp.prompt_label, "> ");
+
+        let frame = vp.render_frame();
+        assert!(
+            !frame.contains("hypercode> "),
+            "the prompt marker must be just `>`, not the app name"
+        );
+        assert!(
+            frame.contains("\x1b[1;33m> \x1b[0m"),
+            "the `>` marker must be yellow: {:?}",
+            frame
+        );
+
+        // Typed input renders after the colored marker, uncolored.
+        vp.input_buffer = "hello".to_string();
+        let frame2 = vp.render_frame();
+        assert!(
+            frame2.lines().any(|l| l == "\x1b[1;33m> \x1b[0mhello"),
+            "expected colored marker followed by plain input, got:\n{}",
+            frame2
+        );
+    }
+
+    #[test]
+    fn test_banner_uses_logo_theme() {
+        // Default theme follows the HyperCode logo: purple + yellow.
+        let banner = render_banner("HyperCode", 80);
+        assert!(
+            banner.contains("\x1b[1;35m"),
+            "banner must be purple (logo theme): {:?}",
+            banner
+        );
+        assert!(
+            !banner.contains("\x1b[1;36m"),
+            "banner must not stay cyan: {:?}",
+            banner
+        );
+    }
+
+    #[test]
     fn test_separators_distinguish_zones() {
         let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
         vp.push_transcript("history line");
@@ -1489,7 +1542,7 @@ mod tests {
             .expect("transcript");
         let prompt_idx = lines
             .iter()
-            .position(|l| l.contains("hypercode> "))
+            .position(|l| l.starts_with("> "))
             .expect("prompt");
         let status_idx = lines
             .iter()
@@ -1539,7 +1592,7 @@ mod tests {
         let lines: Vec<String> = frame.lines().map(strip_ansi).collect();
         let prompt_idx = lines
             .iter()
-            .position(|l| l.contains("hypercode> "))
+            .position(|l| l.starts_with("> "))
             .expect("prompt rendered");
         let status_idx = lines
             .iter()
@@ -1568,7 +1621,7 @@ mod tests {
         let lines: Vec<String> = frame.lines().map(strip_ansi).collect();
         let prompt_idx = lines
             .iter()
-            .position(|l| l.contains("hypercode> "))
+            .position(|l| l.starts_with("> "))
             .expect("prompt line rendered");
         // The banner also uses `╭─`; the panel border is the one carrying
         // the scroll counter.
@@ -1603,7 +1656,7 @@ mod tests {
             .expect("panel rendered");
         let prompt_idx = lines
             .iter()
-            .position(|l| l.contains("hypercode> "))
+            .position(|l| l.starts_with("> "))
             .expect("prompt rendered");
         assert!(
             (crow as usize) < border_idx,
@@ -1713,12 +1766,12 @@ mod tests {
         vp.cursor_chars = 3;
 
         let (row, col) = vp.cursor_row_col();
-        // prompt_label is "hypercode> " = 11 chars, cursor at 3 into input
-        assert_eq!(col, 14);
+        // prompt_label is "> " = 2 columns, cursor at 3 into input
+        assert_eq!(col, 5);
         assert_eq!(row, 0);
 
         let (_trow, tcol) = vp.terminal_cursor_position();
-        assert_eq!(tcol, 14);
+        assert_eq!(tcol, 5);
 
         // Wrapped prompt wider than cols
         vp.size = TerminalSize { cols: 20, rows: 12 };
@@ -1800,11 +1853,11 @@ mod tests {
         let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
         vp.input_buffer = "héllo 🚀 世界".to_string();
         // cursor_chars = 9 means after "héllo 🚀 世" (9 codepoints)
-        // Display width: "hypercode> " (11) + "héllo " (6) + "🚀" (2) + " " (1) + "世" (2) = 22
+        // Display width: "> " (2) + "héllo " (6) + "🚀" (2) + " " (1) + "世" (2) = 13
         vp.cursor_chars = 9;
         let (row, col) = vp.cursor_row_col();
         assert_eq!(row, 0);
-        assert_eq!(col, 22);
+        assert_eq!(col, 13);
     }
 
     #[test]

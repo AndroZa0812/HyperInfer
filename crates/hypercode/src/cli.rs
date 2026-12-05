@@ -1654,7 +1654,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    viewport.push_transcript(format!("hypercode> {}", trimmed));
+                    viewport.push_transcript(format!("> {}", trimmed));
                     if !process_repl_input(
                         &mut agent,
                         &event_sink,
