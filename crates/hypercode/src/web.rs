@@ -3146,9 +3146,15 @@ async fn send_message_handler(
                         std::env::var(k).ok()
                     })
                 {
-                    if let Some(url) = &eff.gateway_url {
-                        if let Some(api_key) = &eff.credentials.gateway_api_key {
-                            if let Ok(client) = GatewayClient::new(url, Some(api_key.clone())) {
+                    if let Some(gateway) = eff
+                        .endpoints
+                        .iter()
+                        .find(|e| e.name.eq_ignore_ascii_case("gateway"))
+                    {
+                        if let Some(api_key) = &gateway.api_key {
+                            if let Ok(client) =
+                                GatewayClient::new(&gateway.base_url, Some(api_key.clone()))
+                            {
                                 let mut trajectory = vec![TrajectorySyncEvent {
                                     timestamp: Utc::now(),
                                     kind: "user_prompt".to_string(),
@@ -3400,50 +3406,40 @@ async fn put_config_handler(
         }
     }
 
-    // Apply URLs with validation
-    if let Some(v) = req.local_url {
-        if v.trim().is_empty() {
-            cfg.settings.local_url = String::new();
-        } else {
-            match validate_endpoint_url(&v) {
-                Ok(url) => cfg.settings.local_url = url,
-                Err(e) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({ "error": format!("Invalid local_url: {}", e) })),
-                    );
-                }
-            }
-        }
-    }
-    if let Some(v) = req.gateway_url {
-        if v.trim().is_empty() {
-            cfg.settings.gateway_url = String::new();
-        } else {
-            match validate_endpoint_url(&v) {
-                Ok(url) => cfg.settings.gateway_url = url,
-                Err(e) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({ "error": format!("Invalid gateway_url: {}", e) })),
-                    );
-                }
-            }
-        }
-    }
-    if let Some(v) = req.custom_base_url {
-        if v.trim().is_empty() {
-            cfg.settings.custom_base_url = None;
-        } else {
-            match validate_endpoint_url(&v) {
-                Ok(url) => cfg.settings.custom_base_url = Some(url),
-                Err(e) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(
-                            serde_json::json!({ "error": format!("Invalid custom_base_url: {}", e) }),
-                        ),
-                    );
+    // Apply URLs with validation — legacy field names are translated into
+    // endpoint upserts on the correspondingly-named records (empty value
+    // removes the endpoint, matching `config unset` semantics).
+    let slot_urls: [(Option<String>, &str, &str); 3] = [
+        (req.local_url, "local", "local"),
+        (req.gateway_url, "gateway", "gateway"),
+        (req.custom_base_url, "custom", "custom"),
+    ];
+    for (value, name, kind) in slot_urls {
+        if let Some(v) = value {
+            if v.trim().is_empty() {
+                let _ = crate::config::remove_endpoint(&mut cfg, name);
+            } else {
+                match validate_endpoint_url(&v) {
+                    Ok(url) => {
+                        let _ = crate::config::upsert_endpoint(
+                            &mut cfg,
+                            crate::config::EndpointConfig {
+                                name: name.to_string(),
+                                base_url: url,
+                                api_key: None,
+                                kind: Some(kind.to_string()),
+                                headers: None,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": format!("Invalid {}_url: {}", name, e)
+                            })),
+                        );
+                    }
                 }
             }
         }
@@ -3463,13 +3459,13 @@ async fn put_config_handler(
         cfg.credentials.antigravity_api_key = if v.trim().is_empty() { None } else { Some(v) };
     }
     if let Some(v) = req.local_api_key {
-        cfg.credentials.local_api_key = if v.trim().is_empty() { None } else { Some(v) };
+        apply_slot_key(&mut cfg, "local", &v);
     }
     if let Some(v) = req.gateway_api_key {
-        cfg.credentials.gateway_api_key = if v.trim().is_empty() { None } else { Some(v) };
+        apply_slot_key(&mut cfg, "gateway", &v);
     }
     if let Some(v) = req.custom_api_key {
-        cfg.credentials.custom_api_key = if v.trim().is_empty() { None } else { Some(v) };
+        apply_slot_key(&mut cfg, "custom", &v);
     }
 
     // Save
@@ -3498,6 +3494,41 @@ async fn put_config_handler(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e })),
         ),
+    }
+}
+
+/// Attach (or clear) a legacy slot's API key on its named endpoint record.
+/// Empty value clears the field; a missing endpoint is created lazily is
+/// NOT allowed here — the URL must be set first (matching `config set`).
+fn apply_slot_key(cfg: &mut crate::config::PersistedConfig, name: &str, value: &str) {
+    if value.trim().is_empty() {
+        if let Some(ep) = cfg
+            .settings
+            .endpoints
+            .iter_mut()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+        {
+            ep.api_key = None;
+        }
+    } else {
+        let existing_url = cfg
+            .settings
+            .endpoints
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+            .map(|e| e.base_url.clone());
+        if let Some(base_url) = existing_url {
+            let _ = crate::config::upsert_endpoint(
+                cfg,
+                crate::config::EndpointConfig {
+                    name: name.to_string(),
+                    base_url,
+                    api_key: Some(value.trim().to_string()),
+                    kind: None,
+                    headers: None,
+                },
+            );
+        }
     }
 }
 
@@ -3533,9 +3564,13 @@ async fn gateway_status_handler(
         }
     };
 
-    match &eff.gateway_url {
+    match eff
+        .endpoints
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case("gateway"))
+    {
         None => (StatusCode::OK, Json(unconfigured_gateway_status())),
-        Some(url) => match GatewayClient::new(url, eff.credentials.gateway_api_key.clone()) {
+        Some(gateway) => match GatewayClient::new(&gateway.base_url, gateway.api_key.clone()) {
             Ok(client) => (StatusCode::OK, Json(client.probe().await)),
             Err(e) => {
                 let status = error_gateway_status(e);

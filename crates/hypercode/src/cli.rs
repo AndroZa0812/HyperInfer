@@ -1574,6 +1574,7 @@ mod tests {
             local_url: "http://localhost:8080".to_string(),
             gateway_url: "https://gateway.example.com".to_string(),
             custom_base_url: None,
+            endpoints: Vec::new(),
             providers: RedactedProviders {
                 openai: ProviderSecretStatus {
                     configured: true,

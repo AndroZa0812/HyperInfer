@@ -212,6 +212,16 @@ pub struct RedactedProviders {
     pub custom: ProviderSecretStatus,
 }
 
+/// Status of one named endpoint (safe for display).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EndpointStatus {
+    pub name: String,
+    pub base_url: String,
+    pub kind: String,
+    pub api_key_configured: bool,
+    pub masked_key: Option<String>,
+}
+
 /// Redacted view of the full configuration (safe for display).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RedactedConfigView {
@@ -222,6 +232,8 @@ pub struct RedactedConfigView {
     pub local_url: String,
     pub gateway_url: String,
     pub custom_base_url: Option<String>,
+    /// Named endpoints — the provider-based store (masked keys only).
+    pub endpoints: Vec<EndpointStatus>,
     pub providers: RedactedProviders,
 }
 
@@ -735,12 +747,50 @@ impl ConfigStore {
             non_empty_env("HYPERCODE_COMPACTION_MODEL").or(cfg.settings.compaction_model.clone());
         let approval_mode = non_empty_env("HYPERCODE_APPROVAL_MODE")
             .unwrap_or_else(|| cfg.settings.approval_mode.clone());
-        let local_url =
-            non_empty_env("HYPERCODE_LOCAL_URL").unwrap_or_else(|| cfg.settings.local_url.clone());
-        let gateway_url = non_empty_env("HYPERCODE_GATEWAY_URL")
+
+        // Named endpoints drive the local/gateway/custom slot views (the
+        // provider-based store); env overrides win as before.
+        let endpoint_view = |name: &str, env_url: Option<String>| -> Option<String> {
+            env_url.or_else(|| {
+                cfg.settings
+                    .endpoints
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(name))
+                    .map(|e| e.base_url.trim().to_string())
+                    .filter(|u| !u.is_empty())
+            })
+        };
+        let local_url = endpoint_view("local", non_empty_env("HYPERCODE_LOCAL_URL"))
+            .unwrap_or_else(|| cfg.settings.local_url.clone());
+        let gateway_url = endpoint_view("gateway", non_empty_env("HYPERCODE_GATEWAY_URL"))
             .unwrap_or_else(|| cfg.settings.gateway_url.clone());
-        let custom_base_url =
-            non_empty_env("HYPERCODE_CUSTOM_BASE_URL").or(cfg.settings.custom_base_url.clone());
+        let custom_base_url = endpoint_view("custom", non_empty_env("HYPERCODE_CUSTOM_BASE_URL"))
+            .or(cfg.settings.custom_base_url.clone());
+
+        // Legacy slot key statuses: env > legacy credential field > the
+        // endpoint record (where migrated keys live).
+        let slot_key = |name: &str| -> Option<String> {
+            cfg.settings
+                .endpoints
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(name))
+                .and_then(|e| e.api_key.clone())
+        };
+        let local_file_key = cfg
+            .credentials
+            .local_api_key
+            .clone()
+            .or_else(|| slot_key("local"));
+        let gateway_file_key = cfg
+            .credentials
+            .gateway_api_key
+            .clone()
+            .or_else(|| slot_key("gateway"));
+        let custom_file_key = cfg
+            .credentials
+            .custom_api_key
+            .clone()
+            .or_else(|| slot_key("custom"));
 
         // Build provider status
         let providers = RedactedProviders {
@@ -766,20 +816,42 @@ impl ConfigStore {
             ),
             local: self.provider_status(
                 "local",
-                &cfg.credentials.local_api_key,
+                &local_file_key,
                 non_empty_env("HYPERCODE_LOCAL_API_KEY"),
             ),
             gateway: self.provider_status(
                 "gateway",
-                &cfg.credentials.gateway_api_key,
+                &gateway_file_key,
                 non_empty_env("HYPERCODE_GATEWAY_API_KEY"),
             ),
             custom: self.provider_status(
                 "custom",
-                &cfg.credentials.custom_api_key,
+                &custom_file_key,
                 non_empty_env("HYPERCODE_CUSTOM_API_KEY"),
             ),
         };
+
+        // Named-endpoint status list (masked keys only).
+        let endpoints: Vec<EndpointStatus> = cfg
+            .settings
+            .endpoints
+            .iter()
+            .map(|ep| EndpointStatus {
+                name: ep.name.clone(),
+                base_url: ep.base_url.clone(),
+                kind: ep.kind.clone().unwrap_or_else(|| "custom".to_string()),
+                api_key_configured: ep
+                    .api_key
+                    .as_deref()
+                    .map(|k| !k.trim().is_empty())
+                    .unwrap_or(false),
+                masked_key: ep
+                    .api_key
+                    .as_deref()
+                    .filter(|k| !k.trim().is_empty())
+                    .map(mask_secret),
+            })
+            .collect();
 
         Ok(RedactedConfigView {
             default_model,
@@ -789,6 +861,7 @@ impl ConfigStore {
             local_url,
             gateway_url,
             custom_base_url,
+            endpoints,
             providers,
         })
     }
@@ -861,16 +934,57 @@ pub struct CliConfigOverrides {
     pub local_url: Option<String>,
 }
 
+/// One resolved OpenAI-compatible endpoint for the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveEndpoint {
+    pub name: String,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    /// Coarse category: `local` | `gateway` | `custom`.
+    pub kind: String,
+    /// Extra request headers (e.g. `x-opencode-session` for OpenCode Go).
+    pub headers: std::collections::HashMap<String, String>,
+    /// `"file"` when it comes from the persisted endpoint store, `"env"`
+    /// when an environment override created or replaced it this session.
+    pub source: &'static str,
+}
+
+/// Pick the endpoint bare model ids route to: an explicit
+/// `default_endpoint` (case-insensitive) beats the kind priority
+/// `local → gateway → custom` (insertion order within a kind).
+pub fn pick_default_endpoint<'a>(
+    endpoints: &'a [EffectiveEndpoint],
+    explicit: Option<&str>,
+) -> Option<&'a EffectiveEndpoint> {
+    if let Some(name) = explicit.map(str::trim).filter(|n| !n.is_empty()) {
+        let lowered = name.to_ascii_lowercase();
+        if let Some(found) = endpoints
+            .iter()
+            .find(|e| e.name.to_ascii_lowercase() == lowered)
+        {
+            return Some(found);
+        }
+    }
+    endpoints
+        .iter()
+        .find(|e| e.kind == "local")
+        .or_else(|| endpoints.iter().find(|e| e.kind == "gateway"))
+        .or_else(|| endpoints.first())
+}
+
 /// Effective runtime configuration after resolving all sources.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EffectiveRuntimeConfig {
     pub model: Option<String>,
     pub editor_model: Option<String>,
     pub compaction_model: Option<String>,
     pub approval_mode: ApprovalMode,
-    pub local_url: Option<String>,
-    pub gateway_url: Option<String>,
-    pub custom_base_url: Option<String>,
+    /// Named OpenAI-compatible endpoints — the provider-based store that
+    /// replaced the legacy `local_url`/`gateway_url`/`custom_base_url`
+    /// single-URL slots.
+    pub endpoints: Vec<EffectiveEndpoint>,
+    /// The endpoint bare model ids route to (`providers use <name>`).
+    pub default_endpoint: Option<String>,
     pub credentials: HyperCodeCredentials,
 }
 
@@ -925,20 +1039,23 @@ pub fn resolve_effective_config<F: Fn(&str) -> Option<String>>(
         })
         .unwrap_or(ApprovalMode::SmartSandbox);
 
-    // URLs: CLI > Env > Persisted. Transitional bridge of the provider-based
-    // migration: the legacy slots now live as named endpoint records, so the
-    // endpoint store is the final fallback for each slot's URL and key —
-    // every legacy consumer keeps working unchanged until Task 5 rewires
-    // them onto `endpoints` directly.
-    let endpoint_url = |name: &str| -> Option<String> {
-        persisted
-            .settings
-            .endpoints
-            .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(name))
-            .map(|e| e.base_url.trim().to_string())
-            .filter(|u| !u.is_empty())
-    };
+    // Endpoints: the persisted [[endpoints]] store, plus session overrides
+    // on the legacy slot names (CLI --local-url and the HYPERCODE_* env
+    // vars) that create or replace the correspondingly-named endpoint.
+    let mut endpoints: Vec<EffectiveEndpoint> = persisted
+        .settings
+        .endpoints
+        .iter()
+        .map(|ep| EffectiveEndpoint {
+            name: ep.name.clone(),
+            base_url: ep.base_url.trim().to_string(),
+            api_key: ep.api_key.clone(),
+            kind: ep.kind.clone().unwrap_or_else(|| "custom".to_string()),
+            headers: ep.headers.clone().unwrap_or_default(),
+            source: "file",
+        })
+        .collect();
+    // Endpoint-record key lookup for the legacy slot credentials below.
     let endpoint_key = |name: &str| -> Option<String> {
         persisted
             .settings
@@ -948,40 +1065,64 @@ pub fn resolve_effective_config<F: Fn(&str) -> Option<String>>(
             .and_then(|e| e.api_key.clone())
     };
 
-    let local_url = cli
-        .local_url
-        .clone()
-        .or_else(|| non_empty_env("HYPERCODE_LOCAL_URL"))
-        .or_else(|| {
-            if persisted.settings.local_url.is_empty() {
-                None
+    let slot_overrides: Vec<(&str, &str, Option<String>, Option<String>)> = vec![
+        (
+            "local",
+            "local",
+            cli.local_url
+                .clone()
+                .or_else(|| non_empty_env("HYPERCODE_LOCAL_URL")),
+            non_empty_env("HYPERCODE_LOCAL_API_KEY"),
+        ),
+        (
+            "gateway",
+            "gateway",
+            non_empty_env("HYPERCODE_GATEWAY_URL"),
+            non_empty_env("HYPERCODE_GATEWAY_API_KEY"),
+        ),
+        (
+            "custom",
+            "custom",
+            non_empty_env("HYPERCODE_CUSTOM_BASE_URL"),
+            non_empty_env("HYPERCODE_CUSTOM_API_KEY"),
+        ),
+    ];
+    for (name, kind, url, key) in slot_overrides {
+        if let Some(url) = url {
+            let url = validate_endpoint_url(&url)?;
+            if let Some(existing) = endpoints
+                .iter_mut()
+                .find(|e| e.name.eq_ignore_ascii_case(name))
+            {
+                existing.base_url = url;
+                existing.kind = kind.to_string();
+                existing.source = "env";
+                if let Some(key) = key.clone() {
+                    existing.api_key = Some(key);
+                }
             } else {
-                Some(persisted.settings.local_url.clone())
+                endpoints.push(EffectiveEndpoint {
+                    name: name.to_string(),
+                    base_url: url,
+                    api_key: key.clone(),
+                    kind: kind.to_string(),
+                    headers: Default::default(),
+                    source: "env",
+                });
             }
-        })
-        .or_else(|| endpoint_url("local"))
-        .map(|url| validate_endpoint_url(&url))
-        .transpose()?;
-
-    let gateway_url = non_empty_env("HYPERCODE_GATEWAY_URL")
-        .or_else(|| {
-            if persisted.settings.gateway_url.is_empty() {
-                None
-            } else {
-                Some(persisted.settings.gateway_url.clone())
+        } else if let Some(key) = key {
+            // Key-only override applies when the endpoint already exists.
+            if let Some(existing) = endpoints
+                .iter_mut()
+                .find(|e| e.name.eq_ignore_ascii_case(name))
+            {
+                existing.api_key = Some(key);
             }
-        })
-        .or_else(|| endpoint_url("gateway"))
-        .map(|url| validate_endpoint_url(&url))
-        .transpose()?;
+        }
+    }
 
-    let custom_base_url = non_empty_env("HYPERCODE_CUSTOM_BASE_URL")
-        .or(persisted.settings.custom_base_url.clone())
-        .or_else(|| endpoint_url("custom"))
-        .map(|url| validate_endpoint_url(&url))
-        .transpose()?;
-
-    // Credentials: Env > Persisted (legacy fields, then endpoint records)
+    // Credentials: Env > Persisted (legacy fields, then endpoint records —
+    // the endpoint store holds the migrated slot keys).
     let credentials = HyperCodeCredentials {
         openai_api_key: non_empty_env("OPENAI_API_KEY")
             .or(persisted.credentials.openai_api_key.clone()),
@@ -1007,9 +1148,8 @@ pub fn resolve_effective_config<F: Fn(&str) -> Option<String>>(
         editor_model,
         compaction_model,
         approval_mode,
-        local_url,
-        gateway_url,
-        custom_base_url,
+        endpoints,
+        default_endpoint: persisted.settings.default_endpoint.clone(),
         credentials,
     })
 }
@@ -1034,57 +1174,46 @@ pub async fn build_client_from_effective(
         api_keys.insert("antigravity".to_string(), key.clone());
     }
 
-    // Determine OpenAI-compatible endpoint
+    // Register every named endpoint as its own provider so model ids route
+    // per prefix (e.g. `nvidia/nemotron-3.5-…`, `local/qwen2.5-coder:latest`).
     let mut detected_model: Option<String> = None;
     let mut default_provider: Option<Provider> = None;
-    let mut endpoint_url: Option<String> = None;
-    let mut endpoint_key: Option<String> = None;
-    let mut endpoint_label: Option<String> = None;
+    let default_endpoint = pick_default_endpoint(&eff.endpoints, eff.default_endpoint.as_deref());
 
-    if let Some(url) = &eff.local_url {
-        endpoint_url = Some(url.clone());
-        endpoint_key = eff
-            .credentials
-            .local_api_key
+    for endpoint in &eff.endpoints {
+        let key = endpoint
+            .api_key
             .clone()
-            .or(Some("local".to_string()));
-        endpoint_label = Some("local".to_string());
-    } else if let Some(url) = &eff.gateway_url {
-        endpoint_url = Some(url.clone());
-        endpoint_key = eff
-            .credentials
-            .gateway_api_key
-            .clone()
-            .or(Some("gateway".to_string()));
-        endpoint_label = Some("gateway".to_string());
-    } else if let Some(url) = &eff.custom_base_url {
-        endpoint_url = Some(url.clone());
-        endpoint_key = eff
-            .credentials
-            .custom_api_key
-            .clone()
-            .or(Some("custom".to_string()));
-        endpoint_label = Some("custom".to_string());
+            .unwrap_or_else(|| format!("endpoint:{}", endpoint.name));
+        api_keys.insert(endpoint.name.clone(), key.clone());
+        // The default endpoint receives bare (unprefixed) model ids.
+        if Some(endpoint.name.as_str()) == default_endpoint.map(|d| d.name.as_str()) {
+            default_provider = Some(Provider::Custom(endpoint.name.clone()));
+        }
     }
 
-    if let Some(ref url) = endpoint_url {
-        api_keys.insert(
-            "other".to_string(),
-            endpoint_key.clone().unwrap_or_default(),
-        );
-        default_provider = Some(Provider::Other);
-
-        // Auto-discover model if not explicitly set
+    // Default-model auto-detection keeps its historical scope: probe the
+    // DEFAULT endpoint only, with the Ollama-style fallback applying only
+    // to local-kind defaults — never injected for remote gateways.
+    if let Some(default_ep) = default_endpoint {
         if eff.model.is_none() {
-            let label = endpoint_label.as_deref().unwrap_or("local");
-            let key = endpoint_key.as_deref();
             let timeout = std::time::Duration::from_secs(3);
-            match crate::models::discover_endpoint_models(url, key, label, timeout).await {
+            let key = default_ep.api_key.as_deref().map(|k| k.to_string());
+            match crate::models::discover_endpoint_models(
+                &default_ep.base_url,
+                key.as_deref(),
+                &default_ep.name,
+                timeout,
+            )
+            .await
+            {
                 Ok(models) if !models.is_empty() => {
                     detected_model = Some(models[0].id.clone());
                 }
                 _ => {
-                    detected_model = Some("qwen2.5-coder:latest".to_string());
+                    if default_ep.kind == "local" {
+                        detected_model = Some("qwen2.5-coder:latest".to_string());
+                    }
                 }
             }
         }
@@ -1111,8 +1240,8 @@ pub async fn build_client_from_effective(
     if api_keys.is_empty() {
         return Err(
             "No API keys configured. Set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, or \
-             ANTIGRAVITY_API_KEY environment variables, or use --local-url with a local model \
-             server, or run 'hypercode config set' to configure credentials."
+             ANTIGRAVITY_API_KEY environment variables, or run 'hypercode providers add' to \
+             connect a local or remote provider."
                 .to_string(),
         );
     }
@@ -1129,11 +1258,23 @@ pub async fn build_client_from_effective(
         .await
         .map_err(|e| format!("Failed to create HyperInferClient: {}", e))?;
 
-    // Register OpenAI-compatible provider if endpoint is configured
-    if let Some(url) = endpoint_url {
-        let normalized = normalize_endpoint_url(&url);
-        let provider = OpenAiProvider::with_name_and_base_url("other", &normalized)
-            .map_err(|e| format!("Failed to create OpenAI provider for {}: {}", url, e))?;
+    // Register one OpenAI-compatible provider per endpoint (carrying any
+    // preset-mandated extra headers).
+    for endpoint in &eff.endpoints {
+        let normalized = normalize_endpoint_url(&endpoint.base_url);
+        let headers: Vec<(String, String)> = endpoint
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let provider =
+            OpenAiProvider::with_name_base_url_and_headers(&endpoint.name, &normalized, headers)
+                .map_err(|e| {
+                    format!(
+                        "Failed to create OpenAI provider for {}: {}",
+                        endpoint.base_url, e
+                    )
+                })?;
         client.register_provider(provider).await;
     }
 
@@ -1361,9 +1502,15 @@ mod tests {
             editor_model: None,
             compaction_model: None,
             approval_mode: ApprovalMode::AutoApprove,
-            local_url: Some(url),
-            gateway_url: None,
-            custom_base_url: None,
+            endpoints: vec![EffectiveEndpoint {
+                name: "local".to_string(),
+                base_url: url,
+                api_key: None,
+                kind: "local".to_string(),
+                headers: Default::default(),
+                source: "file",
+            }],
+            default_endpoint: None,
             credentials: HyperCodeCredentials {
                 openai_api_key: None,
                 anthropic_api_key: None,
@@ -1665,5 +1812,386 @@ mod tests {
         store.unset_key("default_endpoint").unwrap();
         let cfg = store.load().unwrap();
         assert_eq!(cfg.settings.default_endpoint, None);
+    }
+
+    fn effective_endpoint(name: &str, base_url: &str, kind: &str) -> EffectiveEndpoint {
+        EffectiveEndpoint {
+            name: name.to_string(),
+            base_url: base_url.to_string(),
+            api_key: None,
+            kind: kind.to_string(),
+            headers: std::collections::HashMap::new(),
+            source: "file",
+        }
+    }
+
+    #[test]
+    fn test_resolve_effective_endpoints_from_store() {
+        let mut cfg = PersistedConfig::default();
+        upsert_endpoint(
+            &mut cfg,
+            EndpointConfig {
+                name: "ollama".to_string(),
+                base_url: "http://127.0.0.1:11434".to_string(),
+                api_key: None,
+                kind: Some("local".to_string()),
+                headers: None,
+            },
+        )
+        .unwrap();
+        upsert_endpoint(
+            &mut cfg,
+            EndpointConfig {
+                name: "nim".to_string(),
+                base_url: "https://integrate.api.nvidia.com/v1".to_string(),
+                api_key: Some("nvapi-test".to_string()),
+                kind: Some("custom".to_string()),
+                headers: None,
+            },
+        )
+        .unwrap();
+
+        let eff = resolve_effective_config(&cfg, &CliConfigOverrides::default(), |_| None).unwrap();
+        assert_eq!(eff.endpoints.len(), 2);
+        let ollama = eff.endpoints.iter().find(|e| e.name == "ollama").unwrap();
+        assert_eq!(ollama.base_url, "http://127.0.0.1:11434");
+        assert_eq!(ollama.kind, "local");
+        assert_eq!(ollama.source, "file");
+        let nim = eff.endpoints.iter().find(|e| e.name == "nim").unwrap();
+        assert_eq!(nim.api_key.as_deref(), Some("nvapi-test"));
+    }
+
+    #[test]
+    fn test_env_overrides_named_endpoint_for_session() {
+        let mut cfg = PersistedConfig::default();
+        upsert_endpoint(
+            &mut cfg,
+            EndpointConfig {
+                name: "local".to_string(),
+                base_url: "http://file-url:11434".to_string(),
+                api_key: None,
+                kind: Some("local".to_string()),
+                headers: None,
+            },
+        )
+        .unwrap();
+
+        let eff = resolve_effective_config(&cfg, &CliConfigOverrides::default(), |k| {
+            if k == "HYPERCODE_LOCAL_URL" {
+                Some("http://env-url:11434".to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+
+        let local = eff.endpoints.iter().find(|e| e.name == "local").unwrap();
+        assert_eq!(local.base_url, "http://env-url:11434");
+        assert_eq!(local.source, "env", "env override must be tagged");
+        assert_eq!(eff.endpoints.len(), 1, "override replaces, not duplicates");
+    }
+
+    #[test]
+    fn test_pick_default_endpoint_priority() {
+        let endpoints = vec![
+            effective_endpoint("gateway", "https://gw", "gateway"),
+            effective_endpoint("nim", "https://nim", "custom"),
+            effective_endpoint("custom", "https://c", "custom"),
+            effective_endpoint("ollama", "http://o", "local"),
+        ];
+        // Kind priority: local → gateway → custom, insertion order within.
+        let picked = pick_default_endpoint(&endpoints, None).unwrap();
+        assert_eq!(picked.name, "ollama");
+
+        // Explicit default beats priority.
+        let picked = pick_default_endpoint(&endpoints, Some("nim")).unwrap();
+        assert_eq!(picked.name, "nim");
+
+        // Case-insensitive explicit match.
+        let picked = pick_default_endpoint(&endpoints, Some("NIM")).unwrap();
+        assert_eq!(picked.name, "nim");
+
+        // Unknown explicit falls back to priority.
+        let picked = pick_default_endpoint(&endpoints, Some("missing")).unwrap();
+        assert_eq!(picked.name, "ollama");
+
+        // Without the local entry, gateway wins over custom.
+        let endpoints: Vec<_> = endpoints
+            .into_iter()
+            .filter(|e| e.name != "ollama")
+            .collect();
+        let picked = pick_default_endpoint(&endpoints, None).unwrap();
+        assert_eq!(picked.name, "gateway");
+    }
+
+    async fn start_mock_server(router: axum::Router) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn test_build_client_registers_named_endpoints() {
+        use hyperinfer_core::{ChatMessage, ChatRequest};
+        use std::sync::Arc as StdArc;
+
+        let chat_json = || {
+            axum::Json(serde_json::json!({
+                "id": "chatcmpl-test",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            }))
+        };
+        let hits = |_label: &'static str| {
+            let counter = StdArc::new(std::sync::Mutex::new(0u32));
+            let counter_clone = StdArc::clone(&counter);
+            let app = axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(move |_headers: axum::http::HeaderMap| {
+                    let counter = StdArc::clone(&counter_clone);
+                    async move {
+                        *counter.lock().unwrap() += 1;
+                        chat_json()
+                    }
+                }),
+            );
+            (counter, app)
+        };
+        let (hits_a, app_a) = hits("a");
+        let addr_a = start_mock_server(app_a).await;
+        let (hits_b, app_b) = hits("b");
+        let addr_b = start_mock_server(app_b).await;
+
+        let mut eff = EffectiveRuntimeConfig {
+            endpoints: vec![
+                effective_endpoint("ollama", &format!("http://{addr_a}"), "local"),
+                effective_endpoint("nvidia", &format!("http://{addr_b}"), "custom"),
+            ],
+            ..Default::default()
+        };
+        eff.model = Some("ollama/model-a".to_string());
+
+        let (client, model) = build_client_from_effective(&eff).await.unwrap();
+        assert_eq!(model, "ollama/model-a");
+
+        // Both named providers are registered and routable by prefix.
+        client
+            .chat(
+                "default",
+                ChatRequest {
+                    model: "nvidia/model-b".to_string(),
+                    messages: vec![ChatMessage::user("hi")],
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("chat via nvidia endpoint");
+        assert_eq!(*hits_b.lock().unwrap(), 1, "nvidia mock must be hit");
+        assert_eq!(*hits_a.lock().unwrap(), 0, "wrong endpoint hit");
+    }
+
+    #[tokio::test]
+    async fn test_build_client_no_qwen_fallback_for_remote_defaults() {
+        let eff = EffectiveRuntimeConfig {
+            endpoints: vec![effective_endpoint("nvidia", "http://127.0.0.1:1", "custom")],
+            ..Default::default()
+        };
+
+        let (_client, model) = build_client_from_effective(&eff).await.unwrap();
+        assert_ne!(
+            model, "qwen2.5-coder:latest",
+            "remote defaults must not inject an Ollama-style fallback id"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_endpoint_headers_reach_the_upstream_and_auth_survives() {
+        use hyperinfer_core::{ChatMessage, ChatRequest};
+        use std::sync::Arc as StdArc;
+
+        let seen = StdArc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen_clone = StdArc::clone(&seen);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |headers: axum::http::HeaderMap| async move {
+                let mut captured = seen_clone.lock().unwrap();
+                for (name, value) in headers.iter() {
+                    captured.push((name.to_string(), value.to_str().unwrap_or("").to_string()));
+                }
+                axum::Json(serde_json::json!({
+                    "id": "chatcmpl-test",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                }))
+            }),
+        );
+        let addr = start_mock_server(app).await;
+
+        let mut endpoint = effective_endpoint("opencode-go", &format!("http://{addr}"), "gateway");
+        endpoint
+            .headers
+            .insert("x-opencode-session".to_string(), "ses_test123".to_string());
+        endpoint.api_key = Some("oc_sk-test".to_string());
+        let eff = EffectiveRuntimeConfig {
+            endpoints: vec![endpoint],
+            ..Default::default()
+        };
+
+        let (client, _model) = build_client_from_effective(&eff).await.unwrap();
+        let request = ChatRequest {
+            model: "glm-5.3".to_string(),
+            messages: vec![ChatMessage::user("hi")],
+            ..Default::default()
+        };
+        let response = client.chat("default", request).await;
+        assert!(response.is_ok(), "chat failed: {:?}", response.err());
+
+        let captured = seen.lock().unwrap();
+        let get = |name: &str| {
+            captured
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            get("x-opencode-session").as_deref(),
+            Some("ses_test123"),
+            "session header must reach the upstream: {:?}",
+            *captured
+        );
+        assert_eq!(
+            get("authorization").as_deref(),
+            Some("Bearer oc_sk-test"),
+            "auth header must not be clobbered: {:?}",
+            *captured
+        );
+    }
+
+    #[test]
+    fn test_redacted_view_lists_endpoints_with_masked_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(tmp.path().to_path_buf());
+        let mut cfg = PersistedConfig::default();
+        upsert_endpoint(
+            &mut cfg,
+            EndpointConfig {
+                name: "nim".to_string(),
+                base_url: "https://integrate.api.nvidia.com/v1".to_string(),
+                api_key: Some("nvapi-verylongsecret".to_string()),
+                kind: Some("custom".to_string()),
+                headers: None,
+            },
+        )
+        .unwrap();
+        upsert_endpoint(
+            &mut cfg,
+            EndpointConfig {
+                name: "ollama".to_string(),
+                base_url: "http://127.0.0.1:11434".to_string(),
+                api_key: None,
+                kind: Some("local".to_string()),
+                headers: None,
+            },
+        )
+        .unwrap();
+        upsert_endpoint(
+            &mut cfg,
+            EndpointConfig {
+                name: "local".to_string(),
+                base_url: "http://127.0.0.1:11435".to_string(),
+                api_key: Some("legacy-slot-key-abcdef".to_string()),
+                kind: Some("local".to_string()),
+                headers: None,
+            },
+        )
+        .unwrap();
+        store.save(&cfg).unwrap();
+
+        let view = store
+            .redacted_view_with_env(|_| None)
+            .expect("redacted view");
+
+        let nim = view
+            .endpoints
+            .iter()
+            .find(|e| e.name == "nim")
+            .expect("nim endpoint status");
+        assert!(nim.api_key_configured);
+        assert_eq!(
+            nim.masked_key.as_deref(),
+            Some(mask_secret("nvapi-verylongsecret").as_str())
+        );
+        assert!(!nim
+            .masked_key
+            .as_deref()
+            .unwrap()
+            .contains("verylongsecret"));
+
+        let ollama = view
+            .endpoints
+            .iter()
+            .find(|e| e.name == "ollama")
+            .expect("ollama endpoint status");
+        assert!(!ollama.api_key_configured);
+        assert_eq!(ollama.masked_key, None);
+
+        // The legacy provider statuses derive from the endpoint records.
+        assert!(
+            view.providers.local.configured,
+            "local slot derives from the 'local' endpoint when present"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_discovery_labels_models_with_endpoint_names() {
+        use crate::models::discover_models_from_config;
+
+        let app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({ "data": [{ "id": "model-a" }] }))
+            }),
+        );
+        let addr_a = start_mock_server(app).await;
+        let app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({ "data": [{ "id": "model-b" }] }))
+            }),
+        );
+        let addr_b = start_mock_server(app).await;
+
+        let eff = EffectiveRuntimeConfig {
+            endpoints: vec![
+                effective_endpoint("ollama", &format!("http://{addr_a}"), "local"),
+                effective_endpoint("nim", &format!("http://{addr_b}"), "custom"),
+            ],
+            ..Default::default()
+        };
+
+        let models = discover_models_from_config(&eff).await.unwrap();
+        assert!(
+            models
+                .iter()
+                .any(|m| m.id == "model-a" && m.provider == "ollama"),
+            "{models:?}"
+        );
+        assert!(
+            models
+                .iter()
+                .any(|m| m.id == "model-b" && m.provider == "nim"),
+            "{models:?}"
+        );
     }
 }
