@@ -97,17 +97,26 @@ fn test_parse_openai_models() {
 #[test]
 fn test_builtin_provider_presets() {
     let presets = super::super::provider_presets::builtin_provider_presets();
-    assert_eq!(presets.len(), 8);
+    assert_eq!(presets.len(), 13);
 
     let ids: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
-    assert!(ids.contains(&"openai"));
-    assert!(ids.contains(&"anthropic"));
-    assert!(ids.contains(&"gemini"));
-    assert!(ids.contains(&"ollama"));
-    assert!(ids.contains(&"llamacpp"));
-    assert!(ids.contains(&"vllm"));
-    assert!(ids.contains(&"lmstudio"));
-    assert!(ids.contains(&"openai-compatible"));
+    for id in [
+        "openai",
+        "anthropic",
+        "gemini",
+        "ollama",
+        "llamacpp",
+        "vllm",
+        "lmstudio",
+        "openai-compatible",
+        "nim",
+        "nim-local",
+        "opencode-zen",
+        "opencode-go",
+        "nous-portal",
+    ] {
+        assert!(ids.contains(&id), "missing preset {id}");
+    }
 
     // Check local providers
     let ollama = presets.iter().find(|p| p.id == "ollama").unwrap();
@@ -120,6 +129,23 @@ fn test_builtin_provider_presets() {
     assert!(!openai.is_local);
     assert!(openai.api_key_required);
     assert!(!openai.default_zero_cost);
+
+    // Shared-catalog additions: generic compatible endpoints are custom-kind
+    // (an arbitrary remote endpoint is not local), and only OpenCode Go
+    // requires a per-client session header.
+    let compatible = presets
+        .iter()
+        .find(|p| p.id == "openai-compatible")
+        .unwrap();
+    assert!(!compatible.is_local);
+    let go = presets.iter().find(|p| p.id == "opencode-go").unwrap();
+    assert!(go.requires_session_header);
+    assert_eq!(
+        presets.iter().filter(|p| p.requires_session_header).count(),
+        1
+    );
+    let portal = presets.iter().find(|p| p.id == "nous-portal").unwrap();
+    assert!(portal.enabled);
 }
 
 #[test]
@@ -130,6 +156,9 @@ fn test_find_provider_preset_normalization() {
     assert!(find_provider_preset("lm-studio").is_some());
     assert!(find_provider_preset("google").is_some());
     assert!(find_provider_preset("OLLAMA").is_some());
+    assert!(find_provider_preset("nvidia").is_some());
+    assert!(find_provider_preset("Go").is_some());
+    assert!(find_provider_preset("zen").is_some());
     assert!(find_provider_preset("unknown").is_none());
 }
 
@@ -188,7 +217,7 @@ async fn test_list_provider_presets() {
     assert_eq!(resp.status_code(), 200);
     let body: serde_json::Value = resp.json();
     let providers = body["providers"].as_array().unwrap();
-    assert_eq!(providers.len(), 8);
+    assert_eq!(providers.len(), 13);
 }
 
 #[tokio::test]
