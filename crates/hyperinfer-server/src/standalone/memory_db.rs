@@ -3,10 +3,11 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use chrono::Utc;
 use hyperinfer_core::{
-    ApiKey, CreateDeploymentRequest, CreateGatewayModelRequest, CreateMemoryRequest, Database,
-    DbError, Deployment, GatewayModel, GrantInput, ListMemoriesFilter, Memory, MemorySearchResult,
-    ModelAccessGrant, ModelAlias, Quota, RoutingConfig, SearchMemoriesRequest, Team,
-    UpdateGatewayModelRequest, UpdateMemoryRequest, UpdateRoutingConfigRequest, UsageLog,
+    ApiKey, CreateDeploymentRequest, CreateGatewayModelRequest, CreateMemoryRequest,
+    CreateProviderInstanceRequest, Database, DbError, Deployment, GatewayModel, GrantInput,
+    ListMemoriesFilter, Memory, MemorySearchResult, ModelAccessGrant, ModelAlias, ProviderInstance,
+    Quota, RoutingConfig, SearchMemoriesRequest, Team, UpdateGatewayModelRequest,
+    UpdateMemoryRequest, UpdateProviderInstanceRequest, UpdateRoutingConfigRequest, UsageLog,
     UsageSummary, User,
 };
 use uuid::Uuid;
@@ -25,6 +26,7 @@ struct MemoryStore {
     agent_sessions: Vec<hyperinfer_core::AgentSession>,
     gateway_models: Vec<GatewayModel>,
     model_access_grants: Vec<ModelAccessGrant>,
+    providers: Vec<ProviderInstance>,
 }
 
 #[derive(Clone, Default)]
@@ -35,6 +37,15 @@ pub struct InMemoryDb {
 impl InMemoryDb {
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+fn validate_provider_kind(kind: Option<&str>) -> Result<(), DbError> {
+    match kind {
+        None | Some("local") | Some("gateway") | Some("custom") => Ok(()),
+        Some(other) => Err(DbError::ValidationError(format!(
+            "kind must be 'local', 'gateway', or 'custom', got '{other}'"
+        ))),
     }
 }
 
@@ -976,6 +987,107 @@ impl Database for InMemoryDb {
         Ok(())
     }
 
+    async fn list_provider_instances(&self) -> Result<Vec<ProviderInstance>, DbError> {
+        let store = self.store.read().unwrap();
+        Ok(store.providers.clone())
+    }
+
+    async fn get_provider_instance(&self, id: &str) -> Result<Option<ProviderInstance>, DbError> {
+        let store = self.store.read().unwrap();
+        Ok(store.providers.iter().find(|p| p.id == id).cloned())
+    }
+
+    async fn create_provider_instance(
+        &self,
+        req: CreateProviderInstanceRequest,
+    ) -> Result<ProviderInstance, DbError> {
+        validate_provider_kind(req.kind.as_deref())?;
+        let mut store = self.store.write().unwrap();
+        if store
+            .providers
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(&req.name))
+        {
+            return Err(DbError::UniqueViolation(format!(
+                "provider name: {}",
+                req.name
+            )));
+        }
+        let now = Utc::now();
+        let instance = ProviderInstance {
+            id: Uuid::new_v4().to_string(),
+            name: req.name,
+            preset_id: req.preset_id,
+            kind: req.kind.unwrap_or_else(|| "custom".to_string()),
+            api_key_ref: req.api_key_ref.filter(|k| !k.trim().is_empty()),
+            base_url: req.base_url.unwrap_or_default(),
+            headers: req.headers,
+            is_active: req.is_active,
+            created_at: now,
+            updated_at: now,
+        };
+        store.providers.push(instance.clone());
+        Ok(instance)
+    }
+
+    async fn update_provider_instance(
+        &self,
+        id: &str,
+        req: UpdateProviderInstanceRequest,
+    ) -> Result<ProviderInstance, DbError> {
+        validate_provider_kind(req.kind.as_deref())?;
+        let mut store = self.store.write().unwrap();
+        let idx = store
+            .providers
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or(DbError::NotFound)?;
+        if let Some(name) = &req.name {
+            if store
+                .providers
+                .iter()
+                .any(|p| p.id != id && p.name.eq_ignore_ascii_case(name))
+            {
+                return Err(DbError::UniqueViolation(format!("provider name: {}", name)));
+            }
+        }
+        let instance = &mut store.providers[idx];
+        if let Some(name) = req.name {
+            instance.name = name;
+        }
+        if let Some(preset_id) = req.preset_id {
+            instance.preset_id = Some(preset_id);
+        }
+        if let Some(kind) = req.kind {
+            instance.kind = kind;
+        }
+        if let Some(base_url) = req.base_url {
+            instance.base_url = base_url;
+        }
+        if let Some(api_key_ref) = req.api_key_ref {
+            instance.api_key_ref = api_key_ref.filter(|k| !k.trim().is_empty());
+        }
+        if let Some(headers) = req.headers {
+            instance.headers = headers;
+        }
+        if let Some(is_active) = req.is_active {
+            instance.is_active = is_active;
+        }
+        instance.updated_at = Utc::now();
+        Ok(instance.clone())
+    }
+
+    async fn delete_provider_instance(&self, id: &str) -> Result<(), DbError> {
+        let mut store = self.store.write().unwrap();
+        let idx = store
+            .providers
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or(DbError::NotFound)?;
+        store.providers.remove(idx);
+        Ok(())
+    }
+
     async fn list_model_access_grants(
         &self,
         model_id: &str,
@@ -1151,6 +1263,88 @@ mod tests {
         db.delete_gateway_model(&model.id).await.unwrap();
         let gone = db.get_gateway_model(&model.id).await.unwrap();
         assert!(gone.is_none());
+    }
+
+    fn make_provider_req(name: &str) -> CreateProviderInstanceRequest {
+        CreateProviderInstanceRequest {
+            name: name.to_string(),
+            preset_id: Some("nim".to_string()),
+            kind: Some("custom".to_string()),
+            base_url: Some("https://integrate.api.nvidia.com/v1".to_string()),
+            api_key_ref: Some("env:NVIDIA_API_KEY".to_string()),
+            headers: None,
+            is_active: true,
+        }
+    }
+
+    #[test]
+    async fn test_provider_instance_crud() {
+        let db = InMemoryDb::new();
+
+        let created = db
+            .create_provider_instance(make_provider_req("nim"))
+            .await
+            .unwrap();
+        assert_eq!(created.name, "nim");
+        assert_eq!(created.kind, "custom");
+        assert!(created.is_active);
+
+        let got = db
+            .get_provider_instance(&created.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.base_url, "https://integrate.api.nvidia.com/v1");
+
+        let list = db.list_provider_instances().await.unwrap();
+        assert_eq!(list.len(), 1);
+
+        // Case-insensitive duplicate name is rejected.
+        let err = db
+            .create_provider_instance(make_provider_req("NIM"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DbError::UniqueViolation(_)), "{err:?}");
+
+        // Partial update: rename + toggle; untouched fields survive.
+        let updated = db
+            .update_provider_instance(
+                &created.id,
+                UpdateProviderInstanceRequest {
+                    name: Some("nim-renamed".to_string()),
+                    is_active: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.name, "nim-renamed");
+        assert!(!updated.is_active);
+        assert_eq!(updated.api_key_ref.as_deref(), Some("env:NVIDIA_API_KEY"));
+
+        // Explicit null clears the stored reference.
+        let cleared = db
+            .update_provider_instance(
+                &created.id,
+                UpdateProviderInstanceRequest {
+                    api_key_ref: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared.api_key_ref, None);
+
+        db.delete_provider_instance(&created.id).await.unwrap();
+        assert!(db
+            .get_provider_instance(&created.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            db.delete_provider_instance(&created.id).await.unwrap_err(),
+            DbError::NotFound
+        ));
     }
 
     #[test]

@@ -5,10 +5,11 @@ use argon2::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hyperinfer_core::{
-    ApiKey, ConfigStore, CreateDeploymentRequest, CreateMemoryRequest, Database, DbError,
-    Deployment, ListMemoriesFilter, Memory, MemorySearchResult, MemoryUpdateEvent, ModelAlias,
-    NewUsageLog, PolicyUpdate, Quota, RoutingConfig, SearchMemoriesRequest, Team,
-    UpdateMemoryRequest, UpdateRoutingConfigRequest, UsageLog, UsageSummary, User,
+    ApiKey, ConfigStore, CreateDeploymentRequest, CreateMemoryRequest,
+    CreateProviderInstanceRequest, Database, DbError, Deployment, ListMemoriesFilter, Memory,
+    MemorySearchResult, MemoryUpdateEvent, ModelAlias, NewUsageLog, PolicyUpdate, ProviderInstance,
+    Quota, RoutingConfig, SearchMemoriesRequest, Team, UpdateMemoryRequest,
+    UpdateProviderInstanceRequest, UpdateRoutingConfigRequest, UsageLog, UsageSummary, User,
 };
 use serde::Serialize;
 use sqlx::PgPool;
@@ -21,6 +22,15 @@ pub fn hash_password(password: &str) -> Result<String, DbError> {
         .map_err(|e| DbError::Sqlx(sqlx::Error::Protocol(e.to_string())))?
         .to_string();
     Ok(password_hash)
+}
+
+fn validate_provider_kind(kind: Option<&str>) -> Result<(), DbError> {
+    match kind {
+        None | Some("local") | Some("gateway") | Some("custom") => Ok(()),
+        Some(other) => Err(DbError::ValidationError(format!(
+            "kind must be 'local', 'gateway', or 'custom', got '{other}'"
+        ))),
+    }
 }
 
 pub fn verify_password(password: &str, hash: &str) -> bool {
@@ -1401,6 +1411,138 @@ impl Database for SqlxDb {
         Ok(())
     }
 
+    async fn list_provider_instances(&self) -> Result<Vec<ProviderInstance>, DbError> {
+        let rows: Vec<ProviderInstanceRow> = sqlx::query_as(
+            "SELECT id, name, preset_id, kind, api_key_ref, base_url, headers, is_active,
+                    created_at, updated_at
+             FROM providers ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(ProviderInstance::from).collect())
+    }
+
+    async fn get_provider_instance(&self, id: &str) -> Result<Option<ProviderInstance>, DbError> {
+        let uuid = uuid::Uuid::parse_str(id).map_err(|_| DbError::InvalidUuid)?;
+        let row: Option<ProviderInstanceRow> = sqlx::query_as(
+            "SELECT id, name, preset_id, kind, api_key_ref, base_url, headers, is_active,
+                    created_at, updated_at
+             FROM providers WHERE id = $1",
+        )
+        .bind(uuid)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(ProviderInstance::from))
+    }
+
+    async fn create_provider_instance(
+        &self,
+        req: CreateProviderInstanceRequest,
+    ) -> Result<ProviderInstance, DbError> {
+        validate_provider_kind(req.kind.as_deref())?;
+        let row: ProviderInstanceRow = match sqlx::query_as(
+            "INSERT INTO providers (name, preset_id, kind, api_key_ref, base_url, headers, is_active)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             RETURNING id, name, preset_id, kind, api_key_ref, base_url, headers, is_active,
+                       created_at, updated_at",
+        )
+        .bind(&req.name)
+        .bind(&req.preset_id)
+        .bind(req.kind.as_deref().unwrap_or("custom"))
+        .bind(req.api_key_ref.as_deref().filter(|k| !k.trim().is_empty()))
+        .bind(req.base_url.as_deref().unwrap_or_default())
+        .bind(&req.headers)
+        .bind(req.is_active)
+        .fetch_one(&self.pool)
+        .await
+        {
+            Ok(row) => row,
+            Err(e) => {
+                if e.as_database_error()
+                    .map(|db| db.is_unique_violation())
+                    .unwrap_or(false)
+                {
+                    return Err(DbError::UniqueViolation(format!(
+                        "provider name '{}' already exists",
+                        req.name
+                    )));
+                }
+                return Err(DbError::Sqlx(e));
+            }
+        };
+        Ok(ProviderInstance::from(row))
+    }
+
+    async fn update_provider_instance(
+        &self,
+        id: &str,
+        req: UpdateProviderInstanceRequest,
+    ) -> Result<ProviderInstance, DbError> {
+        let uuid = uuid::Uuid::parse_str(id).map_err(|_| DbError::InvalidUuid)?;
+        validate_provider_kind(req.kind.as_deref())?;
+        let api_key_set = req.api_key_ref.is_some();
+        let headers_set = req.headers.is_some();
+        let row: ProviderInstanceRow = match sqlx::query_as(
+            "UPDATE providers SET
+                name = CASE WHEN $2 IS NOT NULL THEN $2 ELSE name END,
+                preset_id = CASE WHEN $3 IS NOT NULL THEN $3 ELSE preset_id END,
+                kind = CASE WHEN $4 IS NOT NULL THEN $4 ELSE kind END,
+                base_url = CASE WHEN $5 IS NOT NULL THEN $5 ELSE base_url END,
+                api_key_ref = CASE WHEN $7 THEN $6 ELSE api_key_ref END,
+                headers = CASE WHEN $9 THEN $8 ELSE headers END,
+                is_active = CASE WHEN $10 IS NOT NULL THEN $10 ELSE is_active END
+             WHERE id = $1
+             RETURNING id, name, preset_id, kind, api_key_ref, base_url, headers, is_active,
+                       created_at, updated_at",
+        )
+        .bind(uuid)
+        .bind(&req.name)
+        .bind(&req.preset_id)
+        .bind(&req.kind)
+        .bind(&req.base_url)
+        .bind(
+            req.api_key_ref
+                .clone()
+                .flatten()
+                .filter(|k| !k.trim().is_empty()),
+        )
+        .bind(api_key_set)
+        .bind(req.headers.clone().flatten())
+        .bind(headers_set)
+        .bind(req.is_active)
+        .fetch_one(&self.pool)
+        .await
+        {
+            Ok(row) => row,
+            Err(sqlx::Error::RowNotFound) => return Err(DbError::NotFound),
+            Err(e) => {
+                if e.as_database_error()
+                    .map(|db| db.is_unique_violation())
+                    .unwrap_or(false)
+                {
+                    return Err(DbError::UniqueViolation(format!(
+                        "provider name '{}' already exists",
+                        req.name.as_deref().unwrap_or(id)
+                    )));
+                }
+                return Err(DbError::Sqlx(e));
+            }
+        };
+        Ok(ProviderInstance::from(row))
+    }
+
+    async fn delete_provider_instance(&self, id: &str) -> Result<(), DbError> {
+        let uuid = uuid::Uuid::parse_str(id).map_err(|_| DbError::InvalidUuid)?;
+        let result = sqlx::query("DELETE FROM providers WHERE id = $1")
+            .bind(uuid)
+            .execute(&self.pool)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::NotFound);
+        }
+        Ok(())
+    }
+
     async fn list_model_access_grants(
         &self,
         model_id: &str,
@@ -1992,6 +2134,37 @@ impl From<GatewayModelRow> for hyperinfer_core::GatewayModel {
             deployment_ids,
             aliases,
             description: row.description,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct ProviderInstanceRow {
+    id: uuid::Uuid,
+    name: String,
+    preset_id: Option<String>,
+    kind: String,
+    api_key_ref: Option<String>,
+    base_url: String,
+    headers: Option<serde_json::Value>,
+    is_active: bool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<ProviderInstanceRow> for ProviderInstance {
+    fn from(row: ProviderInstanceRow) -> Self {
+        ProviderInstance {
+            id: row.id.to_string(),
+            name: row.name,
+            preset_id: row.preset_id,
+            kind: row.kind,
+            api_key_ref: row.api_key_ref,
+            base_url: row.base_url,
+            headers: row.headers,
+            is_active: row.is_active,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }

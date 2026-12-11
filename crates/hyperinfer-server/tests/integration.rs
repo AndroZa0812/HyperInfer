@@ -84,6 +84,16 @@ async fn setup_test_db() -> (SqlxDb, ContainerAsync<Postgres>) {
         .await
         .expect("Failed to run migration 011");
 
+    sqlx::raw_sql(include_str!("../migrations/012_gateway_models.sql"))
+        .execute(&pool)
+        .await
+        .expect("Failed to run migration 012");
+
+    sqlx::raw_sql(include_str!("../migrations/013_providers.sql"))
+        .execute(&pool)
+        .await
+        .expect("Failed to run migration 013");
+
     (SqlxDb::new(pool), postgres)
 }
 
@@ -1095,4 +1105,68 @@ async fn test_deployment_unique_name_constraint() {
         result,
         Err(hyperinfer_core::DbError::UniqueViolation(_))
     ));
+}
+
+#[tokio::test]
+async fn test_provider_instance_crud_postgres() {
+    let (db, _container) = setup_test_db().await;
+
+    let created = db
+        .create_provider_instance(hyperinfer_core::CreateProviderInstanceRequest {
+            name: "nim".to_string(),
+            preset_id: Some("nim".to_string()),
+            kind: Some("custom".to_string()),
+            base_url: Some("https://integrate.api.nvidia.com/v1".to_string()),
+            api_key_ref: Some("env:NVIDIA_API_KEY".to_string()),
+            headers: Some(serde_json::json!({"x-opencode-session": "ses_pg"})),
+            is_active: true,
+        })
+        .await
+        .expect("create provider instance");
+
+    let got = db
+        .get_provider_instance(&created.id)
+        .await
+        .expect("get provider instance")
+        .expect("provider instance exists");
+    assert_eq!(got.name, "nim");
+    assert_eq!(got.api_key_ref.as_deref(), Some("env:NVIDIA_API_KEY"));
+
+    // Case-insensitive duplicate name must violate the LOWER(name) index.
+    let dup = db
+        .create_provider_instance(hyperinfer_core::CreateProviderInstanceRequest {
+            name: "NIM".to_string(),
+            preset_id: None,
+            kind: Some("custom".to_string()),
+            base_url: Some("https://example.com".to_string()),
+            api_key_ref: None,
+            headers: None,
+            is_active: true,
+        })
+        .await;
+    assert!(matches!(
+        dup,
+        Err(hyperinfer_core::DbError::UniqueViolation(_))
+    ));
+
+    let updated = db
+        .update_provider_instance(
+            &created.id,
+            hyperinfer_core::UpdateProviderInstanceRequest {
+                is_active: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update provider instance");
+    assert!(!updated.is_active);
+
+    db.delete_provider_instance(&created.id)
+        .await
+        .expect("delete provider instance");
+    assert!(db
+        .get_provider_instance(&created.id)
+        .await
+        .expect("get after delete")
+        .is_none());
 }
