@@ -109,6 +109,12 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
         usage: "/init [--force]",
     },
     SlashCommandSpec {
+        name: "providers",
+        aliases: &[],
+        description: "List connected providers and presets",
+        usage: "/providers",
+    },
+    SlashCommandSpec {
         name: "hooks",
         aliases: &[],
         description: "Show loaded lifecycle hooks",
@@ -163,6 +169,7 @@ pub enum ReplCommand {
     Init {
         force: bool,
     },
+    Providers,
     Hooks,
     Rewind {
         list: bool,
@@ -317,6 +324,7 @@ impl ReplCommand {
                 let force = args == Some("--force");
                 ReplCommand::Init { force }
             }
+            "providers" => ReplCommand::Providers,
             "hooks" => ReplCommand::Hooks,
             "rewind" | "undo" => {
                 let parts: Vec<&str> = trimmed.split_whitespace().collect();
@@ -720,6 +728,16 @@ pub async fn execute_repl_command(
                     Err(e) => format!("Failed to generate AGENTS.md: {}", e),
                 };
             (msg, false)
+        }
+        ReplCommand::Providers => {
+            // Listing is safe everywhere (adds are a CLI concern — they
+            // prompt on stdin).
+            match crate::providers::run_providers_command(crate::providers::ProvidersCommand::List)
+                .await
+            {
+                Ok(out) => (out, false),
+                Err(e) => (format!("Failed to list providers: {e}"), false),
+            }
         }
         ReplCommand::Hooks => match agent.hook_runner() {
             Some(runner) if !runner.hooks().is_empty() => {
@@ -1508,6 +1526,20 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_providers() {
+        assert!(matches!(
+            parse_repl_command("/providers").unwrap().unwrap(),
+            ReplCommand::Providers
+        ));
+        // Extra args are ignored, consistent with other no-arg commands
+        // (e.g. /hooks).
+        assert!(matches!(
+            parse_repl_command("/providers extra").unwrap().unwrap(),
+            ReplCommand::Providers
+        ));
+    }
+
+    #[test]
     fn test_command_registry_new_commands() {
         assert!(find_command("worktree").is_some());
         assert!(find_command("wt").is_some());
@@ -1515,5 +1547,6 @@ mod tests {
         assert!(find_command("wf").is_some());
         assert!(find_command("docs").is_some());
         assert!(find_command("conventions").is_some());
+        assert!(find_command("providers").is_some());
     }
 }
