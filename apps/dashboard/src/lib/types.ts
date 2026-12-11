@@ -117,6 +117,7 @@ export interface CreateDeploymentRequest {
     provider: string;
     model: string;
     api_key_ref?: string;
+    provider_instance_id?: string;
     base_url: string;
     is_active?: boolean;
     weight?: number;
@@ -285,6 +286,7 @@ export interface DiscoverModelsRequest {
     provider: string;
     api_key_ref?: string;
     base_url?: string;
+    provider_instance_id?: string;
 }
 
 export interface TokenizerCapability {
@@ -304,6 +306,45 @@ export interface ProviderPreset {
     supports_discovery: boolean;
     default_zero_cost: boolean;
     tokenizer: TokenizerCapability;
+    kind?: 'local' | 'gateway' | 'custom';
+    notes?: string;
+    key_hint?: string | null;
+    enabled?: boolean;
+    requires_session_header?: boolean;
+}
+
+export interface ProviderInstance {
+    id: string;
+    name: string;
+    preset_id?: string | null;
+    kind: string;
+    base_url: string;
+    api_key_configured: boolean;
+    masked_hint?: string | null;
+    headers?: Record<string, unknown> | null;
+    is_active: boolean;
+    created_at: string;
+    updated_at: string;
+}
+
+export interface CreateProviderInstanceRequest {
+    name: string;
+    preset_id?: string;
+    kind?: string;
+    base_url?: string;
+    api_key_ref?: string;
+    headers?: Record<string, unknown>;
+    is_active?: boolean;
+}
+
+export interface UpdateProviderInstanceRequest {
+    name?: string;
+    preset_id?: string | null;
+    kind?: string;
+    base_url?: string;
+    api_key_ref?: string | null;
+    headers?: Record<string, unknown> | null;
+    is_active?: boolean;
 }
 
 export interface ProviderPresetsResponse {

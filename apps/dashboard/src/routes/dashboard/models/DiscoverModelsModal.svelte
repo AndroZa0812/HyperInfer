@@ -1,6 +1,6 @@
 <script lang="ts">
     import { api } from '#lib/api';
-    import type { ProviderPreset, EnrichedDiscoveredModel } from '#lib/types';
+    import type { ProviderInstance, ProviderPreset, EnrichedDiscoveredModel } from '#lib/types';
     import Modal from '@hyperinfer/ui/Modal.svelte';
     import Button from '@hyperinfer/ui/Button.svelte';
     import Input from '@hyperinfer/ui/Input.svelte';
@@ -12,9 +12,10 @@
         allowLocalhostUpstreams: boolean;
         onClose: () => void;
         onImported: () => Promise<void> | void;
+        providerInstance?: ProviderInstance | null;
     }
 
-    let { open, providers, allowLocalhostUpstreams, onClose, onImported }: Props = $props();
+    let { open, providers, allowLocalhostUpstreams, onClose, onImported, providerInstance = null }: Props = $props();
 
     let provider = $state('');
     let baseUrl = $state('');
@@ -41,8 +42,8 @@
 
     $effect(() => {
         if (open) {
-            provider = '';
-            baseUrl = '';
+            provider = providerInstance?.preset_id ?? providerInstance?.name ?? '';
+            baseUrl = providerInstance?.base_url ?? '';
             apiKeyRef = '';
             discovered = [];
             selected = new Set();
@@ -52,7 +53,7 @@
     });
 
     $effect(() => {
-        if (selectedPreset) {
+        if (selectedPreset && !providerInstance) {
             baseUrl = selectedPreset.default_base_url;
         }
     });
@@ -67,8 +68,9 @@
         try {
             const results = await api.discoverProviderModels({
                 provider,
-                base_url: baseUrl || undefined,
-                api_key_ref: apiKeyRef || undefined,
+                base_url: providerInstance ? providerInstance.base_url : baseUrl || undefined,
+                api_key_ref: providerInstance ? undefined : apiKeyRef || undefined,
+                provider_instance_id: providerInstance?.id,
             });
             discovered = results;
             selected = new Set(results.map((m) => m.id));
@@ -103,8 +105,11 @@
                     name: `${provider}/${m.id}`,
                     provider,
                     model: m.id,
-                    base_url: baseUrl,
-                    api_key_ref: apiKeyRef || undefined,
+                    base_url: providerInstance?.base_url ?? baseUrl,
+                    api_key_ref: providerInstance
+                        ? `provider-instance:${providerInstance.id}`
+                        : apiKeyRef || undefined,
+                    provider_instance_id: providerInstance?.id,
                     is_active: true,
                     weight: 1,
                     priority: 0,
@@ -152,11 +157,17 @@
         <div class="space-y-4">
             <Select label="Provider" options={providerOptions} value={provider} onchange={(v) => { provider = v; }} />
             <Input label="Base URL" bind:value={baseUrl} placeholder="https://api.openai.com/v1" />
-            <Input
-                label={selectedPreset?.api_key_required ? "API Key Ref" : "API Key Ref (optional for local providers)"}
-                bind:value={apiKeyRef}
-                placeholder="env:OPENAI_API_KEY"
-            />
+            {#if providerInstance}
+                <div class="p-3 bg-[var(--surface-container)] border border-[var(--outline-variant)] rounded-lg text-sm text-[var(--on-surface-variant)]">
+                    Using the saved credential + headers from provider instance <strong>{providerInstance.name}</strong> — resolved server-side.
+                </div>
+            {:else}
+                <Input
+                    label={selectedPreset?.api_key_required ? "API Key Ref" : "API Key Ref (optional for local providers)"}
+                    bind:value={apiKeyRef}
+                    placeholder="env:OPENAI_API_KEY"
+                />
+            {/if}
             {#if selectedPreset?.is_local && !allowLocalhostUpstreams}
                 <div class="p-3 bg-[var(--warning)]/10 border border-[var(--warning)] rounded-lg text-sm text-[var(--warning)]">
                     Local provider detected. Set <code class="font-mono">ALLOW_LOCALHOST_UPSTREAMS=true</code> on the gateway for localhost discovery.
