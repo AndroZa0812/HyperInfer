@@ -370,7 +370,16 @@ where
         ));
 
     // Dynamic model catalog & provider discovery routes (HYP-77)
-    let catalog_state = catalog::CatalogState::new();
+    let mut catalog_state = catalog::CatalogState::new();
+    // Discovery resolves saved provider instances (secret + headers)
+    // server-side by id.
+    {
+        let db_for_resolver = state.db.clone();
+        catalog_state.provider_resolver = Some(std::sync::Arc::new(move |id| {
+            let db = db_for_resolver.clone();
+            Box::pin(async move { db.get_provider_instance(&id).await.ok().flatten() })
+        }));
+    }
     catalog_state.spawn_background_load();
 
     let catalog_public_router = Router::new()

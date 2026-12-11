@@ -12,6 +12,7 @@ pub async fn discover_local_or_compatible(
     base_url: &str,
     api_key: Option<&str>,
     allow_localhost: bool,
+    extra_headers: &[(String, String)],
 ) -> Result<LocalDiscoveryResult, (StatusCode, String)> {
     if let Err(e) = crate::proxy::validate_base_url(base_url, allow_localhost) {
         if crate::proxy::is_localhost_url(base_url) && !allow_localhost {
@@ -99,6 +100,10 @@ pub async fn discover_local_or_compatible(
         };
 
         let mut req = client.get(&models_url);
+        // Extras first so they can never clobber Authorization.
+        for (name, value) in extra_headers {
+            req = req.header(name, value);
+        }
         if let Some(key) = api_key {
             req = req.header("Authorization", format!("Bearer {key}"));
         }

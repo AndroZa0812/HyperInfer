@@ -60,13 +60,59 @@ pub async fn get_deployment<D: Database, C: ConfigStore>(
     }
 }
 
+/// When a deployment references a saved provider instance, the instance
+/// is the single source of truth for base_url + secret: the deployment
+/// stores only `provider-instance:<id>` and the proxy resolves it (with
+/// headers) at request time.
+async fn apply_provider_instance<D: Database>(
+    db: &D,
+    req: &mut hyperinfer_core::CreateDeploymentRequest,
+) -> Result<(), (StatusCode, String)> {
+    let Some(instance_id) = req.provider_instance_id.clone() else {
+        return Ok(());
+    };
+    let instance = db
+        .get_provider_instance(&instance_id)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to load provider instance".to_string(),
+            )
+        })?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "provider instance not found".to_string(),
+            )
+        })?;
+    if !instance.is_active {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "provider instance is inactive".to_string(),
+        ));
+    }
+    req.base_url = instance.base_url.clone();
+    req.api_key_ref = Some(format!("provider-instance:{}", instance.id));
+    if req.provider.trim().is_empty() {
+        req.provider = instance
+            .preset_id
+            .clone()
+            .unwrap_or_else(|| instance.name.clone());
+    }
+    Ok(())
+}
+
 pub async fn create_deployment<D: Database, C: ConfigStore>(
     State(state): State<AppState<D, C>>,
     _admin: RequireAdmin,
-    Json(req): Json<hyperinfer_core::CreateDeploymentRequest>,
+    Json(mut req): Json<hyperinfer_core::CreateDeploymentRequest>,
 ) -> impl IntoResponse {
     if let Err(msg) = req.validate() {
         return (StatusCode::BAD_REQUEST, msg).into_response();
+    }
+    if let Err((code, msg)) = apply_provider_instance(&state.db, &mut req).await {
+        return (code, msg).into_response();
     }
     match state.db.create_deployment(req).await {
         Ok(deployment) => (
@@ -107,10 +153,13 @@ pub async fn update_deployment<D: Database, C: ConfigStore>(
     State(state): State<AppState<D, C>>,
     _admin: RequireAdmin,
     Path(id): Path<String>,
-    Json(req): Json<hyperinfer_core::CreateDeploymentRequest>,
+    Json(mut req): Json<hyperinfer_core::CreateDeploymentRequest>,
 ) -> impl IntoResponse {
     if let Err(msg) = req.validate() {
         return (StatusCode::BAD_REQUEST, msg).into_response();
+    }
+    if let Err((code, msg)) = apply_provider_instance(&state.db, &mut req).await {
+        return (code, msg).into_response();
     }
     match state.db.update_deployment(&id, req).await {
         Ok(deployment) => Json(deployment).into_response(),
@@ -148,3 +197,76 @@ pub async fn delete_deployment<D: Database, C: ConfigStore>(
 }
 
 // ── OpenAI-Compatible Proxy Handler ────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::standalone::InMemoryDb;
+    use hyperinfer_core::CreateProviderInstanceRequest;
+
+    fn deployment_req(
+        provider_instance_id: Option<String>,
+    ) -> hyperinfer_core::CreateDeploymentRequest {
+        hyperinfer_core::CreateDeploymentRequest {
+            name: "dep".to_string(),
+            provider: String::new(),
+            model: "glm-5.3".to_string(),
+            api_key_ref: Some("stale-literal".to_string()),
+            provider_instance_id,
+            base_url: "https://stale.example.com".to_string(),
+            is_active: true,
+            weight: 1,
+            priority: 0,
+            max_tpm: None,
+            max_rpm: None,
+            cost_per_1k_input_tokens: None,
+            cost_per_1k_output_tokens: None,
+            metadata: None,
+            sort_order: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_apply_provider_instance_rewrites_ref_and_base() {
+        let db = InMemoryDb::new();
+        let instance = db
+            .create_provider_instance(CreateProviderInstanceRequest {
+                name: "go".to_string(),
+                preset_id: Some("opencode-go".to_string()),
+                kind: Some("gateway".to_string()),
+                base_url: Some("https://opencode.ai/inference/go/openai".to_string()),
+                api_key_ref: Some("oc_sk-secret".to_string()),
+                headers: None,
+                is_active: true,
+            })
+            .await
+            .unwrap();
+
+        let mut req = deployment_req(Some(instance.id.clone()));
+        apply_provider_instance(&db, &mut req).await.unwrap();
+        assert_eq!(req.base_url, "https://opencode.ai/inference/go/openai");
+        assert_eq!(
+            req.api_key_ref.as_deref(),
+            Some(format!("provider-instance:{}", instance.id).as_str())
+        );
+        assert_eq!(req.provider, "opencode-go");
+
+        // Unknown instance -> 404; inactive -> 400.
+        let mut req = deployment_req(Some("missing-id".to_string()));
+        let err = apply_provider_instance(&db, &mut req).await.unwrap_err();
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+        db.update_provider_instance(
+            &instance.id,
+            hyperinfer_core::UpdateProviderInstanceRequest {
+                is_active: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut req = deployment_req(Some(instance.id.clone()));
+        let err = apply_provider_instance(&db, &mut req).await.unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+}

@@ -359,6 +359,43 @@ fn resolve_api_key_ref(raw: &str) -> String {
     }
 }
 
+/// Convert a provider instance's `headers` JSON object into header pairs
+/// (string values only; anything else is dropped).
+pub(crate) fn headers_json_to_vec(headers: &Option<serde_json::Value>) -> Vec<(String, String)> {
+    match headers {
+        Some(serde_json::Value::Object(map)) => map
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Resolve a deployment's stored `api_key_ref` into (key, extra headers).
+///
+/// The `provider-instance:<id>` form (written when a deployment is created
+/// from a saved provider instance) resolves key AND headers from the
+/// providers row at proxy time — rotating the instance key takes effect
+/// without touching deployments, and a missing/inactive instance fails
+/// closed with an empty key.
+pub(crate) async fn resolve_deployment_credentials<D: Database>(
+    db: &D,
+    raw: &str,
+) -> (String, Vec<(String, String)>) {
+    if let Some(id) = raw.strip_prefix("provider-instance:") {
+        match db.get_provider_instance(id.trim()).await {
+            Ok(Some(instance)) if instance.is_active => {
+                let key = resolve_api_key_ref(instance.api_key_ref.as_deref().unwrap_or(""));
+                let headers = headers_json_to_vec(&instance.headers);
+                (key, headers)
+            }
+            _ => (String::new(), Vec::new()),
+        }
+    } else {
+        (resolve_api_key_ref(raw), Vec::new())
+    }
+}
+
 fn default_base_url_for_provider(provider: &Provider) -> String {
     match provider {
         Provider::Anthropic => "https://api.anthropic.com".to_string(),
@@ -556,10 +593,12 @@ impl ProxyRouter {
             );
         }
 
+        let (api_key, headers) = resolve_deployment_credentials(db, &selected.api_key_ref).await;
         Ok(SelectedDeployment {
             deployment: selected.as_ref().clone(),
             base_url,
-            api_key: resolve_api_key_ref(&selected.api_key_ref),
+            api_key,
+            headers,
             provider: selected.provider.clone(),
             mutators,
         })
@@ -617,11 +656,12 @@ fn resolve_provider(
     registry: &ProviderRegistry,
     provider: &Provider,
     base_url: &str,
+    extra_headers: &[(String, String)],
 ) -> Result<Arc<dyn LlmProvider>, u16> {
     let default_url = default_base_url_for_provider(provider);
     let normalized = normalize_provider_base_url(base_url, provider);
 
-    if normalized == default_url {
+    if normalized == default_url && extra_headers.is_empty() {
         if let Some(p) = registry.get(&provider.to_string()) {
             return Ok(p);
         }
@@ -638,9 +678,17 @@ fn resolve_provider(
             .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
             .map_err(|_| 500u16),
         Provider::OpenAI | Provider::Other | Provider::Custom(_) => {
-            OpenAiProvider::with_base_url(normalized)
-                .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
-                .map_err(|_| 500u16)
+            // Extra headers (e.g. an instance's x-opencode-session) apply on
+            // the OpenAI-compatible path via the headers-aware constructor.
+            // Anthropic/Gemini branches above intentionally ignore them:
+            // those provider types have no extra-headers constructor.
+            OpenAiProvider::with_name_base_url_and_headers(
+                provider.to_string(),
+                normalized,
+                extra_headers.to_vec(),
+            )
+            .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+            .map_err(|_| 500u16)
         }
     }
 }
@@ -662,9 +710,10 @@ pub async fn forward_chat(
     api_key: &str,
     provider: &Provider,
     allow_localhost: bool,
+    extra_headers: &[(String, String)],
 ) -> Result<ChatResponse, u16> {
     validate_base_url(base_url, allow_localhost)?;
-    let llm_provider = resolve_provider(registry, provider, base_url)?;
+    let llm_provider = resolve_provider(registry, provider, base_url, extra_headers)?;
     llm_provider
         .chat(request, api_key)
         .await
@@ -679,9 +728,10 @@ pub async fn forward_chat_stream(
     api_key: &str,
     provider: &Provider,
     allow_localhost: bool,
+    extra_headers: &[(String, String)],
 ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatChunk, HyperInferError>> + Send>>, u16> {
     validate_base_url(base_url, allow_localhost)?;
-    let llm_provider = resolve_provider(registry, provider, base_url)?;
+    let llm_provider = resolve_provider(registry, provider, base_url, extra_headers)?;
     Ok(llm_provider.stream(request, api_key))
 }
 
@@ -715,6 +765,9 @@ pub struct SelectedDeployment {
     pub deployment: RouterDeployment,
     pub base_url: String,
     pub api_key: String,
+    /// Extra upstream headers resolved from the deployment's provider
+    /// instance (empty for plain `api_key_ref` deployments).
+    pub headers: Vec<(String, String)>,
     pub provider: Provider,
     pub mutators: crate::mutators::DeploymentMutators,
 }
@@ -804,6 +857,7 @@ pub async fn select_deployment<D: Database>(
         .map(|d| crate::mutators::DeploymentMutators::from_metadata(&d.metadata))
         .unwrap_or_default();
 
+    let (api_key, headers) = resolve_deployment_credentials(db, &selected.api_key_ref).await;
     Ok(SelectedDeployment {
         deployment: RouterDeployment::new(
             selected.model_name.clone(),
@@ -812,7 +866,8 @@ pub async fn select_deployment<D: Database>(
             selected.api_key_ref.clone(),
         ),
         base_url,
-        api_key: resolve_api_key_ref(&selected.api_key_ref),
+        api_key,
+        headers,
         provider: selected.provider.clone(),
         mutators,
     })
@@ -871,6 +926,61 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[tokio::test]
+    async fn test_resolve_deployment_credentials_from_provider_instance() {
+        use crate::standalone::InMemoryDb;
+        use hyperinfer_core::{CreateProviderInstanceRequest, Database as _};
+
+        let db = InMemoryDb::new();
+        let instance = db
+            .create_provider_instance(CreateProviderInstanceRequest {
+                name: "go".to_string(),
+                preset_id: Some("opencode-go".to_string()),
+                kind: Some("gateway".to_string()),
+                base_url: Some("https://opencode.ai/inference/go/openai".to_string()),
+                api_key_ref: Some("oc_sk-first".to_string()),
+                headers: Some(serde_json::json!({"x-opencode-session": "ses_abc"})),
+                is_active: true,
+            })
+            .await
+            .unwrap();
+
+        let (key, headers) =
+            resolve_deployment_credentials(&db, &format!("provider-instance:{}", instance.id))
+                .await;
+        assert_eq!(key, "oc_sk-first");
+        assert_eq!(
+            headers,
+            vec![("x-opencode-session".to_string(), "ses_abc".to_string())]
+        );
+
+        // Rotating the instance key is picked up through the same ref form.
+        db.update_provider_instance(
+            &instance.id,
+            hyperinfer_core::UpdateProviderInstanceRequest {
+                api_key_ref: Some(Some("oc_sk-rotated".to_string())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (key2, _) =
+            resolve_deployment_credentials(&db, &format!("provider-instance:{}", instance.id))
+                .await;
+        assert_eq!(key2, "oc_sk-rotated");
+
+        // Unknown instance fails closed.
+        let (key3, headers3) =
+            resolve_deployment_credentials(&db, "provider-instance:does-not-exist").await;
+        assert_eq!(key3, "");
+        assert!(headers3.is_empty());
+
+        // Plain refs keep their existing semantics.
+        let (key4, headers4) = resolve_deployment_credentials(&db, "literal-key").await;
+        assert_eq!(key4, "literal-key");
+        assert!(headers4.is_empty());
+    }
+
     #[test]
     fn test_normalize_provider_base_url() {
         assert_eq!(
@@ -914,14 +1024,20 @@ mod tests {
         let registry = ProviderRegistry::new();
         hyperinfer_providers::init_default_registry(&registry);
 
-        let openai = resolve_provider(&registry, &Provider::OpenAI, "https://api.openai.com/v1")
-            .expect("openai");
+        let openai = resolve_provider(
+            &registry,
+            &Provider::OpenAI,
+            "https://api.openai.com/v1",
+            &[],
+        )
+        .expect("openai");
         assert_eq!(openai.name(), "openai");
 
         let anthropic = resolve_provider(
             &registry,
             &Provider::Anthropic,
             "https://api.anthropic.com/v1",
+            &[],
         )
         .expect("anthropic");
         assert_eq!(anthropic.name(), "anthropic");
@@ -930,6 +1046,7 @@ mod tests {
             &registry,
             &Provider::Anthropic,
             "https://proxy.example.com/v1",
+            &[],
         )
         .expect("custom anthropic");
         assert_eq!(custom.name(), "anthropic");

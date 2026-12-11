@@ -376,6 +376,7 @@ pub async fn chat_completions_handler<
             &selected.api_key,
             &selected.provider,
             proxy_router.allows_localhost(),
+            &selected.headers,
         )
         .await
         {
@@ -596,6 +597,7 @@ pub async fn chat_completions_handler<
         &selected.api_key,
         &selected.provider,
         proxy_router.allows_localhost(),
+        &selected.headers,
     )
     .await
     {

@@ -221,6 +221,111 @@ async fn test_list_provider_presets() {
 }
 
 #[tokio::test]
+async fn test_discover_via_saved_provider_instance_resolves_secret_server_side() {
+    use hyperinfer_core::{CreateProviderInstanceRequest, Database as _};
+
+    let _guard = ENV_MUTEX.lock().await;
+    std::env::set_var("ALLOW_LOCALHOST_UPSTREAMS", "true");
+
+    // Mock upstream: only answers when BOTH the session header and the
+    // bearer key from the saved instance are present.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let ok = request.contains("x-opencode-session: ses_e2e")
+                    && request.contains("authorization: bearer oc_sk-e2e");
+                let (status, body) = if ok {
+                    ("200 OK", r#"{"data":[{"id":"glm-5.3"}]}"#.to_string())
+                } else {
+                    (
+                        "401 Unauthorized",
+                        r#"{"error":"missing headers"}"#.to_string(),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    // Saved instance holding the secret + session header.
+    let db = InMemoryDb::new();
+    let instance = db
+        .create_provider_instance(CreateProviderInstanceRequest {
+            name: "go".to_string(),
+            preset_id: Some("opencode-go".to_string()),
+            kind: Some("gateway".to_string()),
+            base_url: Some(format!("http://{upstream_addr}")),
+            api_key_ref: Some("oc_sk-e2e".to_string()),
+            headers: Some(serde_json::json!({"x-opencode-session": "ses_e2e"})),
+            is_active: true,
+        })
+        .await
+        .unwrap();
+
+    let db_for_resolver = db.clone();
+    let catalog_state = crate::routes::catalog::CatalogState::with_catalog(
+        hyperinfer_core::catalog::ModelCatalog::default(),
+    )
+    .with_provider_resolver(std::sync::Arc::new(move |id| {
+        let db = db_for_resolver.clone();
+        Box::pin(async move { db.get_provider_instance(&id).await.ok().flatten() })
+    }));
+
+    let jwt_secret = "test-secret-12345678901234567890";
+    let app = Router::new()
+        .route(
+            "/v1/admin/catalog/discover",
+            post(crate::routes::catalog::discover_provider_models),
+        )
+        .layer(middleware::from_fn_with_state(
+            std::sync::Arc::new(jwt_secret.to_string()),
+            auth_middleware,
+        ))
+        .with_state(catalog_state);
+    let server = TestServer::new(app);
+
+    let user = User {
+        id: "test-user".to_string(),
+        team_id: "test-team".to_string(),
+        email: "test@example.com".to_string(),
+        role: "admin".to_string(),
+        password_hash: None,
+        created_at: Utc::now(),
+    };
+    let token = create_auth_token(&user, jwt_secret, 3600).unwrap();
+
+    // No key and no base_url in the request — the server resolves both
+    // (plus headers) from the saved instance row.
+    let resp = server
+        .post("/v1/admin/catalog/discover")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(&serde_json::json!({
+            "provider": "opencode-go",
+            "provider_instance_id": instance.id,
+        }))
+        .await;
+    assert_eq!(resp.status_code(), 200, "body: {}", resp.text());
+    let body: serde_json::Value = resp.json();
+    let models = body.as_array().expect("enriched models array");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["id"].as_str().unwrap(), "glm-5.3");
+}
+
+#[tokio::test]
 async fn test_discover_ollama() {
     let _guard = ENV_MUTEX.lock().await;
     std::env::set_var("ALLOW_LOCALHOST_UPSTREAMS", "true");

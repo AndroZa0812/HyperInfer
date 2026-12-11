@@ -173,6 +173,7 @@ pub fn detected_to_deployments(providers: &[DetectedProvider]) -> Vec<CreateDepl
                 provider: provider.provider.clone(),
                 model: model.clone(),
                 api_key_ref: Some(provider.api_key_ref.clone()),
+                provider_instance_id: None,
                 base_url: provider
                     .base_url
                     .clone()
