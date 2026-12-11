@@ -59,6 +59,17 @@ pub struct GatewayStatus {
     pub error: Option<String>,
 }
 
+/// Secret-free summary of one provider instance configured on the gateway
+/// (the server's `GET /v1/providers` view — no base_url, no hints, no keys).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GatewayProviderSummary {
+    pub name: String,
+    pub preset_id: Option<String>,
+    pub kind: String,
+    pub is_active: bool,
+    pub api_key_configured: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TrajectorySyncEvent {
     pub timestamp: DateTime<Utc>,
@@ -422,6 +433,28 @@ impl GatewayClient {
         }
     }
 
+    /// Fetch the gateway's secret-free provider visibility list
+    /// (`GET /v1/providers`). Best-effort configuration sync: inference
+    /// itself still flows through the gateway proxy/models.
+    pub async fn fetch_providers(&self) -> Result<Vec<GatewayProviderSummary>, String> {
+        let mut req = self.http.get(format!("{}/v1/providers", self.base_url));
+        if let Some(key) = &self.api_key {
+            req = req.header("Authorization", format!("Bearer {key}"));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("providers request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("providers returned HTTP {}", resp.status()));
+        }
+        let value: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("failed to parse providers response: {e}"))?;
+        Ok(parse_gateway_providers(&value))
+    }
+
     pub async fn sync_trajectory(&self, payload: &TrajectorySyncPayload) -> Result<(), String> {
         let mut redacted = payload.clone();
         let extra_secrets: Vec<&str> = self
@@ -459,6 +492,43 @@ impl GatewayClient {
                 debug!("trajectory sync failed: {}", e);
             }
         });
+    }
+}
+
+/// Parse a `GET /v1/providers` response tolerantly: bare array or
+/// `{"providers": [...]}` wrapper; missing fields fall back to defaults.
+fn parse_gateway_providers(json: &serde_json::Value) -> Vec<GatewayProviderSummary> {
+    let list = json
+        .as_array()
+        .or_else(|| json.get("providers").and_then(|v| v.as_array()));
+    match list {
+        Some(arr) => arr
+            .iter()
+            .filter_map(|item| {
+                let name = item.get("name")?.as_str()?.to_string();
+                Some(GatewayProviderSummary {
+                    name,
+                    preset_id: item
+                        .get("preset_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    kind: item
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("custom")
+                        .to_string(),
+                    is_active: item
+                        .get("is_active")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                    api_key_configured: item
+                        .get("api_key_configured")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                })
+            })
+            .collect(),
+        None => Vec::new(),
     }
 }
 

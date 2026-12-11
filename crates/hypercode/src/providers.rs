@@ -150,7 +150,49 @@ pub async fn run_providers_command_with_store(
     match cmd {
         ProvidersCommand::List => {
             let cfg = store.load()?;
-            Ok(format_list(&cfg))
+            let mut out = format_list(&cfg);
+            // Configuration visibility sync: when a gateway endpoint is
+            // configured, show the gateway's secret-free provider pool.
+            // Best-effort — a dead gateway never fails the listing.
+            if let Some(gateway) = cfg
+                .settings
+                .endpoints
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("gateway"))
+            {
+                out.push_str(&format!("\nVia gateway ({}):\n", gateway.base_url));
+                match crate::gateway::GatewayClient::new(&gateway.base_url, gateway.api_key.clone())
+                {
+                    Ok(client) => match client.fetch_providers().await {
+                        Ok(providers) => {
+                            if providers.is_empty() {
+                                out.push_str("  (none configured on gateway)\n");
+                            }
+                            for provider in providers.iter().filter(|p| p.is_active) {
+                                let key_marker = if provider.api_key_configured {
+                                    "✔"
+                                } else {
+                                    "—"
+                                };
+                                out.push_str(&format!(
+                                    "  {} [{}] preset:{} key:{}\n",
+                                    provider.name,
+                                    provider.kind,
+                                    provider.preset_id.as_deref().unwrap_or("-"),
+                                    key_marker
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            out.push_str(&format!("  unavailable ({e})\n"));
+                        }
+                    },
+                    Err(e) => {
+                        out.push_str(&format!("  unavailable ({e})\n"));
+                    }
+                }
+            }
+            Ok(out)
         }
         ProvidersCommand::Add {
             preset,
@@ -773,6 +815,65 @@ mod tests {
         .await
         .expect_err("unknown remove");
         assert!(err.contains("Nothing to remove"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_list_shows_via_gateway_section() {
+        let (_tmp, store) = temp_store();
+
+        // Mock gateway: /v1/providers requires the bearer key the endpoint holds.
+        let app = axum::Router::new().route(
+            "/v1/providers",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                let auth_ok = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v == "Bearer vk-gateway-test")
+                    .unwrap_or(false);
+                if !auth_ok {
+                    return (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        axum::Json(serde_json::json!({"error": "unauthorized"})),
+                    );
+                }
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!([
+                        {"name": "nim", "preset_id": "nim", "kind": "custom", "is_active": true, "api_key_configured": true},
+                        {"name": "ollama", "preset_id": "ollama", "kind": "local", "is_active": true, "api_key_configured": false}
+                    ])),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = store.load().unwrap();
+        crate::config::upsert_endpoint(
+            &mut cfg,
+            EndpointConfig {
+                name: "gateway".to_string(),
+                base_url: format!("http://{addr}"),
+                api_key: Some("vk-gateway-test".to_string()),
+                kind: Some("gateway".to_string()),
+                headers: None,
+            },
+        )
+        .unwrap();
+        store.save(&cfg).unwrap();
+
+        let out = run_providers_command_with_store(&store, ProvidersCommand::List)
+            .await
+            .unwrap();
+        assert!(out.contains("Via gateway"), "{out}");
+        assert!(out.contains("nim [custom]"), "{out}");
+        assert!(
+            !out.contains("vk-gateway-test"),
+            "gateway key must never print: {out}"
+        );
     }
 
     #[tokio::test]

@@ -315,7 +315,7 @@ pub async fn list_openai_models<D: Database>(
 }
 
 /// Resolve caller identity from headers.
-async fn resolve_caller<D: Database>(
+pub(crate) async fn resolve_caller<D: Database>(
     state: &ModelsRouteState<D>,
     headers: &axum::http::HeaderMap,
 ) -> CallerIdentity {
@@ -349,7 +349,7 @@ async fn resolve_caller<D: Database>(
     CallerIdentity::Anonymous
 }
 
-enum CallerIdentity {
+pub(crate) enum CallerIdentity {
     Anonymous,
     ApiKey {
         team_id: String,

@@ -384,6 +384,10 @@ where
 
     let catalog_public_router = Router::new()
         .route("/v1/models", get(catalog::list_openai_models::<D>))
+        .route(
+            "/v1/providers",
+            get(provider_instances::list_public_providers::<D>),
+        )
         .with_state(catalog::ModelsRouteState {
             db: state.db.clone(),
             catalog: catalog_state.clone(),

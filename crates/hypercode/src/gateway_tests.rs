@@ -361,6 +361,34 @@ async fn start_mock_gateway_no_pii_flag() -> String {
     format!("http://{}", addr)
 }
 
+#[test]
+fn test_parse_gateway_providers_shapes() {
+    // Bare array (the server's shape).
+    let bare = serde_json::json!([
+        {"name": "nim", "preset_id": "nim", "kind": "custom", "is_active": true, "api_key_configured": true}
+    ]);
+    let parsed = parse_gateway_providers(&bare);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].name, "nim");
+    assert_eq!(parsed[0].preset_id.as_deref(), Some("nim"));
+    assert_eq!(parsed[0].kind, "custom");
+    assert!(parsed[0].api_key_configured);
+
+    // Wrapped object + defaults for missing fields.
+    let wrapped = serde_json::json!({"providers": [{"name": "ollama"}]});
+    let parsed = parse_gateway_providers(&wrapped);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].name, "ollama");
+    assert_eq!(parsed[0].preset_id, None);
+    assert_eq!(parsed[0].kind, "custom");
+    assert!(parsed[0].is_active);
+    assert!(!parsed[0].api_key_configured);
+
+    // Garbage shapes parse to empty, never panic.
+    assert!(parse_gateway_providers(&serde_json::json!({"nope": 1})).is_empty());
+    assert!(parse_gateway_providers(&serde_json::json!(42)).is_empty());
+}
+
 #[tokio::test]
 async fn test_gateway_probe_pii_redaction_false_when_unreported() {
     let base_url = start_mock_gateway_no_pii_flag().await;

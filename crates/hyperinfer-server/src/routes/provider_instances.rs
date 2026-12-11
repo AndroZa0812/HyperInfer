@@ -7,7 +7,7 @@
 
 use axum::{
     extract::{Json, Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use chrono::{DateTime, Utc};
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::auth::RequireAdmin;
+use crate::routes::catalog::{resolve_caller, CallerIdentity, ModelsRouteState};
 
 /// REST DTOs mirror the core request types (core stays utoipa-free).
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -438,6 +439,61 @@ pub async fn delete_provider_instance<D: Database, C: ConfigStore>(
     }
 }
 
+/// Client-visible summary of a configured instance: visibility only —
+/// deliberately carries NO `base_url`, `masked_hint`, `api_key_ref`, or
+/// `headers` (internal topology stays admin-only).
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicProviderInstanceView {
+    pub name: String,
+    pub preset_id: Option<String>,
+    pub kind: String,
+    pub is_active: bool,
+    pub api_key_configured: bool,
+}
+
+impl From<&ProviderInstance> for PublicProviderInstanceView {
+    fn from(instance: &ProviderInstance) -> Self {
+        Self {
+            name: instance.name.clone(),
+            preset_id: instance.preset_id.clone(),
+            kind: instance.kind.clone(),
+            is_active: instance.is_active,
+            api_key_configured: instance
+                .api_key_ref
+                .as_deref()
+                .map(|k| !k.trim().is_empty())
+                .unwrap_or(false),
+        }
+    }
+}
+
+/// `GET /v1/providers` — secret-free visibility for connected clients
+/// (virtual API key or JWT required; anonymous callers are rejected).
+pub async fn list_public_providers<D: Database>(
+    State(state): State<ModelsRouteState<D>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    match resolve_caller(&state, &headers).await {
+        CallerIdentity::Anonymous => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "authentication required"})),
+        )
+            .into_response(),
+        _ => match state.db.list_provider_instances().await {
+            Ok(instances) => {
+                let mut views: Vec<PublicProviderInstanceView> = instances
+                    .iter()
+                    .filter(|i| i.is_active)
+                    .map(PublicProviderInstanceView::from)
+                    .collect();
+                views.sort_by_key(|v| v.name.to_lowercase());
+                Json(views).into_response()
+            }
+            Err(e) => map_db_error(e, "Provider instance not found"),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,6 +590,83 @@ mod tests {
         let mut req = base.clone();
         req.base_url = None;
         assert!(resolve_create_fields(&req).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_list_public_providers_requires_auth_and_hides_topology() {
+        use crate::auth::create_auth_token;
+        use crate::routes::catalog::{CatalogState, ModelsRouteState};
+        use crate::standalone::InMemoryDb;
+        use axum::{routing::get, Router};
+        use axum_test::TestServer;
+        use hyperinfer_core::{Database as _, User};
+        use std::sync::Arc;
+
+        let db = InMemoryDb::new();
+        db.create_provider_instance(CreateProviderInstanceRequest {
+            name: "nim".to_string(),
+            preset_id: Some("nim".to_string()),
+            kind: Some("custom".to_string()),
+            base_url: Some("https://integrate.api.nvidia.com/v1".to_string()),
+            api_key_ref: Some("nvapi-secret".to_string()),
+            headers: None,
+            is_active: true,
+        })
+        .await
+        .unwrap();
+        db.create_provider_instance(CreateProviderInstanceRequest {
+            name: "retired".to_string(),
+            preset_id: None,
+            kind: Some("custom".to_string()),
+            base_url: Some("https://retired.example.com".to_string()),
+            api_key_ref: None,
+            headers: None,
+            is_active: false,
+        })
+        .await
+        .unwrap();
+
+        let secret = "test-secret-12345678901234567890";
+        let app = Router::new()
+            .route("/v1/providers", get(list_public_providers::<InMemoryDb>))
+            .with_state(ModelsRouteState {
+                db,
+                catalog: CatalogState::new(),
+                jwt_secret: Arc::new(secret.to_string()),
+            });
+        let server = TestServer::new(app);
+
+        // Anonymous -> 401, no topology leaked.
+        let unauth = server.get("/v1/providers").await;
+        assert_eq!(unauth.status_code(), 401);
+        assert!(!unauth.text().contains("integrate.api.nvidia.com"));
+
+        // JWT caller -> 200, active only, secret-free fields only.
+        let user = User {
+            id: "user-1".to_string(),
+            team_id: "team-1".to_string(),
+            email: "u@example.com".to_string(),
+            role: "user".to_string(),
+            password_hash: None,
+            created_at: Utc::now(),
+        };
+        let token = create_auth_token(&user, secret, 3600).unwrap();
+        let resp = server
+            .get("/v1/providers")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        assert_eq!(resp.status_code(), 200, "body: {}", resp.text());
+        let body: serde_json::Value = resp.json();
+        let arr = body.as_array().expect("providers array");
+        assert_eq!(arr.len(), 1, "inactive instance must be excluded: {body}");
+        assert_eq!(arr[0]["name"].as_str().unwrap(), "nim");
+        assert!(arr[0]["api_key_configured"].as_bool().unwrap());
+        for forbidden in ["base_url", "masked_hint", "api_key_ref", "headers"] {
+            assert!(
+                arr[0].get(forbidden).is_none(),
+                "public view must not contain {forbidden}: {body}"
+            );
+        }
     }
 
     #[test]
