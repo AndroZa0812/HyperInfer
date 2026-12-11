@@ -73,6 +73,7 @@ pub struct CliOptions {
     pub models_search: Option<String>,
     pub login_command: Option<LoginCommand>,
     pub update_command: Option<UpdateCommand>,
+    pub providers_command: Option<crate::providers::ProvidersCommand>,
     pub resume: Option<String>,
     pub worktree: Option<String>,
     pub max_cost_usd: Option<f64>,
@@ -109,6 +110,7 @@ impl Default for CliOptions {
             models_search: None,
             login_command: None,
             update_command: None,
+            providers_command: None,
             resume: None,
             worktree: None,
             max_cost_usd: None,
@@ -474,6 +476,82 @@ impl CliOptions {
                         yes,
                     });
                 }
+                "providers" if opts.prompt.is_none() && opts.providers_command.is_none() => {
+                    // providers [list|add <preset>|use <name>|remove <name>]
+                    // [add flags: --url --name --key --no-probe]
+                    let mut verb = "list".to_string();
+                    let mut target: Option<String> = None;
+                    let mut url = None;
+                    let mut name = None;
+                    let mut key = None;
+                    let mut no_probe = false;
+                    while i + 1 < args.len() {
+                        i += 1;
+                        let arg = args[i].clone();
+                        match arg.as_str() {
+                            "list" => verb = "list".to_string(),
+                            "add" | "use" | "remove" => {
+                                let which = arg.as_str();
+                                verb = which.to_string();
+                                if i + 1 < args.len() {
+                                    i += 1;
+                                    target = Some(args[i].clone());
+                                } else if which != "add" {
+                                    return Err(format!("'{}' requires a name.", which));
+                                }
+                                // Interactive `add` with no preset is valid.
+                            }
+                            "--url" => {
+                                i += 1;
+                                if i >= args.len() {
+                                    return Err("Missing value for --url".to_string());
+                                }
+                                url = Some(args[i].clone());
+                            }
+                            "--name" => {
+                                i += 1;
+                                if i >= args.len() {
+                                    return Err("Missing value for --name".to_string());
+                                }
+                                name = Some(args[i].clone());
+                            }
+                            "--key" => {
+                                i += 1;
+                                if i >= args.len() {
+                                    return Err("Missing value for --key".to_string());
+                                }
+                                key = Some(args[i].clone());
+                            }
+                            "--no-probe" => no_probe = true,
+                            other => {
+                                return Err(format!(
+                                    "Unknown argument '{}' after 'providers'. Usage: hypercode \
+                                     providers [list|add <preset>|use <name>|remove <name>]",
+                                    other
+                                ));
+                            }
+                        }
+                    }
+                    if (verb == "use" || verb == "remove") && target.is_none() {
+                        return Err(format!("'{}' requires a name.", verb));
+                    }
+                    opts.providers_command = Some(match verb.as_str() {
+                        "add" => crate::providers::ProvidersCommand::Add {
+                            preset: target,
+                            name,
+                            url,
+                            key,
+                            no_probe,
+                        },
+                        "use" => crate::providers::ProvidersCommand::Use {
+                            name: target.expect("checked above"),
+                        },
+                        "remove" => crate::providers::ProvidersCommand::Remove {
+                            name: target.expect("checked above"),
+                        },
+                        _ => crate::providers::ProvidersCommand::List,
+                    });
+                }
                 positional => {
                     // Treat trailing positional argument as single-shot prompt if `-p` wasn't set
                     if opts.prompt.is_none() {
@@ -496,6 +574,7 @@ HyperCode — Provider-agnostic coding agent harness built on HyperInfer
 
 USAGE:
     hypercode [OPTIONS] [PROMPT]
+    hypercode providers [list|add <preset>|use <name>|remove <name>]
     hypercode config list|set|unset|path
     hypercode models [--provider <NAME>] [--search <TERM>]
     hypercode login --gateway <url> --key <vkey>
@@ -558,6 +637,7 @@ REPL COMMANDS:
     /model editor <name>         Set the editor model
     /model compaction <name>     Set the compaction model
     /config list|set|unset|path  Manage configuration
+    /providers                  List connected providers and presets
     /reset                       Clear conversation history (keeps system prompt)
     /skills [name]               List available skills or load one
     /update [--check|--version <ver>|--yes]
@@ -901,6 +981,31 @@ pub fn format_redacted_config(view: &crate::config::RedactedConfigView) -> Strin
         } else {
             out.push_str(&format!("  {} = not configured\n", name));
         }
+    }
+    out.push_str("\nEndpoints:\n");
+    if view.endpoints.is_empty() {
+        out.push_str("  (none)\n");
+    }
+    for endpoint in &view.endpoints {
+        let star = if view
+            .default_endpoint
+            .as_deref()
+            .map(|d| d.eq_ignore_ascii_case(&endpoint.name))
+            .unwrap_or(false)
+        {
+            " ★"
+        } else {
+            ""
+        };
+        let key_display = if endpoint.api_key_configured {
+            endpoint.masked_key.as_deref().unwrap_or("[redacted]")
+        } else {
+            "—"
+        };
+        out.push_str(&format!(
+            "  {} [{}] {} key: {}{}\n",
+            endpoint.name, endpoint.kind, endpoint.base_url, key_display, star
+        ));
     }
     out
 }
@@ -1333,6 +1438,13 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         return Ok(());
     }
 
+    // Handle providers subcommand before building any LLM client
+    if let Some(ref cmd) = opts.providers_command {
+        let out = crate::providers::run_providers_command(cmd.clone()).await?;
+        println!("{}", out);
+        return Ok(());
+    }
+
     // Load persisted config and resolve effective runtime config
     let store =
         ConfigStore::default_location().unwrap_or_else(|_| ConfigStore::new(PathBuf::from(".")));
@@ -1759,6 +1871,8 @@ mod tests {
             local_url: "http://localhost:8080".to_string(),
             gateway_url: "https://gateway.example.com".to_string(),
             custom_base_url: None,
+            endpoints: Vec::new(),
+            default_endpoint: None,
             providers: RedactedProviders {
                 openai: ProviderSecretStatus {
                     configured: true,
@@ -1814,6 +1928,41 @@ mod tests {
         let view = make_redacted_view(None);
         let output = format_redacted_config(&view);
         assert!(output.contains("(none)"));
+    }
+
+    #[test]
+    fn test_format_redacted_config_lists_endpoints() {
+        let mut view = make_redacted_view(None);
+        view.endpoints = vec![
+            crate::config::EndpointStatus {
+                name: "nim".to_string(),
+                base_url: "https://integrate.api.nvidia.com/v1".to_string(),
+                kind: "custom".to_string(),
+                api_key_configured: true,
+                masked_key: Some("nvap...cret".to_string()),
+            },
+            crate::config::EndpointStatus {
+                name: "ollama".to_string(),
+                base_url: "http://127.0.0.1:11434".to_string(),
+                kind: "local".to_string(),
+                api_key_configured: false,
+                masked_key: None,
+            },
+        ];
+        view.default_endpoint = Some("nim".to_string());
+
+        let output = format_redacted_config(&view);
+        assert!(output.contains("Endpoints:"), "{output}");
+        assert!(
+            output.contains("nim [custom] https://integrate.api.nvidia.com/v1"),
+            "{output}"
+        );
+        assert!(output.contains("nvap...cret"), "{output}");
+        assert!(output.contains("★"), "{output}");
+        assert!(
+            output.contains("ollama [local] http://127.0.0.1:11434 key: —"),
+            "{output}"
+        );
     }
 
     #[test]

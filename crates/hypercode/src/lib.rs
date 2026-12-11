@@ -58,6 +58,8 @@ pub mod tools;
 pub mod updater;
 pub mod worktree;
 pub use worktree::{WorktreeError, WorktreeInfo, WorktreeManager, WorktreeStatus};
+pub mod providers;
+pub use providers::{run_providers_command, ProvidersCommand};
 pub mod tui;
 pub mod tui_markdown;
 pub mod web;

@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod cost;
 pub mod error;
 pub mod plugin;
+pub mod provider_presets;
 pub mod rate_limiting;
 pub mod redaction;
 pub mod redaction_smart;
@@ -25,6 +26,9 @@ pub use catalog::{
 pub use cost::{CostCalculator, TokenCostWeights, WeightedUsage};
 pub use error::{ConfigError, DbError, HyperInferError};
 pub use plugin::{GatewayPlugin, PluginAction, PluginContext, PluginPipeline};
+pub use provider_presets::{
+    builtin_provider_presets, find_provider_preset, PresetKind, ProviderPreset, TokenizerCapability,
+};
 pub use rate_limiting::{RateLimiter, USAGE_REQUESTS_KEY_PREFIX, USAGE_TOKENS_KEY_PREFIX};
 pub use redaction::{
     PlaceholderFormat, RedactionConfig, RedactionPlugin, RedactionVault, SmartRedactionBackend,

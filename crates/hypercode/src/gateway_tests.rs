@@ -259,9 +259,16 @@ async fn test_cli_login_parse_and_run() {
     assert!(output.contains("Dashboard: https://fleet.example.com"));
 
     let persisted = store.load().unwrap();
+    let gateway = persisted
+        .settings
+        .endpoints
+        .iter()
+        .find(|e| e.name == "gateway")
+        .expect("gateway endpoint record");
+    assert_eq!(gateway.api_key.as_deref(), Some("vk_cli_run_secret"));
     assert_eq!(
-        persisted.credentials.gateway_api_key,
-        Some("vk_cli_run_secret".to_string())
+        persisted.credentials.gateway_api_key, None,
+        "login key must live in the endpoint record, not the legacy credential slot"
     );
 }
 

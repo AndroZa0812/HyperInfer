@@ -76,53 +76,31 @@ pub async fn discover_models_from_config(
         }
     }
 
-    // Discover from local endpoint
-    if let Some(url) = &effective.local_url {
-        let api_key = effective
-            .credentials
-            .local_api_key
+    // Discover from every named endpoint (labels = endpoint names).
+    for endpoint in &effective.endpoints {
+        let api_key = endpoint
+            .api_key
             .clone()
-            .unwrap_or_else(|| "local".to_string());
-        match discover_endpoint_models(
-            url,
+            .unwrap_or_else(|| format!("endpoint:{}", endpoint.name));
+        let headers: Vec<(String, String)> = endpoint
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        match discover_endpoint_models_with_headers(
+            &endpoint.base_url,
             Some(&api_key),
-            "local",
+            &endpoint.name,
             std::time::Duration::from_secs(5),
+            &headers,
         )
         .await
         {
             Ok(models) => all_models.extend(models),
-            Err(e) => eprintln!("Warning: failed to discover local models: {}", e),
-        }
-    }
-
-    // Discover from gateway endpoint
-    if let Some(url) = &effective.gateway_url {
-        match discover_endpoint_models(
-            url,
-            effective.credentials.gateway_api_key.as_deref(),
-            "gateway",
-            std::time::Duration::from_secs(5),
-        )
-        .await
-        {
-            Ok(models) => all_models.extend(models),
-            Err(e) => eprintln!("Warning: failed to discover gateway models: {}", e),
-        }
-    }
-
-    // Discover from custom endpoint
-    if let Some(url) = &effective.custom_base_url {
-        match discover_endpoint_models(
-            url,
-            effective.credentials.custom_api_key.as_deref(),
-            "custom",
-            std::time::Duration::from_secs(5),
-        )
-        .await
-        {
-            Ok(models) => all_models.extend(models),
-            Err(e) => eprintln!("Warning: failed to discover custom models: {}", e),
+            Err(e) => eprintln!(
+                "Warning: failed to discover '{}' endpoint models: {}",
+                endpoint.name, e
+            ),
         }
     }
 
@@ -136,6 +114,18 @@ pub async fn discover_endpoint_models(
     label: &str,
     timeout: std::time::Duration,
 ) -> Result<Vec<DiscoveredModel>, String> {
+    discover_endpoint_models_with_headers(url, api_key, label, timeout, &[]).await
+}
+
+/// [`discover_endpoint_models`] with extra request headers (e.g. a preset's
+/// `x-opencode-session`) attached to the models request.
+pub async fn discover_endpoint_models_with_headers(
+    url: &str,
+    api_key: Option<&str>,
+    label: &str,
+    timeout: std::time::Duration,
+    extra_headers: &[(String, String)],
+) -> Result<Vec<DiscoveredModel>, String> {
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .build()
@@ -144,6 +134,10 @@ pub async fn discover_endpoint_models(
     let base = crate::config::normalize_endpoint_url(url);
     let endpoint = format!("{}/v1/models", base);
     let mut request = client.get(&endpoint);
+    // Extras first so they can never clobber Authorization.
+    for (name, value) in extra_headers {
+        request = request.header(name, value);
+    }
 
     if let Some(key) = api_key {
         request = request.bearer_auth(key);
@@ -422,19 +416,31 @@ pub async fn discover_models_detailed(
     let mut response = ModelDiscoveryResponse::default();
     let timeout = std::time::Duration::from_secs(5);
 
-    // Discover from local endpoint
-    if let Some(url) = &effective.local_url {
-        let api_key = effective
-            .credentials
-            .local_api_key
+    // Discover from every named endpoint (labels = endpoint names).
+    for endpoint in &effective.endpoints {
+        let api_key = endpoint
+            .api_key
             .clone()
-            .unwrap_or_else(|| "local".to_string());
-        match discover_endpoint_models(url, Some(&api_key), "local", timeout).await {
+            .unwrap_or_else(|| format!("endpoint:{}", endpoint.name));
+        let headers: Vec<(String, String)> = endpoint
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        match discover_endpoint_models_with_headers(
+            &endpoint.base_url,
+            Some(&api_key),
+            &endpoint.name,
+            timeout,
+            &headers,
+        )
+        .await
+        {
             Ok(models) => {
                 for m in models {
                     response.models.push(DiscoveredModelInfo {
                         id: m.id,
-                        provider: "local".to_string(),
+                        provider: endpoint.name.clone(),
                         display_name: m.display_name,
                         context_window: m.context_window,
                         max_output_tokens: None,
@@ -443,59 +449,7 @@ pub async fn discover_models_detailed(
                 }
             }
             Err(e) => {
-                response.warnings.push(format!("local: {}", e));
-            }
-        }
-    }
-
-    // Discover from gateway
-    if let Some(url) = &effective.gateway_url {
-        let api_key = effective
-            .credentials
-            .gateway_api_key
-            .clone()
-            .unwrap_or_else(|| "gateway".to_string());
-        match discover_endpoint_models(url, Some(&api_key), "gateway", timeout).await {
-            Ok(models) => {
-                for m in models {
-                    response.models.push(DiscoveredModelInfo {
-                        id: m.id,
-                        provider: "gateway".to_string(),
-                        display_name: m.display_name,
-                        context_window: m.context_window,
-                        max_output_tokens: None,
-                        source: "live".to_string(),
-                    });
-                }
-            }
-            Err(e) => {
-                response.warnings.push(format!("gateway: {}", e));
-            }
-        }
-    }
-
-    // Discover from custom endpoint
-    if let Some(url) = &effective.custom_base_url {
-        let api_key = effective
-            .credentials
-            .custom_api_key
-            .clone()
-            .unwrap_or_else(|| "custom".to_string());
-        match discover_endpoint_models(url, Some(&api_key), "custom", timeout).await {
-            Ok(models) => {
-                for m in models {
-                    response.models.push(DiscoveredModelInfo {
-                        id: m.id,
-                        provider: "custom".to_string(),
-                        display_name: m.display_name,
-                        context_window: m.context_window,
-                        max_output_tokens: None,
-                        source: "live".to_string(),
-                    });
-                }
-            }
-            Err(e) => {
-                response.warnings.push(format!("custom: {}", e));
+                response.warnings.push(format!("{}: {}", endpoint.name, e));
             }
         }
     }
@@ -855,9 +809,15 @@ mod tests {
             editor_model: None,
             compaction_model: None,
             approval_mode: crate::agent::ApprovalMode::AutoApprove,
-            local_url: Some(url),
-            gateway_url: None,
-            custom_base_url: None,
+            endpoints: vec![crate::config::EffectiveEndpoint {
+                name: "local".to_string(),
+                base_url: url,
+                api_key: None,
+                kind: "local".to_string(),
+                headers: Default::default(),
+                source: "file",
+            }],
+            default_endpoint: None,
             credentials: crate::config::HyperCodeCredentials {
                 openai_api_key: None,
                 anthropic_api_key: None,
@@ -922,17 +882,33 @@ mod tests {
             editor_model: None,
             compaction_model: None,
             approval_mode: crate::agent::ApprovalMode::AutoApprove,
-            local_url: None,
-            gateway_url: Some(gateway_url),
-            custom_base_url: Some(custom_url),
+            endpoints: vec![
+                crate::config::EffectiveEndpoint {
+                    name: "gateway".to_string(),
+                    base_url: gateway_url,
+                    api_key: Some("test-gateway-key".to_string()),
+                    kind: "gateway".to_string(),
+                    headers: Default::default(),
+                    source: "file",
+                },
+                crate::config::EffectiveEndpoint {
+                    name: "custom".to_string(),
+                    base_url: custom_url,
+                    api_key: Some("test-custom-key".to_string()),
+                    kind: "custom".to_string(),
+                    headers: Default::default(),
+                    source: "file",
+                },
+            ],
+            default_endpoint: None,
             credentials: crate::config::HyperCodeCredentials {
                 openai_api_key: None,
                 anthropic_api_key: None,
                 gemini_api_key: None,
                 antigravity_api_key: None,
                 local_api_key: None,
-                gateway_api_key: Some("test-gateway-key".to_string()),
-                custom_api_key: Some("test-custom-key".to_string()),
+                gateway_api_key: None,
+                custom_api_key: None,
             },
         };
 
