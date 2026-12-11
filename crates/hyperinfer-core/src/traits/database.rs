@@ -809,7 +809,8 @@ pub struct CreateProviderInstanceRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateProviderInstanceRequest {
     pub name: Option<String>,
-    pub preset_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub preset_id: Option<Option<String>>,
     pub kind: Option<String>,
     pub base_url: Option<String>,
     #[serde(default, deserialize_with = "deserialize_some")]
@@ -861,5 +862,11 @@ mod tests {
             set.api_key_ref,
             Some(Some("env:NVIDIA_API_KEY".to_string()))
         );
+
+        // preset_id follows the same omitted-vs-null contract (clearable).
+        assert_eq!(omitted.preset_id, None);
+        let cleared_preset: UpdateProviderInstanceRequest =
+            serde_json::from_str(r#"{"preset_id":null}"#).unwrap();
+        assert_eq!(cleared_preset.preset_id, Some(None));
     }
 }

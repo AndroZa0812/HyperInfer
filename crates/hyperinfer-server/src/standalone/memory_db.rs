@@ -1006,7 +1006,7 @@ impl Database for InMemoryDb {
         if store
             .providers
             .iter()
-            .any(|p| p.name.eq_ignore_ascii_case(&req.name))
+            .any(|p| p.name.to_lowercase() == req.name.to_lowercase())
         {
             return Err(DbError::UniqueViolation(format!(
                 "provider name: {}",
@@ -1046,7 +1046,7 @@ impl Database for InMemoryDb {
             if store
                 .providers
                 .iter()
-                .any(|p| p.id != id && p.name.eq_ignore_ascii_case(name))
+                .any(|p| p.id != id && p.name.to_lowercase() == name.to_lowercase())
             {
                 return Err(DbError::UniqueViolation(format!("provider name: {}", name)));
             }
@@ -1056,7 +1056,8 @@ impl Database for InMemoryDb {
             instance.name = name;
         }
         if let Some(preset_id) = req.preset_id {
-            instance.preset_id = Some(preset_id);
+            // Double-option: explicit null clears the preset.
+            instance.preset_id = preset_id;
         }
         if let Some(kind) = req.kind {
             instance.kind = kind;
@@ -1334,6 +1335,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cleared.api_key_ref, None);
+
+        // Explicit null clears the preset (double-option semantics).
+        let preset_cleared = db
+            .update_provider_instance(
+                &created.id,
+                UpdateProviderInstanceRequest {
+                    preset_id: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(preset_cleared.preset_id, None);
 
         db.delete_provider_instance(&created.id).await.unwrap();
         assert!(db

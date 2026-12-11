@@ -69,8 +69,8 @@ where
 pub struct UpdateProviderInstanceRequestBody {
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
-    pub preset_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub preset_id: Option<Option<String>>,
     #[serde(default)]
     pub kind: Option<String>,
     #[serde(default)]
@@ -159,7 +159,7 @@ pub fn validate_instance_name(name: &str) -> Result<(), String> {
     if trimmed.chars().any(char::is_whitespace) {
         return Err(format!("name must not contain whitespace: {name:?}"));
     }
-    if RESERVED_INSTANCE_NAMES.contains(&trimmed.to_ascii_lowercase().as_str()) {
+    if RESERVED_INSTANCE_NAMES.contains(&trimmed.to_lowercase().as_str()) {
         return Err(format!(
             "'{trimmed}' is reserved for a built-in provider; pick another name"
         ));
@@ -202,6 +202,7 @@ pub fn resolve_create_fields(
     req: &CreateProviderInstanceRequest,
 ) -> Result<ResolvedProviderFields, String> {
     validate_instance_name(&req.name)?;
+    validate_headers(&req.headers)?;
 
     let preset = match &req.preset_id {
         Some(id) => {
@@ -250,24 +251,53 @@ pub fn resolve_create_fields(
     })
 }
 
-fn validate_update_fields(req: &UpdateProviderInstanceRequest) -> Result<Option<String>, String> {
-    if let Some(name) = &req.name {
-        validate_instance_name(name)?;
+/// Headers must be a string→string JSON object with parseable header
+/// names/values, or they would be silently dropped at request time.
+fn validate_headers(headers: &Option<serde_json::Value>) -> Result<(), String> {
+    use std::str::FromStr;
+    let Some(value) = headers else {
+        return Ok(());
+    };
+    let Some(obj) = value.as_object() else {
+        return Err("headers must be a JSON object".to_string());
+    };
+    for (name, val) in obj {
+        reqwest::header::HeaderName::from_str(name)
+            .map_err(|_| format!("invalid header name '{name}'"))?;
+        let s = val
+            .as_str()
+            .ok_or_else(|| format!("header '{name}' value must be a string"))?;
+        reqwest::header::HeaderValue::from_str(s)
+            .map_err(|_| format!("invalid value for header '{name}'"))?;
+    }
+    Ok(())
+}
+
+fn validate_update_fields(
+    req: &mut UpdateProviderInstanceRequest,
+) -> Result<Option<String>, String> {
+    if let Some(name) = req.name.clone() {
+        validate_instance_name(&name)?;
+        req.name = Some(name.trim().to_string());
     }
     if let Some(kind) = &req.kind {
         validate_kind_value(kind)?;
     }
-    if let Some(url) = &req.base_url {
-        validate_url(url)?;
+    if let Some(url) = req.base_url.clone() {
+        req.base_url = Some(validate_url(&url)?);
     }
-    // Returns the preset kind when preset_id is being set (for kind prefill).
+    if let Some(Some(headers)) = &req.headers {
+        validate_headers(&Some(headers.clone()))?;
+    }
+    // Returns the preset kind when a preset is being set (for kind prefill).
+    // Explicit null (Some(None)) clears the preset and prefills nothing.
     match &req.preset_id {
-        Some(id) => {
+        Some(Some(id)) => {
             let preset =
                 find_provider_preset(id).ok_or_else(|| format!("unknown preset_id '{id}'"))?;
             Ok(Some(kind_str(preset.kind).to_string()))
         }
-        None => Ok(None),
+        _ => Ok(None),
     }
 }
 
@@ -396,7 +426,7 @@ pub async fn update_provider_instance<D: Database, C: ConfigStore>(
     Json(body): Json<UpdateProviderInstanceRequestBody>,
 ) -> impl IntoResponse {
     let mut req: UpdateProviderInstanceRequest = body.into();
-    let preset_kind = match validate_update_fields(&req) {
+    let preset_kind = match validate_update_fields(&mut req) {
         Ok(k) => k,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
@@ -590,6 +620,13 @@ mod tests {
         let mut req = base.clone();
         req.base_url = None;
         assert!(resolve_create_fields(&req).is_err());
+        // Malformed headers (non-string value / invalid name) fail at save.
+        let mut req = base.clone();
+        req.headers = Some(serde_json::json!({"x-num": 3}));
+        assert!(resolve_create_fields(&req).is_err());
+        let mut req = base.clone();
+        req.headers = Some(serde_json::json!({"bad name": "v"}));
+        assert!(resolve_create_fields(&req).is_err());
     }
 
     #[tokio::test]
@@ -630,7 +667,7 @@ mod tests {
         let app = Router::new()
             .route("/v1/providers", get(list_public_providers::<InMemoryDb>))
             .with_state(ModelsRouteState {
-                db,
+                db: db.clone(),
                 catalog: CatalogState::new(),
                 jwt_secret: Arc::new(secret.to_string()),
             });
@@ -667,6 +704,22 @@ mod tests {
                 "public view must not contain {forbidden}: {body}"
             );
         }
+
+        // A virtual API key caller is authenticated too (HyperCode's
+        // gateway mode presents exactly this credential class).
+        db.create_api_key(
+            &hyperinfer_core::hash_key("vk-provider-test"),
+            "user-1",
+            "team-1",
+            Some("test".to_string()),
+        )
+        .await
+        .unwrap();
+        let vk_resp = server
+            .get("/v1/providers")
+            .add_header("Authorization", "Bearer vk-provider-test")
+            .await;
+        assert_eq!(vk_resp.status_code(), 200, "body: {}", vk_resp.text());
     }
 
     #[test]
@@ -679,5 +732,136 @@ mod tests {
         let json = serde_json::to_string(&view).unwrap();
         assert!(!json.contains("nvapi-super-secret"), "{json}");
         assert!(!json.contains("api_key_ref"), "{json}");
+    }
+
+    #[tokio::test]
+    async fn test_provider_instances_http_crud_write_only_semantics() {
+        use crate::auth::{auth_middleware, create_auth_token};
+        use crate::standalone::{InMemoryConfigStore, InMemoryDb};
+        use axum::{middleware, routing::get, Router};
+        use axum_test::TestServer;
+        use hyperinfer_core::{Config, PluginPipeline, User};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tokio::sync::RwLock;
+
+        let secret = "provider-crud-secret-1234567890";
+        let runtime_config = Arc::new(RwLock::new(Config {
+            api_keys: HashMap::new(),
+            routing_rules: Vec::new(),
+            quotas: HashMap::new(),
+            model_aliases: HashMap::new(),
+            default_provider: None,
+        }));
+        let state = AppState {
+            config: runtime_config.clone(),
+            db: InMemoryDb::new(),
+            config_manager: InMemoryConfigStore::new(runtime_config),
+            admin_token: Arc::new("admin-tok".to_string()),
+            jwt_secret: Arc::new(secret.to_string()),
+            proxy_router: None,
+            rate_limiter: None,
+            plugins: PluginPipeline::new(),
+        };
+        let app = Router::new()
+            .route(
+                "/v1/admin/provider-instances",
+                get(list_provider_instances).post(create_provider_instance),
+            )
+            .route(
+                "/v1/admin/provider-instances/{id}",
+                get(get_provider_instance)
+                    .put(update_provider_instance)
+                    .delete(delete_provider_instance),
+            )
+            .layer(middleware::from_fn_with_state(
+                state.jwt_secret.clone(),
+                auth_middleware,
+            ))
+            .with_state(state);
+        let server = TestServer::new(app);
+
+        let mk_user = |role: &str| User {
+            id: format!("u-{role}"),
+            team_id: "t-1".to_string(),
+            email: format!("{role}@example.com"),
+            role: role.to_string(),
+            password_hash: None,
+            created_at: Utc::now(),
+        };
+        let admin_token = create_auth_token(&mk_user("admin"), secret, 3600).unwrap();
+        let member_token = create_auth_token(&mk_user("user"), secret, 3600).unwrap();
+        let auth = |t: &str| format!("Bearer {t}");
+
+        // Non-admin cannot create.
+        let resp = server
+            .post("/v1/admin/provider-instances")
+            .add_header("Authorization", auth(&member_token))
+            .json(&serde_json::json!({"name": "nim", "preset_id": "nim", "api_key_ref": "nvapi-http-secret"}))
+            .await;
+        assert_eq!(resp.status_code(), 403);
+
+        // Admin creates via preset; raw key never echoed.
+        let resp = server
+            .post("/v1/admin/provider-instances")
+            .add_header("Authorization", auth(&admin_token))
+            .json(&serde_json::json!({"name": "nim", "preset_id": "nim", "api_key_ref": "nvapi-http-secret"}))
+            .await;
+        assert_eq!(resp.status_code(), 201, "body: {}", resp.text());
+        let created: serde_json::Value = resp.json();
+        assert!(!resp.text().contains("nvapi-http-secret"));
+        assert_eq!(created["preset_id"].as_str().unwrap(), "nim");
+        assert_eq!(created["kind"].as_str().unwrap(), "custom");
+        assert!(created["api_key_configured"].as_bool().unwrap());
+        let id = created["id"].as_str().unwrap().to_string();
+
+        // Second instance for the duplicate-rename check.
+        let resp = server
+            .post("/v1/admin/provider-instances")
+            .add_header("Authorization", auth(&admin_token))
+            .json(&serde_json::json!({"name": "ollama", "base_url": "https://ollama.example.com"}))
+            .await;
+        assert_eq!(resp.status_code(), 201, "body: {}", resp.text());
+
+        // Blank api_key_ref on PUT keeps the stored secret.
+        let resp = server
+            .put(&format!("/v1/admin/provider-instances/{id}"))
+            .add_header("Authorization", auth(&admin_token))
+            .json(&serde_json::json!({"api_key_ref": ""}))
+            .await;
+        assert_eq!(resp.status_code(), 200, "body: {}", resp.text());
+        let kept: serde_json::Value = resp.json();
+        assert!(kept["api_key_configured"].as_bool().unwrap());
+
+        // Explicit null clears the secret and the preset.
+        let resp = server
+            .put(&format!("/v1/admin/provider-instances/{id}"))
+            .add_header("Authorization", auth(&admin_token))
+            .json(&serde_json::json!({"api_key_ref": null, "preset_id": null}))
+            .await;
+        assert_eq!(resp.status_code(), 200, "body: {}", resp.text());
+        let cleared: serde_json::Value = resp.json();
+        assert!(!cleared["api_key_configured"].as_bool().unwrap());
+        assert!(cleared["preset_id"].is_null(), "{cleared}");
+
+        // Renaming onto an existing name (case-insensitive) conflicts.
+        let resp = server
+            .put(&format!("/v1/admin/provider-instances/{id}"))
+            .add_header("Authorization", auth(&admin_token))
+            .json(&serde_json::json!({"name": "OLLAMA"}))
+            .await;
+        assert_eq!(resp.status_code(), 409, "body: {}", resp.text());
+
+        // Delete works and a follow-up GET 404s.
+        let resp = server
+            .delete(&format!("/v1/admin/provider-instances/{id}"))
+            .add_header("Authorization", auth(&admin_token))
+            .await;
+        assert_eq!(resp.status_code(), 204);
+        let resp = server
+            .get(&format!("/v1/admin/provider-instances/{id}"))
+            .add_header("Authorization", auth(&admin_token))
+            .await;
+        assert_eq!(resp.status_code(), 404);
     }
 }

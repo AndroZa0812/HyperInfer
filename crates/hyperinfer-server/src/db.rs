@@ -1482,10 +1482,11 @@ impl Database for SqlxDb {
         validate_provider_kind(req.kind.as_deref())?;
         let api_key_set = req.api_key_ref.is_some();
         let headers_set = req.headers.is_some();
+        let preset_set = req.preset_id.is_some();
         let row: ProviderInstanceRow = match sqlx::query_as(
             "UPDATE providers SET
                 name = CASE WHEN $2 IS NOT NULL THEN $2 ELSE name END,
-                preset_id = CASE WHEN $3 IS NOT NULL THEN $3 ELSE preset_id END,
+                preset_id = CASE WHEN $11 THEN $3 ELSE preset_id END,
                 kind = CASE WHEN $4 IS NOT NULL THEN $4 ELSE kind END,
                 base_url = CASE WHEN $5 IS NOT NULL THEN $5 ELSE base_url END,
                 api_key_ref = CASE WHEN $7 THEN $6 ELSE api_key_ref END,
@@ -1497,7 +1498,7 @@ impl Database for SqlxDb {
         )
         .bind(uuid)
         .bind(&req.name)
-        .bind(&req.preset_id)
+        .bind(req.preset_id.clone().flatten())
         .bind(&req.kind)
         .bind(&req.base_url)
         .bind(
@@ -1510,6 +1511,7 @@ impl Database for SqlxDb {
         .bind(req.headers.clone().flatten())
         .bind(headers_set)
         .bind(req.is_active)
+        .bind(preset_set)
         .fetch_one(&self.pool)
         .await
         {

@@ -155,8 +155,14 @@
             <div class="mb-4 p-3 bg-[var(--success)]/10 border border-[var(--success)] rounded-lg text-sm text-[var(--success)]">{success}</div>
         {/if}
         <div class="space-y-4">
-            <Select label="Provider" options={providerOptions} value={provider} onchange={(v) => { provider = v; }} />
-            <Input label="Base URL" bind:value={baseUrl} placeholder="https://api.openai.com/v1" />
+            <Select label="Provider" options={providerOptions} value={provider} disabled={!!providerInstance} onchange={(v) => { provider = v; }} />
+            {#if providerInstance}
+                <div class="text-sm text-[var(--on-surface-variant)]">
+                    Base URL: <span class="font-mono">{providerInstance.base_url}</span> (from the saved instance)
+                </div>
+            {:else}
+                <Input label="Base URL" bind:value={baseUrl} placeholder="https://api.openai.com/v1" />
+            {/if}
             {#if providerInstance}
                 <div class="p-3 bg-[var(--surface-container)] border border-[var(--outline-variant)] rounded-lg text-sm text-[var(--on-surface-variant)]">
                     Using the saved credential + headers from provider instance <strong>{providerInstance.name}</strong> — resolved server-side.

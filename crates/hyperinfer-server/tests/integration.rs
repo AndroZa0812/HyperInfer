@@ -1166,6 +1166,41 @@ async fn test_provider_instance_crud_postgres() {
         .expect("update provider instance");
     assert!(!updated.is_active);
 
+    // Key rotation + header writes persist through the bind ordering.
+    let rotated = db
+        .update_provider_instance(
+            &created.id,
+            hyperinfer_core::UpdateProviderInstanceRequest {
+                api_key_ref: Some(Some("oc_sk-rotated".to_string())),
+                headers: Some(Some(
+                    serde_json::json!({"x-opencode-session": "ses_rotated"}),
+                )),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("rotate key");
+    assert_eq!(rotated.api_key_ref.as_deref(), Some("oc_sk-rotated"));
+    assert_eq!(
+        rotated.headers.as_ref().unwrap()["x-opencode-session"].as_str(),
+        Some("ses_rotated")
+    );
+
+    // Explicit null clears preset and key at the SQL layer too.
+    let cleared = db
+        .update_provider_instance(
+            &created.id,
+            hyperinfer_core::UpdateProviderInstanceRequest {
+                preset_id: Some(None),
+                api_key_ref: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("clear preset/key");
+    assert_eq!(cleared.preset_id, None);
+    assert_eq!(cleared.api_key_ref, None);
+
     db.delete_provider_instance(&created.id)
         .await
         .expect("delete provider instance");

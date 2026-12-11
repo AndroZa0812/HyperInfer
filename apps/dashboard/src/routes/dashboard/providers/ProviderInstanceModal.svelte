@@ -54,6 +54,12 @@
         if (preset) {
             if (preset.default_base_url) baseUrl = preset.default_base_url;
             if (preset.kind) kind = preset.kind;
+            // Session-header presets (OpenCode Go) need a stable header;
+            // generate one when none is present yet.
+            if (preset.requires_session_header && !headersText.trim()) {
+                const session = `ses_${crypto.randomUUID().replaceAll('-', '')}`;
+                headersText = JSON.stringify({ 'x-opencode-session': session }, null, 2);
+            }
         }
     }
 
@@ -85,7 +91,8 @@
                     base_url: baseUrl.trim(),
                     // Blank = keep the stored secret (server-side write-only).
                     api_key_ref: apiKey.trim() ? apiKey.trim() : undefined,
-                    headers,
+                    // Blank headers on edit = explicitly clear (null).
+                    headers: headersText.trim() ? headers : null,
                     is_active: editing.is_active,
                 });
             } else {

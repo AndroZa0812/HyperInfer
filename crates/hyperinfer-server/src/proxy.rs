@@ -371,28 +371,35 @@ pub(crate) fn headers_json_to_vec(headers: &Option<serde_json::Value>) -> Vec<(S
     }
 }
 
-/// Resolve a deployment's stored `api_key_ref` into (key, extra headers).
+/// Resolve a deployment's stored `api_key_ref` into (key, extra headers,
+/// live base_url override).
 ///
 /// The `provider-instance:<id>` form (written when a deployment is created
-/// from a saved provider instance) resolves key AND headers from the
-/// providers row at proxy time — rotating the instance key takes effect
-/// without touching deployments, and a missing/inactive instance fails
-/// closed with an empty key.
+/// from a saved provider instance) resolves key, headers, AND base_url
+/// from the providers row at proxy time — rotating the instance key (or
+/// changing its base_url) takes effect without touching deployments, and
+/// a missing/inactive instance **fails selection outright** (Err) instead
+/// of forwarding with an empty key (which keyless local upstreams would
+/// happily serve).
 pub(crate) async fn resolve_deployment_credentials<D: Database>(
     db: &D,
     raw: &str,
-) -> (String, Vec<(String, String)>) {
+) -> Result<(String, Vec<(String, String)>, Option<String>), String> {
     if let Some(id) = raw.strip_prefix("provider-instance:") {
-        match db.get_provider_instance(id.trim()).await {
-            Ok(Some(instance)) if instance.is_active => {
-                let key = resolve_api_key_ref(instance.api_key_ref.as_deref().unwrap_or(""));
-                let headers = headers_json_to_vec(&instance.headers);
-                (key, headers)
-            }
-            _ => (String::new(), Vec::new()),
+        let id = id.trim();
+        let instance = db
+            .get_provider_instance(id)
+            .await
+            .map_err(|e| format!("provider instance resolution failed for {id}: {e}"))?
+            .ok_or_else(|| format!("provider instance not found: {id}"))?;
+        if !instance.is_active {
+            return Err(format!("provider instance is inactive: {id}"));
         }
+        let key = resolve_api_key_ref(instance.api_key_ref.as_deref().unwrap_or(""));
+        let headers = headers_json_to_vec(&instance.headers);
+        Ok((key, headers, Some(instance.base_url.clone())))
     } else {
-        (resolve_api_key_ref(raw), Vec::new())
+        Ok((resolve_api_key_ref(raw), Vec::new(), None))
     }
 }
 
@@ -593,7 +600,11 @@ impl ProxyRouter {
             );
         }
 
-        let (api_key, headers) = resolve_deployment_credentials(db, &selected.api_key_ref).await;
+        let (api_key, headers, instance_base_url) =
+            resolve_deployment_credentials(db, &selected.api_key_ref)
+                .await
+                .map_err(RoutingError::AllDeploymentsFailed)?;
+        let base_url = instance_base_url.unwrap_or(base_url);
         Ok(SelectedDeployment {
             deployment: selected.as_ref().clone(),
             base_url,
@@ -857,7 +868,11 @@ pub async fn select_deployment<D: Database>(
         .map(|d| crate::mutators::DeploymentMutators::from_metadata(&d.metadata))
         .unwrap_or_default();
 
-    let (api_key, headers) = resolve_deployment_credentials(db, &selected.api_key_ref).await;
+    let (api_key, headers, instance_base_url) =
+        resolve_deployment_credentials(db, &selected.api_key_ref)
+            .await
+            .map_err(RoutingError::AllDeploymentsFailed)?;
+    let base_url = instance_base_url.unwrap_or(base_url);
     Ok(SelectedDeployment {
         deployment: RouterDeployment::new(
             selected.model_name.clone(),
@@ -945,13 +960,18 @@ mod tests {
             .await
             .unwrap();
 
-        let (key, headers) =
+        let (key, headers, base_url) =
             resolve_deployment_credentials(&db, &format!("provider-instance:{}", instance.id))
-                .await;
+                .await
+                .unwrap();
         assert_eq!(key, "oc_sk-first");
         assert_eq!(
             headers,
             vec![("x-opencode-session".to_string(), "ses_abc".to_string())]
+        );
+        assert_eq!(
+            base_url.as_deref(),
+            Some("https://opencode.ai/inference/go/openai")
         );
 
         // Rotating the instance key is picked up through the same ref form.
@@ -964,21 +984,38 @@ mod tests {
         )
         .await
         .unwrap();
-        let (key2, _) =
+        let (key2, _, _) =
             resolve_deployment_credentials(&db, &format!("provider-instance:{}", instance.id))
-                .await;
+                .await
+                .unwrap();
         assert_eq!(key2, "oc_sk-rotated");
 
-        // Unknown instance fails closed.
-        let (key3, headers3) =
-            resolve_deployment_credentials(&db, "provider-instance:does-not-exist").await;
-        assert_eq!(key3, "");
-        assert!(headers3.is_empty());
+        // Unknown instance fails closed (selection error upstream).
+        let missing = resolve_deployment_credentials(&db, "provider-instance:does-not-exist").await;
+        assert!(missing.is_err(), "{missing:?}");
+
+        // Inactive instance also fails closed.
+        db.update_provider_instance(
+            &instance.id,
+            hyperinfer_core::UpdateProviderInstanceRequest {
+                is_active: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let inactive =
+            resolve_deployment_credentials(&db, &format!("provider-instance:{}", instance.id))
+                .await;
+        assert!(inactive.is_err(), "{inactive:?}");
 
         // Plain refs keep their existing semantics.
-        let (key4, headers4) = resolve_deployment_credentials(&db, "literal-key").await;
+        let (key4, headers4, base4) = resolve_deployment_credentials(&db, "literal-key")
+            .await
+            .unwrap();
         assert_eq!(key4, "literal-key");
         assert!(headers4.is_empty());
+        assert_eq!(base4, None);
     }
 
     #[test]
