@@ -18,6 +18,15 @@ pub enum EditorAction {
     Eof,
     /// User cycled the agent mode (Build → Plan → Chat → Build).
     CycleMode,
+    /// User steered the in-flight turn with the current draft (Ctrl+Enter /
+    /// Ctrl+J). Produced by the viewport, not the line editor itself.
+    Steer(String),
+    /// User answered a pending interactive approval (`true` = approve).
+    ApprovalAnswer(bool),
+    /// User cancelled the in-flight turn (Ctrl-C while busy / approval).
+    CancelTurn,
+    /// User asked to shut down while busy (Ctrl-D on an empty draft).
+    Shutdown,
 }
 
 /// Readline-style line editor with cursor, history, and key handling.

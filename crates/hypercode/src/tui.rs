@@ -56,6 +56,59 @@ impl Drop for RawModeGuard {
     }
 }
 
+/// RAII guard for the kitty keyboard enhancement protocol: enabling
+/// `DISAMBIGUATE_ESCAPE_CODES` makes terminals report Ctrl+Enter
+/// unambiguously (Enter with CONTROL) instead of collapsing it to plain
+/// Enter. Pushed only when the terminal reports support; popped on drop.
+///
+/// Unix-only in practice: on Windows `supports_keyboard_enhancement`
+/// always returns `Ok(false)` and the push/pop commands are unsupported,
+/// so this is a no-op stub there.
+#[cfg(unix)]
+pub struct KeyboardEnhancementGuard {
+    /// Whether the enhancement flags were actually pushed (and must be popped).
+    pushed: bool,
+}
+
+#[cfg(not(unix))]
+pub struct KeyboardEnhancementGuard;
+
+#[cfg(unix)]
+impl KeyboardEnhancementGuard {
+    /// Query terminal support and push `DISAMBIGUATE_ESCAPE_CODES` if supported.
+    pub fn enter() -> Self {
+        let pushed = matches!(
+            crossterm::terminal::supports_keyboard_enhancement(),
+            Ok(true)
+        ) && crossterm::execute!(
+            io::stdout(),
+            crossterm::event::PushKeyboardEnhancementFlags(
+                crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+            )
+        )
+        .is_ok();
+        Self { pushed }
+    }
+}
+
+#[cfg(not(unix))]
+impl KeyboardEnhancementGuard {
+    /// No-op on non-unix platforms (see type docs).
+    pub fn enter() -> Self {
+        Self
+    }
+}
+
+impl Drop for KeyboardEnhancementGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.pushed {
+            let _ =
+                crossterm::execute!(io::stdout(), crossterm::event::PopKeyboardEnhancementFlags);
+        }
+    }
+}
+
 /// Render a responsive Unicode box banner sized to the terminal width.
 pub fn render_banner(title: &str, width: u16) -> String {
     let w = width.clamp(24, 120);
@@ -754,6 +807,14 @@ fn render_entry_lines(entry: &TranscriptEntry, cols: u16) -> Vec<String> {
     }
 }
 
+/// A pending interactive approval request shown by the viewport (spec §5):
+/// the tool-call `preview` and the `reason` approval is required.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub preview: String,
+    pub reason: String,
+}
+
 /// Viewport state for the interactive TUI.
 pub struct TuiViewport {
     pub size: TerminalSize,
@@ -791,6 +852,11 @@ pub struct TuiViewport {
     /// Busy spinner/phase/elapsed state while a turn runs; rendered in
     /// the status strip and advanced by `tick_activity`.
     pub busy_activity: Option<LiveActivityState>,
+    /// Whether a turn is currently running (drives busy key semantics).
+    pub busy: bool,
+    /// Pending interactive approval request, if any; while set, approval
+    /// keys take precedence over the draft editor (spec §5).
+    pub pending_approval: Option<PendingApproval>,
 }
 
 impl TuiViewport {
@@ -824,7 +890,19 @@ impl TuiViewport {
             build_approval_mode: ApprovalMode::default(),
             update_notice: None,
             busy_activity: None,
+            busy: false,
+            pending_approval: None,
         }
+    }
+
+    /// Set whether a turn is currently running.
+    pub fn set_busy(&mut self, busy: bool) {
+        self.busy = busy;
+    }
+
+    /// Set or clear the pending interactive approval request.
+    pub fn set_pending_approval(&mut self, pending: Option<PendingApproval>) {
+        self.pending_approval = pending;
     }
 
     /// Set the approval mode and update the build mode if not in Plan/ChatOnly.
@@ -1345,6 +1423,67 @@ impl TuiViewport {
         }
         self.sync_to_editor();
 
+        // Pending interactive approval takes precedence over every other
+        // key consumer (draft, palette, completions): character keys go to
+        // the approval, not the draft (spec §5). Answering consumes the
+        // pending request here; Ctrl-C leaves it for the loop to clear as
+        // the turn unwinds.
+        if self.pending_approval.is_some() {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            return match key.code {
+                KeyCode::Char('c') if ctrl => EditorAction::CancelTurn,
+                KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl => {
+                    self.pending_approval = None;
+                    EditorAction::ApprovalAnswer(true)
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') if !ctrl => {
+                    self.pending_approval = None;
+                    EditorAction::ApprovalAnswer(false)
+                }
+                KeyCode::Esc => {
+                    self.pending_approval = None;
+                    EditorAction::ApprovalAnswer(false)
+                }
+                _ => EditorAction::Continue,
+            };
+        }
+
+        // Steer: Ctrl+Enter (kitty-enhanced: Enter+CONTROL) or legacy
+        // Ctrl+J (raw-mode byte 0x0A arrives as Char('j')+CONTROL; CSI-u
+        // codepoint 10 arrives as Char('\n')). Empty draft is a no-op.
+        let is_steer_key = matches!(
+            (key.code, key.modifiers.contains(KeyModifiers::CONTROL)),
+            (KeyCode::Enter, true) | (KeyCode::Char('j'), true) | (KeyCode::Char('\n'), _)
+        );
+        if is_steer_key {
+            let draft = self.editor.buffer().to_string();
+            if draft.is_empty() {
+                return EditorAction::Continue;
+            }
+            self.editor.set_buffer(String::new());
+            self.sync_from_editor();
+            self.exit_command_palette();
+            self.clear_popup();
+            self.clear_completions();
+            return EditorAction::Steer(draft);
+        }
+
+        // Busy-state cancel/shutdown (spec §6). Idle Ctrl-C/Ctrl-D keep
+        // their existing editor/palette behavior below.
+        if self.busy
+            && key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            return EditorAction::CancelTurn;
+        }
+        if self.busy
+            && key.code == KeyCode::Char('d')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && self.editor.buffer().is_empty()
+        {
+            return EditorAction::Shutdown;
+        }
+
         // Transcript scrolling
         match key.code {
             KeyCode::PageUp => {
@@ -1742,6 +1881,24 @@ pub fn read_interactive_line(viewport: &mut TuiViewport) -> io::Result<Option<St
                     redraw(viewport);
                 }
                 EditorAction::Continue => {}
+                // Transitional until the unified loop replaces this reader:
+                // Ctrl+Enter previously submitted via the editor's Enter
+                // arm, so keep that behavior here.
+                EditorAction::Steer(line) => {
+                    let _ = write!(io::stdout(), "\r\n");
+                    let _ = io::stdout().flush();
+                    return Ok(Some(line));
+                }
+                // Unreachable in this reader (never busy / no pending
+                // approval); the unified loop handles these actions.
+                EditorAction::ApprovalAnswer(_) | EditorAction::CancelTurn => {
+                    redraw(viewport);
+                }
+                EditorAction::Shutdown => {
+                    let _ = write!(io::stdout(), "\r\n");
+                    let _ = io::stdout().flush();
+                    return Ok(None);
+                }
             },
             _ => {}
         }
@@ -2380,6 +2537,164 @@ mod tests {
         // Ctrl+D on empty buffer returns Eof
         let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
         assert!(matches!(action, EditorAction::Eof));
+    }
+
+    #[test]
+    fn test_ctrl_enter_steers_with_draft() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.editor.set_buffer("focus tests");
+        vp.sync_from_editor();
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert!(
+            matches!(action, EditorAction::Steer(ref s) if s == "focus tests"),
+            "expected Steer(\"focus tests\"), got {action:?}"
+        );
+        assert!(
+            vp.editor.buffer().is_empty(),
+            "editor buffer must be cleared"
+        );
+        assert!(vp.input_buffer.is_empty(), "input buffer must be cleared");
+    }
+
+    #[test]
+    fn test_ctrl_j_steers() {
+        // Legacy Ctrl+J: in raw mode crossterm 0.28 parses byte 0x0A as
+        // Char('j')+CONTROL (parse.rs `b'\x01'..=b'\x1A'` arm).
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.editor.set_buffer("steer via ctrl-j");
+        vp.sync_from_editor();
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(action, EditorAction::Steer(ref s) if s == "steer via ctrl-j"),
+            "expected Steer, got {action:?}"
+        );
+        assert!(vp.input_buffer.is_empty());
+
+        // Kitty CSI-u form: codepoint 10 ('\n') with CONTROL modifier
+        // (crossterm parses '\n' as Char('\n') when raw mode is on).
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.editor.set_buffer("steer via lf");
+        vp.sync_from_editor();
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('\n'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(action, EditorAction::Steer(ref s) if s == "steer via lf"),
+            "expected Steer, got {action:?}"
+        );
+        assert!(vp.input_buffer.is_empty());
+    }
+
+    #[test]
+    fn test_ctrl_enter_idle_empty_is_noop() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        assert!(!vp.busy);
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert!(
+            matches!(action, EditorAction::Continue),
+            "empty-draft Ctrl+Enter must be a no-op, got {action:?}"
+        );
+    }
+
+    #[test]
+    fn test_pending_approval_keys() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.editor.set_buffer("keep me");
+        vp.sync_from_editor();
+
+        let pending = || {
+            Some(PendingApproval {
+                preview: "rm -rf /tmp/x".to_string(),
+                reason: "destructive command".to_string(),
+            })
+        };
+
+        // 'y' approves; draft untouched.
+        vp.set_pending_approval(pending());
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(
+            matches!(action, EditorAction::ApprovalAnswer(true)),
+            "expected ApprovalAnswer(true), got {action:?}"
+        );
+        assert_eq!(vp.input_buffer, "keep me");
+        assert_eq!(vp.editor.buffer(), "keep me");
+
+        // Esc denies.
+        vp.set_pending_approval(pending());
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            matches!(action, EditorAction::ApprovalAnswer(false)),
+            "expected ApprovalAnswer(false), got {action:?}"
+        );
+        assert_eq!(vp.input_buffer, "keep me");
+
+        // 'N' denies.
+        vp.set_pending_approval(pending());
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT));
+        assert!(
+            matches!(action, EditorAction::ApprovalAnswer(false)),
+            "expected ApprovalAnswer(false) for N, got {action:?}"
+        );
+
+        // Other keys are swallowed: Continue, draft unchanged, still pending.
+        vp.set_pending_approval(pending());
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(
+            matches!(action, EditorAction::Continue),
+            "expected Continue for unrelated key, got {action:?}"
+        );
+        assert_eq!(vp.input_buffer, "keep me");
+        assert_eq!(vp.editor.buffer(), "keep me");
+        assert!(vp.pending_approval.is_some());
+
+        // Ctrl-C cancels the turn; the loop clears the pending approval.
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(action, EditorAction::CancelTurn),
+            "expected CancelTurn, got {action:?}"
+        );
+    }
+
+    #[test]
+    fn test_busy_ctrl_c_cancels_turn() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_busy(true);
+        vp.editor.set_buffer("draft survives cancel");
+        vp.sync_from_editor();
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(action, EditorAction::CancelTurn),
+            "expected CancelTurn, got {action:?}"
+        );
+        // Spec §6: the current draft is preserved on cancel.
+        assert_eq!(vp.input_buffer, "draft survives cancel");
+        assert_eq!(vp.editor.buffer(), "draft survives cancel");
+    }
+
+    #[test]
+    fn test_busy_ctrl_d_empty_shutdowns() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_busy(true);
+        assert!(vp.input_buffer.is_empty());
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(action, EditorAction::Shutdown),
+            "expected Shutdown, got {action:?}"
+        );
+
+        // Busy Ctrl-D with a non-empty draft keeps existing editor behavior
+        // (forward delete), it must not shut down.
+        vp.editor.set_buffer("abc");
+        vp.sync_from_editor();
+        vp.editor.set_cursor_chars(0);
+        vp.sync_from_editor();
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(action, EditorAction::Redraw),
+            "expected Redraw for busy Ctrl-D with draft, got {action:?}"
+        );
+        assert_eq!(vp.input_buffer, "bc");
     }
 
     #[test]
