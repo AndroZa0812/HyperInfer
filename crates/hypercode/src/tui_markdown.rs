@@ -124,11 +124,8 @@ pub fn render_markdown_for_terminal(markdown: &str, width: u16) -> String {
                             "\x1b[1;35m┌─ ◈ Mermaid Diagram ({}) ──\x1b[0m\n",
                             kind
                         ));
-                        for cl in code_lines.iter().take(8) {
-                            output.push_str(&format!("\x1b[35m│\x1b[0m  {}\n", cl.trim()));
-                        }
-                        if code_lines.len() > 8 {
-                            output.push_str("\x1b[35m│\x1b[0m  ...\n");
+                        for cl in &code_lines {
+                            output.push_str(&format!("\x1b[35m│\x1b[0m  {}\n", cl));
                         }
                         output.push_str(
                             "\x1b[90m└─ (Interactive SVG diagram available in WebUI)\x1b[0m\n",
@@ -458,6 +455,42 @@ mod tests {
         // Should fall back to showing raw source
         assert!(rendered.contains("\x1b[1;35m┌─ ◈ Mermaid Diagram (diagram) ──\x1b[0m"));
         assert!(rendered.contains("not valid mermaid syntax at all"));
+    }
+
+    #[test]
+    fn test_mermaid_fallback_shows_full_source() {
+        // `kanban` is a real Mermaid kind that mermaid-text 0.58 rejects
+        // with UnsupportedDiagram (verified against the crate: gantt and
+        // erDiagram both render Ok in 0.58, kanban errors), so this
+        // exercises the fallback branch. >8 lines, several indented.
+        let source_lines = [
+            "kanban",
+            "    Todo",
+            "      Task 1",
+            "      Task 2",
+            "      Task 3",
+            "      Task 4",
+            "    Doing",
+            "      Task 5",
+            "      Task 6",
+            "      Task 7",
+            "    Done",
+            "      Task 8",
+        ];
+        let md = format!("```mermaid\n{}\n```", source_lines.join("\n"));
+        let rendered = render_markdown_for_terminal(&md, 80);
+        assert!(rendered.contains("\x1b[1;35m┌─ ◈ Mermaid Diagram (diagram) ──\x1b[0m"));
+        for line in &source_lines {
+            assert!(
+                rendered.contains(&format!("\x1b[35m│\x1b[0m  {}", line)),
+                "fallback should contain source line verbatim (indentation intact): {line:?}\n--- rendered ---\n{rendered}"
+            );
+        }
+        assert!(
+            !rendered.contains("\x1b[35m│\x1b[0m  ...\n"),
+            "fallback must not contain the truncation marker line\n--- rendered ---\n{rendered}"
+        );
+        assert!(rendered.contains("\x1b[90m└─ (Interactive SVG diagram available in WebUI)\x1b[0m"));
     }
 
     #[test]
