@@ -957,6 +957,8 @@ pub enum UiCmd {
     SetApprovalMode(ApprovalMode),
     /// Busy Ctrl-D / EOF: cancel the turn, discard the queue, exit.
     Shutdown,
+    /// Promote the oldest queued prompt to a steer on the in-flight turn.
+    PromoteQueuedToSteer,
 }
 
 /// What kind of yes/no question an `ApprovalRequest` asks.
@@ -1230,6 +1232,26 @@ impl TuiViewport {
         self.touch_transcript();
         let after = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
         self.adjust_scroll_for_line_delta(after - before);
+    }
+
+    /// Promote the oldest queued user entry to a steer on the in-flight turn.
+    /// Returns `true` if an entry was promoted, `false` if none were queued.
+    pub fn promote_first_queued_to_steer(&mut self) -> bool {
+        let idx = self
+            .transcript
+            .iter()
+            .position(|e| matches!(e.kind, TranscriptKind::User) && e.queued);
+        let Some(idx) = idx else {
+            return false;
+        };
+        let before = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
+        self.transcript[idx].kind = TranscriptKind::Steer;
+        self.transcript[idx].queued = false;
+        self.transcript[idx].rendered = None;
+        self.touch_transcript();
+        let after = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
+        self.adjust_scroll_for_line_delta(after - before);
+        true
     }
 
     /// Begin a streaming assistant entry (raw while deltas append).
@@ -1852,6 +1874,9 @@ impl TuiViewport {
         if is_steer_key {
             let draft = self.editor.buffer().to_string();
             if draft.is_empty() {
+                if self.busy && self.queued_count > 0 {
+                    return EditorAction::PromoteQueuedSteer;
+                }
                 return EditorAction::Continue;
             }
             self.editor.set_buffer(String::new());
@@ -2355,6 +2380,15 @@ impl UiLoopState {
             EditorAction::Shutdown | EditorAction::Eof => {
                 let _ = cmd_tx.send(UiCmd::Shutdown);
                 true
+            }
+            EditorAction::PromoteQueuedSteer => {
+                if viewport.busy && self.queued_count > 0 {
+                    self.queued_count -= 1;
+                    viewport.queued_count = self.queued_count;
+                    viewport.promote_first_queued_to_steer();
+                    let _ = cmd_tx.send(UiCmd::PromoteQueuedToSteer);
+                }
+                false
             }
             EditorAction::Redraw | EditorAction::Continue => false,
         }
@@ -4828,5 +4862,114 @@ mod tests {
         let frame = vp.render_frame();
         assert!(frame.contains("\x1b[1;34m# Title\x1b[0m"));
         assert!(frame.contains("┌─ rust"));
+    }
+
+    #[test]
+    fn test_steer_key_empty_draft_promotes_queued_prompt() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.busy = true;
+        vp.queued_count = 2;
+        let idx1 = vp.push_user("queued prompt 1");
+        let idx2 = vp.push_user("queued prompt 2");
+
+        // Empty-draft Ctrl+Enter while busy with queued prompts
+        let key = KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        let action = vp.handle_key_event(key);
+        assert!(
+            matches!(action, EditorAction::PromoteQueuedSteer),
+            "empty-draft steer key while busy+queued should promote"
+        );
+
+        // Alt+Enter and F2 with empty draft also promote when busy+queued
+        assert!(matches!(
+            vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+            EditorAction::PromoteQueuedSteer
+        ));
+        assert!(matches!(
+            vp.handle_key_event(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)),
+            EditorAction::PromoteQueuedSteer
+        ));
+
+        // Promoting mutates only the first queued entry to Steer
+        assert!(vp.promote_first_queued_to_steer());
+        assert!(
+            matches!(vp.transcript[idx1].kind, TranscriptKind::Steer),
+            "first queued entry should be promoted to Steer"
+        );
+        assert!(
+            !vp.transcript[idx1].queued,
+            "promoted entry should not be queued"
+        );
+        assert!(
+            matches!(vp.transcript[idx2].kind, TranscriptKind::User),
+            "second entry should remain User"
+        );
+        assert!(
+            vp.transcript[idx2].queued,
+            "second entry should still be queued"
+        );
+
+        // Empty-draft Ctrl+Enter while busy but no queued prompts
+        vp.queued_count = 0;
+        vp.transcript[idx2].queued = false;
+        let action2 = vp.handle_key_event(key);
+        assert!(
+            matches!(action2, EditorAction::Continue),
+            "empty-draft steer key with no queued prompts should be no-op"
+        );
+    }
+
+    #[test]
+    fn test_handle_action_promote_queued_steer() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.busy = true;
+        vp.queued_count = 2;
+        let idx1 = vp.push_user("queued prompt 1");
+        let idx2 = vp.push_user("queued prompt 2");
+
+        let mut state = UiLoopState::new();
+        state.queued_count = 2;
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Trigger PromoteQueuedSteer via key event
+        let key = KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        let action = vp.handle_key_event(key);
+        assert!(matches!(action, EditorAction::PromoteQueuedSteer));
+
+        let should_exit = state.handle_action(&mut vp, action, &cmd_tx);
+        assert!(!should_exit);
+        assert_eq!(state.queued_count, 1, "queued_count should decrement");
+        assert_eq!(vp.queued_count, 1, "viewport queued_count should sync");
+
+        // Verify transcript changes
+        assert!(
+            matches!(vp.transcript[idx1].kind, TranscriptKind::Steer),
+            "first queued entry promoted to Steer"
+        );
+        assert!(!vp.transcript[idx1].queued);
+        assert!(
+            matches!(vp.transcript[idx2].kind, TranscriptKind::User),
+            "second entry still User"
+        );
+        assert!(vp.transcript[idx2].queued);
+
+        // Verify command sent
+        let cmd = cmd_rx.try_recv().unwrap();
+        assert!(matches!(cmd, UiCmd::PromoteQueuedToSteer));
     }
 }

@@ -27,6 +27,8 @@ pub enum EditorAction {
     CancelTurn,
     /// User asked to shut down while busy (Ctrl-D on an empty draft).
     Shutdown,
+    /// User pressed a steer key with an empty draft while busy with queued prompts.
+    PromoteQueuedSteer,
 }
 
 /// Readline-style line editor with cursor, history, and key handling.

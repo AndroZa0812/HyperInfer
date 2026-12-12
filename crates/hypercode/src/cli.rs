@@ -1541,6 +1541,9 @@ async fn run_agent_task(mut args: AgentTaskArgs) {
                 let _ = args.update_tx.send(UiUpdate::ApprovalModeChanged(mode));
             }
             UiCmd::Shutdown => break,
+            UiCmd::PromoteQueuedToSteer => {
+                // Idle: nothing to promote (turn already finished).
+            }
         }
     }
 }
@@ -1611,6 +1614,19 @@ async fn run_one_prompt(
                             cancel_slot_token(&args.cancel_slot);
                             shutdown = true;
                             break;
+                        }
+                        Some(UiCmd::PromoteQueuedToSteer) => {
+                            if let Some(pos) =
+                                pending.iter().position(|c| matches!(c, UiCmd::Prompt(_)))
+                            {
+                                let cmd = pending.remove(pos).unwrap();
+                                if let UiCmd::Prompt(text) = cmd {
+                                    args.steer_queue
+                                        .lock()
+                                        .unwrap()
+                                        .push_back(text);
+                                }
+                            }
                         }
                         Some(cmd @ UiCmd::Prompt(_)) => {
                             pending.push_back(cmd);
@@ -3071,6 +3087,61 @@ mod tests {
         let (prompts, finishes) = collect_prompts_and_finishes(&mut upd_rx, 2).await;
         assert_eq!(prompts, vec!["first".to_string(), "second".to_string()]);
         assert_eq!(finishes, vec![false, false]);
+        cmd_tx.send(UiCmd::Shutdown).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("agent task exits on shutdown")
+            .expect("agent task panicked");
+    }
+
+    #[tokio::test]
+    async fn test_agent_task_promote_queued_prompt_to_steer() {
+        use crate::tui::UiCmd;
+        let (cmd_tx, mut upd_rx, handle, steer_queue, backend) = spawn_gated_agent_task();
+        cmd_tx.send(UiCmd::Prompt("first".to_string())).unwrap();
+        wait_entered(&backend.entered).await; // turn 1 in flight, gated
+
+        // Queue a prompt, then promote it to a steer
+        cmd_tx.send(UiCmd::Prompt("second".to_string())).unwrap();
+        cmd_tx.send(UiCmd::PromoteQueuedToSteer).unwrap();
+
+        // Wait for the promote to be processed (steer_queue should contain "second")
+        for _ in 0..200 {
+            if !steer_queue.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            steer_queue.lock().unwrap().front().map(|s| s.as_str()),
+            Some("second"),
+            "promoted prompt should be in steer queue"
+        );
+
+        backend.gate.add_permits(1); // release call 1 -> steer extends the turn
+        wait_entered(&backend.entered).await; // call 2 (extended turn)
+        {
+            let requests = backend.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(
+                requests[1].iter().any(|m| {
+                    m.role == hyperinfer_core::MessageRole::User && m.content == "second"
+                }),
+                "extended turn's request history contains the promoted prompt"
+            );
+        }
+        backend.gate.add_permits(1); // release call 2 -> turn 1 finishes
+
+        // No queued prompt should auto-start (it was promoted)
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        {
+            let requests = backend.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2, "no third call should have started");
+        }
+
+        let (prompts, finishes) = collect_prompts_and_finishes(&mut upd_rx, 1).await;
+        assert_eq!(prompts, vec!["first".to_string()]);
+        assert_eq!(finishes, vec![false]);
         cmd_tx.send(UiCmd::Shutdown).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), handle)
             .await
