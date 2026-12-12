@@ -109,6 +109,29 @@ impl Drop for KeyboardEnhancementGuard {
     }
 }
 
+/// Enables mouse reporting (wheel scrolling) for the loop's lifetime.
+/// Full-frame redraws leave terminal-native scrollback empty, so wheel
+/// history scrolling must be handled by the app; popped on drop.
+pub struct MouseCaptureGuard {
+    enabled: bool,
+}
+
+impl MouseCaptureGuard {
+    pub fn enter() -> Self {
+        let enabled =
+            crossterm::execute!(io::stdout(), crossterm::event::EnableMouseCapture).is_ok();
+        Self { enabled }
+    }
+}
+
+impl Drop for MouseCaptureGuard {
+    fn drop(&mut self) {
+        if self.enabled {
+            let _ = crossterm::execute!(io::stdout(), crossterm::event::DisableMouseCapture);
+        }
+    }
+}
+
 /// Render a responsive Unicode box banner sized to the terminal width.
 pub fn render_banner(title: &str, width: u16) -> String {
     let w = width.clamp(24, 120);
@@ -188,38 +211,10 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
 }
 
 /// Estimate the terminal display width of a single character.
-/// Wide CJK/emoji characters take 2 columns; combining marks take 0.
+/// Delegates to unicode-width (wcwidth tables): wide CJK/emoji take 2
+/// columns, combining marks and control chars take 0.
 pub fn char_display_width(c: char) -> usize {
-    if c.is_control() {
-        return 0;
-    }
-    let code = c as u32;
-    // Combining diacritical marks
-    if (0x0300..=0x036F).contains(&code)
-        || (0x1AB0..=0x1AFF).contains(&code)
-        || (0x1DC0..=0x1DFF).contains(&code)
-        || (0x20D0..=0x20FF).contains(&code)
-        || (0xFE00..=0xFE0F).contains(&code)
-        || (0xFE20..=0xFE2F).contains(&code)
-    {
-        return 0;
-    }
-    // Wide East Asian / CJK / Hangul / Fullwidth / Emoji ranges
-    if (0x1100..=0x115F).contains(&code)
-        || (0x2329..=0x232A).contains(&code)
-        || (0x2E80..=0xA4CF).contains(&code)
-        || (0xAC00..=0xD7A3).contains(&code)
-        || (0xF900..=0xFAFF).contains(&code)
-        || (0xFE10..=0xFE19).contains(&code)
-        || (0xFE30..=0xFE6F).contains(&code)
-        || (0xFF00..=0xFF60).contains(&code)
-        || (0xFFE0..=0xFFE6).contains(&code)
-        || (0x1F300..=0x1FAFF).contains(&code)
-        || (0x20000..=0x3FFFD).contains(&code)
-    {
-        return 2;
-    }
-    1
+    unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
 }
 
 /// Wrap text strictly by display width (no whitespace dropping).
@@ -1346,6 +1341,23 @@ impl TuiViewport {
             .min(self.max_scroll_offset());
     }
 
+    /// Mouse wheel: scroll transcript 3 lines per notch. Returns true when
+    /// the caller should redraw.
+    pub fn handle_mouse_event(&mut self, event: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::MouseEventKind;
+        match event.kind {
+            MouseEventKind::ScrollUp => {
+                self.scroll_up(3);
+                true
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll_down(3);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn scroll_down(&mut self, lines: usize) {
         self.scroll_offset = self.scroll_offset.saturating_sub(lines);
     }
@@ -2349,6 +2361,7 @@ pub fn run_tui_loop(
 ) -> io::Result<()> {
     let _raw_guard = RawModeGuard::enter()?;
     let _enhancement_guard = KeyboardEnhancementGuard::enter();
+    let _mouse_guard = MouseCaptureGuard::enter();
     viewport.sync_to_editor();
     let mut state = UiLoopState::new();
     draw_viewport(viewport);
@@ -2386,6 +2399,9 @@ pub fn run_tui_loop(
                     if exit {
                         return Ok(());
                     }
+                }
+                Event::Mouse(mouse) if viewport.handle_mouse_event(mouse) => {
+                    draw_viewport(viewport);
                 }
                 _ => {}
             }
@@ -3167,6 +3183,35 @@ mod tests {
             status.contains("Enter queue · Ctrl+Enter steer"),
             "scrolled busy status must show steer hint: {status:?}"
         );
+    }
+
+    #[test]
+    fn test_mouse_wheel_scrolls_transcript() {
+        // Regression: full-frame redraws leave terminal scrollback empty, so
+        // mouse-wheel history scrolling must be handled by the app itself.
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 12 });
+        for i in 0..40 {
+            vp.push_transcript(format!("line {}", i));
+        }
+        let up = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollUp,
+            column: 5,
+            row: 5,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert!(vp.handle_mouse_event(up), "wheel up should request redraw");
+        assert_eq!(vp.scroll_offset, 3);
+        let down = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollDown,
+            column: 5,
+            row: 5,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert!(
+            vp.handle_mouse_event(down),
+            "wheel down should request redraw"
+        );
+        assert_eq!(vp.scroll_offset, 0);
     }
 
     #[test]
