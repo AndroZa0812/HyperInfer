@@ -226,6 +226,11 @@ fn render_mermaid_compact(
     kind: &str,
 ) -> Result<String, mermaid_text::Error> {
     let opts = mermaid_text::RenderOptions {
+        max_width: Some(width),
+        // Over-budget diagrams (ER/sequence minimum layouts) error out and
+        // the caller falls back to the full source box instead of a
+        // hard-clipped diagram.
+        max_width_strict: true,
         gaps_override: Some((1, 1)),
         ..Default::default()
     };
@@ -654,6 +659,23 @@ mod tests {
         );
         assert!(out.contains("Start"), "{out}");
         assert!(out.contains("End"), "{out}");
+    }
+
+    #[test]
+    fn test_mermaid_er_respects_width_budget() {
+        // Regression: primary render lost the width hint, so wide diagrams
+        // were hard-clipped at the frame instead of laid out for the width.
+        let mermaid = "```mermaid\nerDiagram\n    CUSTOMER ||--o{ ORDER : places\n    ORDER ||--|{ ITEM : contains\n```";
+        let out = strip_ansi(&render_markdown_for_terminal(mermaid, 48));
+        let max_w = out
+            .lines()
+            .map(|l| l.chars().map(crate::tui::char_display_width).sum::<usize>())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_w <= 48,
+            "ER diagram must lay out within the width budget, got {max_w}:\n{out}"
+        );
     }
 
     #[test]
