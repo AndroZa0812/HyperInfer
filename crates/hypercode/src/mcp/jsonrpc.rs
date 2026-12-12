@@ -5,6 +5,21 @@ use serde_json::json;
 use std::collections::HashMap;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// The MCP `initialize` request sent on both transports. The reported
+/// version comes from the crate version so it can never go stale.
+fn initialize_request() -> serde_json::Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "hypercode", "version": env!("CARGO_PKG_VERSION") }
+        }
+    })
+}
+
 /// Perform a JSON-RPC call over stdio transport.
 pub async fn stdio_jsonrpc_session(
     command: &str,
@@ -39,16 +54,7 @@ pub async fn stdio_jsonrpc_session(
     let stdout = child.stdout.take().ok_or("No stdout")?;
     let mut reader = BufReader::new(stdout).lines();
 
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": { "name": "hypercode", "version": "0.2.1" }
-        }
-    });
+    let init_req = initialize_request();
     stdin
         .write_all(format!("{}\n", init_req).as_bytes())
         .await
@@ -139,16 +145,7 @@ pub async fn http_jsonrpc(
     }
 
     // Attempt MCP Streamable HTTP initialize
-    let init_body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": { "name": "hypercode", "version": "0.2.1" }
-        }
-    });
+    let init_body = initialize_request();
 
     let mut init_req = http
         .post(url)
@@ -245,4 +242,20 @@ pub async fn http_jsonrpc(
         serde_json::from_str(&text).map_err(|e| format!("Invalid JSON response: {}", e))?;
 
     extract_result(&val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_initialize_request_reports_crate_version() {
+        let req = initialize_request();
+        assert_eq!(req["method"], "initialize");
+        assert_eq!(req["params"]["clientInfo"]["name"], "hypercode");
+        assert_eq!(
+            req["params"]["clientInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+    }
 }

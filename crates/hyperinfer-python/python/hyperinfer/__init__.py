@@ -13,7 +13,7 @@ if TYPE_CHECKING:
         create_provider_registry,
     )
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 __all__ = [
     "HyperInferClient",
     "Client",
