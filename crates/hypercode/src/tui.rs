@@ -4,7 +4,7 @@
 use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
-use crate::agent::{AgentPhase, ApprovalMode};
+use crate::agent::{AgentEvent, AgentPhase, ApprovalMode};
 use crate::line_editor::{EditorAction, LineEditor};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -53,6 +53,93 @@ impl RawModeGuard {
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
         let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+/// RAII guard for the kitty keyboard enhancement protocol: enabling
+/// `DISAMBIGUATE_ESCAPE_CODES` makes terminals report Ctrl+Enter
+/// unambiguously (Enter with CONTROL) instead of collapsing it to plain
+/// Enter. Pushed only when the terminal reports support; popped on drop.
+///
+/// Unix-only in practice: on Windows `supports_keyboard_enhancement`
+/// always returns `Ok(false)` and the push/pop commands are unsupported,
+/// so this is a no-op stub there.
+#[cfg(unix)]
+pub struct KeyboardEnhancementGuard {
+    /// Whether the enhancement flags were actually pushed (and must be popped).
+    pushed: bool,
+}
+
+#[cfg(not(unix))]
+pub struct KeyboardEnhancementGuard;
+
+#[cfg(unix)]
+impl KeyboardEnhancementGuard {
+    /// Query terminal support and push `DISAMBIGUATE_ESCAPE_CODES` if supported.
+    pub fn enter() -> Self {
+        let pushed = matches!(
+            crossterm::terminal::supports_keyboard_enhancement(),
+            Ok(true)
+        ) && crossterm::execute!(
+            io::stdout(),
+            crossterm::event::PushKeyboardEnhancementFlags(
+                crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+            )
+        )
+        .is_ok();
+        Self { pushed }
+    }
+}
+
+#[cfg(not(unix))]
+impl KeyboardEnhancementGuard {
+    /// No-op on non-unix platforms (see type docs).
+    pub fn enter() -> Self {
+        Self
+    }
+}
+
+impl Drop for KeyboardEnhancementGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.pushed {
+            let _ =
+                crossterm::execute!(io::stdout(), crossterm::event::PopKeyboardEnhancementFlags);
+        }
+    }
+}
+
+/// Enables mouse reporting (wheel scrolling) for the loop's lifetime.
+/// Full-frame redraws leave terminal-native scrollback empty, so wheel
+/// history scrolling must be handled by the app; popped on drop.
+pub struct MouseCaptureGuard {
+    enabled: bool,
+}
+
+impl MouseCaptureGuard {
+    pub fn enter() -> Self {
+        let enabled =
+            mouse_capture_enabled_for(std::env::var("HYPERCODE_NO_MOUSE").ok().as_deref())
+                && crossterm::execute!(io::stdout(), crossterm::event::EnableMouseCapture).is_ok();
+        Self { enabled }
+    }
+}
+
+/// Mouse capture trades plain click-drag text selection for wheel
+/// scrolling; `HYPERCODE_NO_MOUSE=1` opts out (restoring native
+/// selection behavior).
+fn mouse_capture_enabled_for(opt_out: Option<&str>) -> bool {
+    !matches!(
+        opt_out.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+impl Drop for MouseCaptureGuard {
+    fn drop(&mut self) {
+        if self.enabled {
+            let _ = crossterm::execute!(io::stdout(), crossterm::event::DisableMouseCapture);
+        }
     }
 }
 
@@ -135,38 +222,10 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
 }
 
 /// Estimate the terminal display width of a single character.
-/// Wide CJK/emoji characters take 2 columns; combining marks take 0.
+/// Delegates to unicode-width (wcwidth tables): wide CJK/emoji take 2
+/// columns, combining marks and control chars take 0.
 pub fn char_display_width(c: char) -> usize {
-    if c.is_control() {
-        return 0;
-    }
-    let code = c as u32;
-    // Combining diacritical marks
-    if (0x0300..=0x036F).contains(&code)
-        || (0x1AB0..=0x1AFF).contains(&code)
-        || (0x1DC0..=0x1DFF).contains(&code)
-        || (0x20D0..=0x20FF).contains(&code)
-        || (0xFE00..=0xFE0F).contains(&code)
-        || (0xFE20..=0xFE2F).contains(&code)
-    {
-        return 0;
-    }
-    // Wide East Asian / CJK / Hangul / Fullwidth / Emoji ranges
-    if (0x1100..=0x115F).contains(&code)
-        || (0x2329..=0x232A).contains(&code)
-        || (0x2E80..=0xA4CF).contains(&code)
-        || (0xAC00..=0xD7A3).contains(&code)
-        || (0xF900..=0xFAFF).contains(&code)
-        || (0xFE10..=0xFE19).contains(&code)
-        || (0xFE30..=0xFE6F).contains(&code)
-        || (0xFF00..=0xFF60).contains(&code)
-        || (0xFFE0..=0xFFE6).contains(&code)
-        || (0x1F300..=0x1FAFF).contains(&code)
-        || (0x20000..=0x3FFFD).contains(&code)
-    {
-        return 2;
-    }
-    1
+    unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
 }
 
 /// Wrap text strictly by display width (no whitespace dropping).
@@ -374,11 +433,480 @@ pub fn format_diff_preview_for_width(diff: &str, width: u16) -> String {
     result
 }
 
+/// Role/kind of a structured transcript entry (spec §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptKind {
+    User,
+    Assistant,
+    ToolCall,
+    ToolResult,
+    Step,
+    System,
+    Error,
+    Steer,
+}
+
+/// One structured transcript entry. `source` is the raw text (for
+/// assistant entries: the final markdown source, retained so entries can
+/// be re-rendered at a new width). `rendered` is a cols-keyed cache of
+/// fully rendered display lines; `Some` on an assistant entry marks it
+/// finalized (markdown-rendered), `None` means still streaming raw.
+#[derive(Debug, Clone)]
+pub struct TranscriptEntry {
+    pub kind: TranscriptKind,
+    pub source: String,
+    pub queued: bool,
+    rendered: Option<(u16, Vec<String>)>,
+}
+
+impl TranscriptEntry {
+    pub fn new(kind: TranscriptKind, source: impl Into<String>) -> Self {
+        Self {
+            kind,
+            source: source.into(),
+            queued: false,
+            rendered: None,
+        }
+    }
+}
+
+/// Strip ANSI escape sequences, returning the plain text.
+fn strip_ansi_codes(s: &str) -> String {
+    parse_ansi_items(s)
+        .into_iter()
+        .filter_map(|item| match item {
+            AnsiItem::Ch(c) => Some(c),
+            AnsiItem::Ansi(_) => None,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+enum AnsiItem {
+    Ansi(String),
+    Ch(char),
+}
+
+fn parse_ansi_items(line: &str) -> Vec<AnsiItem> {
+    let mut items = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            let mut seq = String::from(c);
+            if chars.peek() == Some(&'[') {
+                seq.push(chars.next().unwrap());
+                while let Some(&next) = chars.peek() {
+                    seq.push(next);
+                    chars.next();
+                    // ECMA-48 CSI final bytes are 0x40..=0x7E ('@'..='~'),
+                    // not just alphabetic (e.g. ESC[200~ bracketed paste).
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            items.push(AnsiItem::Ansi(seq));
+        } else {
+            items.push(AnsiItem::Ch(c));
+        }
+    }
+    items
+}
+
+fn ansi_items_width(items: &[AnsiItem]) -> usize {
+    items
+        .iter()
+        .map(|item| match item {
+            AnsiItem::Ansi(_) => 0,
+            AnsiItem::Ch(c) => char_display_width(*c),
+        })
+        .sum()
+}
+
+fn ansi_items_to_string(items: &[AnsiItem]) -> String {
+    let mut out = String::new();
+    for item in items {
+        match item {
+            AnsiItem::Ansi(seq) => out.push_str(seq),
+            AnsiItem::Ch(c) => out.push(*c),
+        }
+    }
+    out
+}
+
+/// Clip a line to `width` display columns (ANSI-aware), appending `…`
+/// and a reset when characters were cut.
+fn clip_ansi_to_width(line: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let items = parse_ansi_items(line);
+    if ansi_items_width(&items) <= width {
+        return line.to_string();
+    }
+    let limit = width.saturating_sub(1);
+    let mut kept: Vec<AnsiItem> = Vec::new();
+    let mut used = 0usize;
+    let mut has_ansi = false;
+    for item in items {
+        match item {
+            AnsiItem::Ansi(seq) => {
+                has_ansi = true;
+                kept.push(AnsiItem::Ansi(seq));
+            }
+            AnsiItem::Ch(c) => {
+                let w = char_display_width(c);
+                if used + w > limit {
+                    break;
+                }
+                used += w;
+                kept.push(AnsiItem::Ch(c));
+            }
+        }
+    }
+    let mut out = ansi_items_to_string(&kept);
+    out.push('…');
+    if has_ansi {
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
+/// Word-wrap a possibly ANSI-colored line to `width` display columns.
+/// ANSI sequences are zero-width and never split; long words hard-break.
+fn wrap_ansi_line(line: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let items = parse_ansi_items(line);
+
+    // Preserve a pure leading-space indent (e.g. markdown list indentation).
+    let mut leading = String::new();
+    let mut leading_items = 0usize;
+    for item in &items {
+        if matches!(item, AnsiItem::Ch(' ')) {
+            leading.push(' ');
+            leading_items += 1;
+        } else {
+            break;
+        }
+    }
+    let rest = &items[leading_items..];
+
+    // Split into words on space characters (ANSI items ride along).
+    let mut words: Vec<Vec<AnsiItem>> = Vec::new();
+    let mut current_word: Vec<AnsiItem> = Vec::new();
+    for item in rest {
+        match item {
+            AnsiItem::Ch(' ') => {
+                if !current_word.is_empty() {
+                    words.push(std::mem::take(&mut current_word));
+                }
+            }
+            other => current_word.push(other.clone()),
+        }
+    }
+    if !current_word.is_empty() {
+        words.push(current_word);
+    }
+    if words.is_empty() {
+        return vec![leading];
+    }
+
+    let effective = width.saturating_sub(leading.chars().count()).max(1);
+    let hard_chunks = |word: &[AnsiItem]| -> Vec<Vec<AnsiItem>> {
+        let mut chunks: Vec<Vec<AnsiItem>> = Vec::new();
+        let mut chunk: Vec<AnsiItem> = Vec::new();
+        let mut used = 0usize;
+        for item in word {
+            match item {
+                AnsiItem::Ansi(seq) => chunk.push(AnsiItem::Ansi(seq.clone())),
+                AnsiItem::Ch(c) => {
+                    let w = char_display_width(*c);
+                    if used > 0 && used + w > effective {
+                        chunks.push(std::mem::take(&mut chunk));
+                        used = 0;
+                    }
+                    chunk.push(AnsiItem::Ch(*c));
+                    used += w;
+                }
+            }
+        }
+        if !chunk.is_empty() {
+            chunks.push(chunk);
+        }
+        chunks
+    };
+
+    let mut lines: Vec<Vec<AnsiItem>> = Vec::new();
+    let mut current: Vec<AnsiItem> = Vec::new();
+    let mut current_width = 0usize;
+    for word in words {
+        let word_width = ansi_items_width(&word);
+        if word_width > effective {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                current_width = 0;
+            }
+            let chunks = hard_chunks(&word);
+            let last_idx = chunks.len().saturating_sub(1);
+            for (ci, chunk) in chunks.into_iter().enumerate() {
+                if ci == last_idx {
+                    current_width = ansi_items_width(&chunk);
+                    current = chunk;
+                } else {
+                    lines.push(chunk);
+                }
+            }
+        } else if current.is_empty() {
+            current_width = word_width;
+            current = word;
+        } else if current_width + 1 + word_width <= effective {
+            current.push(AnsiItem::Ch(' '));
+            current.extend(word);
+            current_width += 1 + word_width;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current_width = word_width;
+            current = word;
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+
+    // Close/reopen active SGR sequences across wrapped lines so a style
+    // neither leaks onto following chrome nor vanishes at slice boundaries.
+    let mut active: Vec<String> = Vec::new();
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, items)| {
+            let reopen = if i == 0 {
+                String::new()
+            } else {
+                active.concat()
+            };
+            let body = ansi_items_to_string(&items);
+            for item in &items {
+                if let AnsiItem::Ansi(seq) = item {
+                    if seq == "\x1b[0m" || seq == "\x1b[m" {
+                        active.clear();
+                    } else if seq.ends_with('m') {
+                        active.push(seq.clone());
+                    }
+                }
+            }
+            let mut line = format!("{}{}{}", if i == 0 { &leading } else { "" }, reopen, body);
+            if !active.is_empty() {
+                line.push_str("\x1b[0m");
+            }
+            line
+        })
+        .collect()
+}
+
+fn entry_body_width(cols: u16) -> usize {
+    (cols as usize).saturating_sub(2).max(1)
+}
+
+/// Prefix wrapped body lines with a first-line gutter and hanging indent,
+/// optionally styling every body line.
+fn prefix_lines(wrapped: Vec<String>, first: &str, rest: &str, style: Option<&str>) -> Vec<String> {
+    wrapped
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let prefix = if i == 0 { first } else { rest };
+            match style {
+                Some(code) => format!("{}{}{}{}", prefix, code, line, "\x1b[0m"),
+                None => format!("{}{}", prefix, line),
+            }
+        })
+        .collect()
+}
+
+fn push_gutter_line(out: &mut Vec<String>, first: &mut bool, body: String) {
+    let prefix = if *first { "\x1b[36m▎\x1b[0m " } else { "  " };
+    *first = false;
+    out.push(format!("{}{}", prefix, body));
+}
+
+/// Render a finalized assistant entry: markdown-rendered body, cyan `▎`
+/// gutter on the first line, hanging indent after. Preformatted lines
+/// (code/mermaid/table boxes, display math) are never rewrapped — only
+/// clipped to the body width.
+fn render_assistant_final_lines(source: &str, cols: u16) -> Vec<String> {
+    let body_width = entry_body_width(cols);
+    let rendered = render_markdown_for_terminal(source, body_width as u16);
+    let mut out: Vec<String> = Vec::new();
+    let mut first = true;
+    for line in rendered.lines() {
+        let stripped = strip_ansi_codes(line);
+        let preformatted = stripped.starts_with(|c: char| {
+            matches!(c, '┌' | '└' | '│' | '├' | '╭' | '╰' | '┐' | '┘' | '┤')
+        }) || line.starts_with("\x1b[36m  ");
+        if preformatted {
+            push_gutter_line(&mut out, &mut first, clip_ansi_to_width(line, body_width));
+        } else {
+            for wrapped in wrap_ansi_line(line, body_width) {
+                push_gutter_line(&mut out, &mut first, wrapped);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push("\x1b[36m▎\x1b[0m ".to_string());
+    }
+    out
+}
+
+/// Render a still-streaming assistant entry: raw source, prose-wrapped
+/// under the cyan gutter (finalization replaces this with markdown).
+fn render_assistant_streaming_lines(source: &str, cols: u16) -> Vec<String> {
+    let body_width = entry_body_width(cols);
+    prefix_lines(
+        wrap_text(source, body_width),
+        "\x1b[36m▎\x1b[0m ",
+        "  ",
+        None,
+    )
+}
+
+/// Render one entry to display lines at `cols` (gutter + wrapped/clipped
+/// body). Uses the cols-keyed cache when present and current.
+fn render_entry_lines(entry: &TranscriptEntry, cols: u16) -> Vec<String> {
+    let body_width = entry_body_width(cols);
+    match entry.kind {
+        TranscriptKind::User => {
+            let source = if entry.queued {
+                format!("{} …queued", entry.source)
+            } else {
+                entry.source.clone()
+            };
+            let style = if entry.queued { Some("\x1b[90m") } else { None };
+            prefix_lines(
+                wrap_text(&source, body_width),
+                "\x1b[1;33m❯\x1b[0m ",
+                "  ",
+                style,
+            )
+        }
+        TranscriptKind::Assistant => match &entry.rendered {
+            Some((cached_cols, lines)) if *cached_cols == cols => lines.clone(),
+            // Stale cache (finalized, different cols): re-render from source.
+            Some(_) => render_assistant_final_lines(&entry.source, cols),
+            None => render_assistant_streaming_lines(&entry.source, cols),
+        },
+        TranscriptKind::ToolCall => {
+            let flat = entry
+                .source
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let line = truncate_to_width(&flat, body_width);
+            vec![format!("\x1b[2;33m⚙\x1b[0m {}", line)]
+        }
+        TranscriptKind::ToolResult => {
+            let trimmed = entry.source.trim_start();
+            let (prefix, body) = match trimmed.strip_prefix('✗') {
+                Some(rest) => ("\x1b[1;31m✗\x1b[0m ", rest.trim_start().to_string()),
+                None => ("\x1b[32m✓\x1b[0m ", entry.source.clone()),
+            };
+            prefix_lines(wrap_text(&body, body_width), prefix, "  ", None)
+        }
+        TranscriptKind::Step | TranscriptKind::System => prefix_lines(
+            wrap_text(&entry.source, body_width),
+            "  ",
+            "  ",
+            Some("\x1b[90m"),
+        ),
+        TranscriptKind::Error => prefix_lines(
+            wrap_text(&entry.source, body_width),
+            "\x1b[1;31m✗\x1b[0m ",
+            "  ",
+            Some("\x1b[31m"),
+        ),
+        TranscriptKind::Steer => prefix_lines(
+            wrap_text(&entry.source, body_width),
+            "\x1b[90m↪\x1b[0m ",
+            "  ",
+            Some("\x1b[90m"),
+        ),
+    }
+}
+
+/// A pending interactive approval request shown by the viewport (spec §5):
+/// the tool-call `preview` and the `reason` approval is required.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub preview: String,
+    pub reason: String,
+}
+
+/// Commands from the UI loop to the agent task (unified loop, spec §1).
+/// `Prompt` commands queue in the channel itself while a turn runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiCmd {
+    /// Submit a prompt (or slash command) for processing.
+    Prompt(String),
+    /// Steer the in-flight turn; the agent task pushes it onto the steer
+    /// queue. While idle the loop converts this to `Prompt` (spec §7).
+    Steer(String),
+    /// Cancel the in-flight turn only (queued prompts are kept).
+    CancelTurn,
+    /// Apply a new approval mode (agent is the source of truth, spec §8).
+    SetApprovalMode(ApprovalMode),
+    /// Busy Ctrl-D / EOF: cancel the turn, discard the queue, exit.
+    Shutdown,
+}
+
+/// What kind of yes/no question an `ApprovalRequest` asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalRequestKind {
+    /// A tool-call approval (`ApprovalHandler::approve`).
+    Approval,
+    /// A free-form confirmation (`/update` proceed prompt).
+    Confirm,
+}
+
+/// A yes/no request from the agent task to the UI loop; dropping the
+/// responder (or the UI channel) resolves the ask as deny.
+#[derive(Debug)]
+pub struct ApprovalRequest {
+    pub kind: ApprovalRequestKind,
+    pub preview: String,
+    pub reason: String,
+    pub respond_to: tokio::sync::oneshot::Sender<bool>,
+}
+
+/// Updates from the agent task to the UI loop. `AgentEvent`s are forwarded
+/// verbatim (`AgentEvent: Clone`, verified against `ToolCall`/`ToolOutput`/
+/// `Usage`/`GateResult` derives) and mapped to transcript entries by the
+/// UI loop; repl-command output rides the `System`/`Error` variants.
+#[derive(Debug)]
+pub enum UiUpdate {
+    Agent(AgentEvent),
+    System(String),
+    Error(String),
+    ClearTranscript,
+    ApprovalModeChanged(ApprovalMode),
+    ApprovalRequest(ApprovalRequest),
+    /// A queued prompt has started processing (its user entry flips from
+    /// queued to started).
+    PromptStarted(String),
+    /// Processing of one prompt finished. `should_exit` is `/quit`.
+    TurnFinished {
+        should_exit: bool,
+    },
+    /// Discovered model ids for completion refresh.
+    ModelsUpdated(Vec<String>),
+    /// One-line background update notice for the status strip.
+    UpdateNotice(String),
+}
+
 /// Viewport state for the interactive TUI.
 pub struct TuiViewport {
     pub size: TerminalSize,
     pub title: String,
-    pub transcript: Vec<String>,
+    pub transcript: Vec<TranscriptEntry>,
     pub status_bar: String,
     pub prompt_label: String,
     pub input_buffer: String,
@@ -408,6 +936,23 @@ pub struct TuiViewport {
     /// One-line update notice (set once per session by the background
     /// update check), appended dimmed to the status line.
     pub update_notice: Option<String>,
+    /// Busy spinner/phase/elapsed state while a turn runs; rendered in
+    /// the status strip and advanced by `tick_activity`.
+    pub busy_activity: Option<LiveActivityState>,
+    /// Whether a turn is currently running (drives busy key semantics).
+    pub busy: bool,
+    /// Prompts waiting behind the running turn (rendered as `queued: N`
+    /// in the busy status segment). Mirrored from `UiLoopState`, which
+    /// owns the queue transitions.
+    pub queued_count: usize,
+    /// Pending interactive approval request, if any; while set, approval
+    /// keys take precedence over the draft editor (spec §5).
+    pub pending_approval: Option<PendingApproval>,
+    /// Bumped on every transcript mutation; keys the wrapped-lines cache.
+    transcript_version: u64,
+    /// Cached wrapped transcript keyed by (cols, transcript_version) so a
+    /// frame doesn't re-wrap the whole history several times over.
+    wrapped_cache: std::cell::RefCell<Option<(u16, u64, Vec<String>)>>,
 }
 
 impl TuiViewport {
@@ -440,7 +985,44 @@ impl TuiViewport {
             approval_mode: ApprovalMode::default(),
             build_approval_mode: ApprovalMode::default(),
             update_notice: None,
+            busy_activity: None,
+            busy: false,
+            queued_count: 0,
+            pending_approval: None,
+            transcript_version: 0,
+            wrapped_cache: std::cell::RefCell::new(None),
         }
+    }
+
+    fn touch_transcript(&mut self) {
+        self.transcript_version = self.transcript_version.wrapping_add(1);
+    }
+
+    /// Set whether a turn is currently running.
+    pub fn set_busy(&mut self, busy: bool) {
+        self.busy = busy;
+    }
+
+    /// Set the running state, keeping `busy` and `busy_activity` in sync
+    /// (the loop must never show one without the other): starting a turn
+    /// seeds a waiting-for-model activity when none exists; stopping
+    /// clears both.
+    pub fn set_turn_running(&mut self, running: bool) {
+        self.busy = running;
+        if running {
+            if self.busy_activity.is_none() {
+                let mut activity = LiveActivityState::new();
+                activity.set_phase(AgentPhase::WaitingForModel, None);
+                self.busy_activity = Some(activity);
+            }
+        } else {
+            self.busy_activity = None;
+        }
+    }
+
+    /// Set or clear the pending interactive approval request.
+    pub fn set_pending_approval(&mut self, pending: Option<PendingApproval>) {
+        self.pending_approval = pending;
     }
 
     /// Set the approval mode and update the build mode if not in Plan/ChatOnly.
@@ -470,16 +1052,152 @@ impl TuiViewport {
             cols: cols.max(20),
             rows: rows.max(6),
         };
+        // Re-render finalized (cached) entries from source at the new
+        // width; other kinds simply rewrap at render time.
+        let new_cols = self.size.cols;
+        for entry in &mut self.transcript {
+            if entry.rendered.is_some() {
+                let lines = render_entry_lines(entry, new_cols);
+                entry.rendered = Some((new_cols, lines));
+            }
+        }
         self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset());
     }
 
+    /// Append an entry, preserving absolute scroll position when the
+    /// user has scrolled up (spec §9). Returns the new entry's index.
+    fn append_entry(&mut self, entry: TranscriptEntry) -> usize {
+        let added = render_entry_lines(&entry, self.size.cols).len() as i64;
+        self.transcript.push(entry);
+        self.touch_transcript();
+        let idx = self.transcript.len() - 1;
+        self.adjust_scroll_for_line_delta(added);
+        idx
+    }
+
+    /// Grow/shrink `scroll_offset` by a line-count delta below the
+    /// viewport so the visible window keeps its absolute position.
+    /// No-op (stays pinned to the bottom) when not scrolled up.
+    fn adjust_scroll_for_line_delta(&mut self, delta: i64) {
+        if self.scroll_offset > 0 {
+            let next = (self.scroll_offset as i64 + delta).max(0) as usize;
+            self.scroll_offset = next.min(self.max_scroll_offset());
+        }
+    }
+
+    /// Push a structured entry. Assistant entries are finalized
+    /// (markdown-rendered) immediately. Returns the entry index.
+    pub fn push_entry(&mut self, kind: TranscriptKind, source: impl Into<String>) -> usize {
+        let mut entry = TranscriptEntry::new(kind, source);
+        if matches!(kind, TranscriptKind::Assistant) {
+            let lines = render_assistant_final_lines(&entry.source, self.size.cols);
+            entry.rendered = Some((self.size.cols, lines));
+        }
+        self.append_entry(entry)
+    }
+
+    /// Push a user entry, marked queued (dimmed, `…queued`) until
+    /// `mark_user_started` is called. Returns the entry index.
+    pub fn push_user(&mut self, text: impl Into<String>) -> usize {
+        let mut entry = TranscriptEntry::new(TranscriptKind::User, text);
+        entry.queued = true;
+        self.append_entry(entry)
+    }
+
+    /// Clear the queued flag on a user entry (its turn has started).
+    pub fn mark_user_started(&mut self, idx: usize) {
+        let Some(entry) = self.transcript.get(idx) else {
+            return;
+        };
+        let before = render_entry_lines(entry, self.size.cols).len() as i64;
+        self.transcript[idx].queued = false;
+        self.touch_transcript();
+        let after = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
+        self.adjust_scroll_for_line_delta(after - before);
+    }
+
+    /// Begin a streaming assistant entry (raw while deltas append).
+    /// Returns the entry index.
+    pub fn begin_assistant(&mut self) -> usize {
+        self.append_entry(TranscriptEntry::new(
+            TranscriptKind::Assistant,
+            String::new(),
+        ))
+    }
+
+    /// Append a streamed delta to an assistant entry.
+    pub fn append_assistant_delta(&mut self, idx: usize, text: impl Into<String>) {
+        let text = text.into();
+        let Some(entry) = self.transcript.get(idx) else {
+            return;
+        };
+        if !matches!(entry.kind, TranscriptKind::Assistant) {
+            return;
+        }
+        let before = render_entry_lines(entry, self.size.cols).len() as i64;
+        let entry = &mut self.transcript[idx];
+        entry.source.push_str(&text);
+        entry.rendered = None;
+        self.touch_transcript();
+        let after = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
+        self.adjust_scroll_for_line_delta(after - before);
+    }
+
+    /// Finalize an assistant entry: render its markdown source now and
+    /// cache the rendered lines at the current width.
+    pub fn finalize_assistant(&mut self, idx: usize) {
+        let Some(entry) = self.transcript.get(idx) else {
+            return;
+        };
+        if !matches!(entry.kind, TranscriptKind::Assistant) {
+            return;
+        }
+        let before = render_entry_lines(entry, self.size.cols).len() as i64;
+        let lines = render_assistant_final_lines(&entry.source, self.size.cols);
+        self.transcript[idx].rendered = Some((self.size.cols, lines));
+        self.touch_transcript();
+        let after = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
+        self.adjust_scroll_for_line_delta(after - before);
+    }
+
+    /// Compat shim for existing callers: plain line as a `System` entry,
+    /// following the same scroll-preservation policy as other appends.
     pub fn push_transcript(&mut self, line: impl Into<String>) {
-        self.transcript.push(line.into());
-        self.scroll_offset = 0;
+        self.push_entry(TranscriptKind::System, line);
+    }
+
+    /// Set/replace the busy activity shown in the status strip.
+    /// Passing `AgentPhase::Idle` clears it.
+    pub fn set_busy_activity(&mut self, phase: AgentPhase, detail: Option<String>) {
+        if matches!(phase, AgentPhase::Idle) {
+            self.busy_activity = None;
+            return;
+        }
+        match &mut self.busy_activity {
+            Some(activity) => activity.set_phase(phase, detail),
+            None => {
+                let mut activity = LiveActivityState::new();
+                activity.set_phase(phase, detail);
+                self.busy_activity = Some(activity);
+            }
+        }
+    }
+
+    /// Clear the busy activity from the status strip.
+    pub fn clear_busy_activity(&mut self) {
+        self.busy_activity = None;
+    }
+
+    /// Advance the busy spinner one frame (called on poll ticks).
+    pub fn tick_activity(&mut self) {
+        if let Some(activity) = &mut self.busy_activity {
+            activity.tick();
+        }
     }
 
     pub fn clear_transcript(&mut self) {
         self.transcript.clear();
+        self.touch_transcript();
         self.scroll_offset = 0;
     }
 
@@ -515,7 +1233,59 @@ impl TuiViewport {
             Some(notice) => format!("{} \x1b[90m│ ↻ {}\x1b[0m", full_status, notice),
             None => full_status,
         };
-        wrap_text(&full_status, self.size.cols as usize)
+        let mut lines = wrap_text(&full_status, self.size.cols as usize);
+
+        // Busy segment (spec §1/§2): spinner/phase/elapsed (elapsed
+        // computed fresh at render time, so poll ticks visibly advance
+        // both) plus, while a turn runs, the queued count and the
+        // queue/steer hints.
+        if self.busy || self.busy_activity.is_some() {
+            let mut segments: Vec<String> = Vec::new();
+            if let Some(busy) = &self.busy_activity {
+                let busy_line = busy.format_status_line();
+                if !busy_line.is_empty() {
+                    segments.push(busy_line);
+                }
+            }
+            if self.busy {
+                if self.queued_count > 0 {
+                    segments.push(format!("queued: {}", self.queued_count));
+                }
+                segments.push("Enter queue · Ctrl+Enter steer".to_string());
+            }
+            if !segments.is_empty() {
+                let colored = format!("\x1b[36m{}\x1b[0m", segments.join(" · "));
+                lines.extend(wrap_ansi_line(&colored, self.size.cols as usize));
+            }
+        }
+
+        if self.has_unseen_below(lines.len()) {
+            // Append onto the last status line when it fits so the row
+            // count (and thus `available_transcript_rows`) stays stable
+            // while scrolled; only very narrow terminals get a new row.
+            let cols = self.size.cols as usize;
+            let marker_width = str_display_width("↓ new");
+            let last_idx = lines.len() - 1;
+            let last_width = str_display_width(&strip_ansi_codes(&lines[last_idx]));
+            if last_width + 1 + marker_width <= cols {
+                lines[last_idx].push_str(" \x1b[33m↓ new\x1b[0m");
+            } else {
+                lines.push("\x1b[33m↓ new\x1b[0m".to_string());
+            }
+        }
+        lines
+    }
+
+    /// Whether lines exist below the visible window while scrolled up.
+    /// `status_len` is the status-line count before the `↓ new` row is
+    /// appended, keeping the row accounting free of recursion.
+    fn has_unseen_below(&self, status_len: usize) -> bool {
+        if self.scroll_offset == 0 || self.transcript.is_empty() {
+            return false;
+        }
+        let available = (self.size.rows as usize)
+            .saturating_sub(3 + 2 + self.prompt_lines().len() + status_len + self.panel_height());
+        self.wrapped_transcript().len() > available
     }
 
     fn prompt_lines(&self) -> Vec<String> {
@@ -598,10 +1368,19 @@ impl TuiViewport {
     }
 
     fn wrapped_transcript(&self) -> Vec<String> {
-        self.transcript
+        if let Some((cols, version, lines)) = self.wrapped_cache.borrow().as_ref() {
+            if *cols == self.size.cols && *version == self.transcript_version {
+                return lines.clone();
+            }
+        }
+        let cols = self.size.cols;
+        let lines: Vec<String> = self
+            .transcript
             .iter()
-            .flat_map(|line| wrap_text(line, self.size.cols as usize))
-            .collect()
+            .flat_map(|entry| render_entry_lines(entry, cols))
+            .collect();
+        *self.wrapped_cache.borrow_mut() = Some((cols, self.transcript_version, lines.clone()));
+        lines
     }
 
     pub fn max_scroll_offset(&self) -> usize {
@@ -615,6 +1394,23 @@ impl TuiViewport {
             .scroll_offset
             .saturating_add(lines)
             .min(self.max_scroll_offset());
+    }
+
+    /// Mouse wheel: scroll transcript 3 lines per notch. Returns true when
+    /// the caller should redraw.
+    pub fn handle_mouse_event(&mut self, event: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::MouseEventKind;
+        match event.kind {
+            MouseEventKind::ScrollUp => {
+                self.scroll_up(3);
+                true
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll_down(3);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
@@ -790,6 +1586,70 @@ impl TuiViewport {
             return EditorAction::Continue;
         }
         self.sync_to_editor();
+
+        // Pending interactive approval takes precedence over every other
+        // key consumer (draft, palette, completions): character keys go to
+        // the approval, not the draft (spec §5). Answering consumes the
+        // pending request here; Ctrl-C leaves it for the loop to clear as
+        // the turn unwinds.
+        if self.pending_approval.is_some() {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            return match key.code {
+                KeyCode::Char('c') if ctrl => EditorAction::CancelTurn,
+                KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl => {
+                    self.pending_approval = None;
+                    EditorAction::ApprovalAnswer(true)
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') if !ctrl => {
+                    self.pending_approval = None;
+                    EditorAction::ApprovalAnswer(false)
+                }
+                KeyCode::Esc => {
+                    self.pending_approval = None;
+                    EditorAction::ApprovalAnswer(false)
+                }
+                _ => EditorAction::Continue,
+            };
+        }
+
+        // Steer: Ctrl+Enter (kitty-enhanced: Enter+CONTROL), Alt+Enter
+        // (ESC-prefixed, distinguishable in every legacy terminal), or
+        // legacy Ctrl+J (raw-mode byte 0x0A arrives as Char('j')+CONTROL;
+        // CSI-u codepoint 10 arrives as Char('\n')). Empty draft is a no-op.
+        let is_steer_key = matches!(
+            (key.code, key.modifiers.contains(KeyModifiers::CONTROL)),
+            (KeyCode::Char('j'), true) | (KeyCode::Char('\n'), _)
+        ) || (key.code == KeyCode::Enter
+            && (key.modifiers.contains(KeyModifiers::CONTROL)
+                || key.modifiers.contains(KeyModifiers::ALT)));
+        if is_steer_key {
+            let draft = self.editor.buffer().to_string();
+            if draft.is_empty() {
+                return EditorAction::Continue;
+            }
+            self.editor.set_buffer(String::new());
+            self.sync_from_editor();
+            self.exit_command_palette();
+            self.clear_popup();
+            self.clear_completions();
+            return EditorAction::Steer(draft);
+        }
+
+        // Busy-state cancel/shutdown (spec §6). Idle Ctrl-C/Ctrl-D keep
+        // their existing editor/palette behavior below.
+        if self.busy
+            && key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            return EditorAction::CancelTurn;
+        }
+        if self.busy
+            && key.code == KeyCode::Char('d')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && self.editor.buffer().is_empty()
+        {
+            return EditorAction::Shutdown;
+        }
 
         // Transcript scrolling
         match key.code {
@@ -1056,6 +1916,11 @@ impl TuiViewport {
         let visible = &wrapped_transcript[start..end];
         for line in visible {
             out.push_str(line);
+            // Safety: never leak an open SGR (bold/underline/bg) onto the
+            // separator line below, even for lines sliced mid-span.
+            if line.contains('\x1b') {
+                out.push_str("\x1b[0m");
+            }
             out.push('\n');
         }
 
@@ -1128,68 +1993,487 @@ enum PanelKind {
     Completions,
 }
 
-/// Read an interactive line with resize detection and responsive rerendering.
-pub fn read_interactive_line(viewport: &mut TuiViewport) -> io::Result<Option<String>> {
-    let _guard = RawModeGuard::enter()?;
-    viewport.sync_to_editor();
+/// Draw the full viewport frame and park the cursor in the prompt.
+pub fn draw_viewport(viewport: &TuiViewport) {
+    let frame = viewport.render_frame().replace('\n', "\r\n");
+    let (cur_row, cur_col) = viewport.terminal_cursor_position();
+    let _ = write!(
+        io::stdout(),
+        "\x1b[2J\x1b[H{}\x1b[{};{}H",
+        frame,
+        cur_row + 1,
+        cur_col + 1
+    );
+    let _ = io::stdout().flush();
+}
 
-    let redraw = |vp: &TuiViewport| {
-        let frame = vp.render_frame().replace('\n', "\r\n");
-        let (cur_row, cur_col) = vp.terminal_cursor_position();
-        let _ = write!(
-            io::stdout(),
-            "\x1b[2J\x1b[H{}\x1b[{};{}H",
-            frame,
-            cur_row + 1,
-            cur_col + 1
-        );
-        let _ = io::stdout().flush();
-    };
+/// Pure-ish state machine for the unified loop (spec §1): maps
+/// `EditorAction`s to `UiCmd`s and `UiUpdate`s to viewport operations.
+/// Extracted from `run_tui_loop` so the queue/steer/approval transitions
+/// are unit-testable without a terminal. `handle_action`/`apply_update`
+/// return `true` when the loop should exit.
+pub struct UiLoopState {
+    queued_count: usize,
+    live_assistant: Option<usize>,
+    streamed_any: bool,
+    turn_completed: bool,
+    /// Answer channel for the currently displayed approval request; the
+    /// viewport's `PendingApproval` is only the display/key layer.
+    pub pending_responder: Option<tokio::sync::oneshot::Sender<bool>>,
+}
 
-    redraw(viewport);
+impl Default for UiLoopState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-    loop {
-        let event = event::read()?;
+impl UiLoopState {
+    pub fn new() -> Self {
+        Self {
+            queued_count: 0,
+            live_assistant: None,
+            streamed_any: false,
+            turn_completed: false,
+            pending_responder: None,
+        }
+    }
 
-        match event {
-            Event::Resize(cols, rows) => {
-                viewport.on_resize(cols, rows);
-                redraw(viewport);
+    pub fn queued_count(&self) -> usize {
+        self.queued_count
+    }
+
+    fn submit_prompt(
+        &mut self,
+        viewport: &mut TuiViewport,
+        line: &str,
+        cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCmd>,
+    ) {
+        let text = line.trim();
+        if text.is_empty() {
+            return;
+        }
+        viewport.push_user(text.to_string());
+        if viewport.busy {
+            self.queued_count += 1;
+        } else {
+            viewport.set_turn_running(true);
+        }
+        viewport.queued_count = self.queued_count;
+        let _ = cmd_tx.send(UiCmd::Prompt(text.to_string()));
+    }
+
+    /// Handle a key action from `TuiViewport::handle_key_event`.
+    /// Returns `true` when the loop should exit.
+    pub fn handle_action(
+        &mut self,
+        viewport: &mut TuiViewport,
+        action: EditorAction,
+        cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCmd>,
+    ) -> bool {
+        match action {
+            EditorAction::Submit(line) => {
+                self.submit_prompt(viewport, &line, cmd_tx);
+                false
             }
-            Event::Key(key) => match viewport.handle_key_event(key) {
-                EditorAction::Submit(line) => {
-                    let _ = write!(io::stdout(), "\r\n");
-                    let _ = io::stdout().flush();
-                    return Ok(Some(line));
+            EditorAction::Steer(text) => {
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    return false;
                 }
-                EditorAction::Eof => {
-                    let _ = write!(io::stdout(), "\r\n");
-                    let _ = io::stdout().flush();
-                    return Ok(None);
+                if viewport.busy {
+                    let _ = cmd_tx.send(UiCmd::Steer(text.clone()));
+                    viewport.push_entry(TranscriptKind::Steer, text);
+                } else {
+                    // Idle Ctrl+Enter is a normal submission (spec §7).
+                    self.submit_prompt(viewport, &text, cmd_tx);
                 }
-                EditorAction::CycleMode => {
-                    match viewport.approval_mode {
-                        ApprovalMode::AutoApprove
-                        | ApprovalMode::SmartSandbox
-                        | ApprovalMode::ApproveMutations
-                        | ApprovalMode::ApproveAll => {
-                            viewport.approval_mode = ApprovalMode::Plan;
-                        }
-                        ApprovalMode::Plan => {
-                            viewport.approval_mode = ApprovalMode::ChatOnly;
-                        }
-                        ApprovalMode::ChatOnly => {
-                            viewport.approval_mode = viewport.build_approval_mode;
+                false
+            }
+            EditorAction::ApprovalAnswer(approved) => {
+                viewport.set_pending_approval(None);
+                if let Some(responder) = self.pending_responder.take() {
+                    let _ = responder.send(approved);
+                }
+                false
+            }
+            EditorAction::CancelTurn => {
+                // Clear pending approval (idempotent; the key handler
+                // left it for the loop), drop the responder so the agent
+                // resolves deny, and reset palette/popup state so it
+                // cannot go stale. The draft is preserved.
+                viewport.set_pending_approval(None);
+                self.pending_responder = None;
+                viewport.exit_command_palette();
+                viewport.clear_popup();
+                viewport.clear_completions();
+                let _ = cmd_tx.send(UiCmd::CancelTurn);
+                false
+            }
+            EditorAction::CycleMode => {
+                let next = next_approval_mode(viewport);
+                viewport.set_approval_mode(next);
+                let _ = cmd_tx.send(UiCmd::SetApprovalMode(next));
+                false
+            }
+            EditorAction::Shutdown | EditorAction::Eof => {
+                let _ = cmd_tx.send(UiCmd::Shutdown);
+                true
+            }
+            EditorAction::Redraw | EditorAction::Continue => false,
+        }
+    }
+
+    fn finalize_live(&mut self, viewport: &mut TuiViewport, interrupted: bool) {
+        if let Some(idx) = self.live_assistant.take() {
+            if interrupted {
+                let empty = viewport
+                    .transcript
+                    .get(idx)
+                    .map(|e| e.source.trim().is_empty())
+                    .unwrap_or(true);
+                if !empty {
+                    viewport.append_assistant_delta(idx, " (interrupted)");
+                }
+            }
+            viewport.finalize_assistant(idx);
+        }
+    }
+
+    /// Apply one update from the agent task. Returns `true` when the
+    /// loop should exit (`/quit` executed).
+    pub fn apply_update(&mut self, viewport: &mut TuiViewport, update: UiUpdate) -> bool {
+        match update {
+            UiUpdate::PromptStarted(prompt) => {
+                self.live_assistant = None;
+                self.streamed_any = false;
+                self.turn_completed = false;
+                let needle = prompt.trim();
+                let idx = viewport
+                    .transcript
+                    .iter()
+                    .position(|e| {
+                        matches!(e.kind, TranscriptKind::User)
+                            && e.queued
+                            && e.source.trim() == needle
+                    })
+                    .or_else(|| {
+                        viewport
+                            .transcript
+                            .iter()
+                            .position(|e| matches!(e.kind, TranscriptKind::User) && e.queued)
+                    });
+                if let Some(idx) = idx {
+                    viewport.mark_user_started(idx);
+                }
+                viewport.set_turn_running(true);
+                false
+            }
+            UiUpdate::Agent(event) => {
+                self.apply_agent_event(viewport, event);
+                false
+            }
+            UiUpdate::System(text) => {
+                viewport.push_entry(TranscriptKind::System, text);
+                false
+            }
+            UiUpdate::Error(text) => {
+                viewport.push_entry(TranscriptKind::Error, text);
+                false
+            }
+            UiUpdate::ClearTranscript => {
+                viewport.clear_transcript();
+                self.live_assistant = None;
+                false
+            }
+            UiUpdate::ApprovalModeChanged(mode) => {
+                viewport.set_approval_mode(mode);
+                false
+            }
+            UiUpdate::ApprovalRequest(req) => {
+                let display = match req.kind {
+                    ApprovalRequestKind::Approval => {
+                        if req.reason.is_empty() {
+                            format!("⚠ Approval required: {} [y/N]", req.preview)
+                        } else {
+                            format!(
+                                "⚠ Approval required: {} ({}) [y/N]",
+                                req.preview, req.reason
+                            )
                         }
                     }
-                    redraw(viewport);
+                    ApprovalRequestKind::Confirm => format!("⚠ {} [y/N]", req.preview),
+                };
+                viewport.push_entry(TranscriptKind::System, display);
+                // Dropping a previous responder resolves it deny.
+                self.pending_responder = Some(req.respond_to);
+                viewport.set_pending_approval(Some(PendingApproval {
+                    preview: req.preview,
+                    reason: req.reason,
+                }));
+                false
+            }
+            UiUpdate::ModelsUpdated(models) => {
+                viewport.set_completion_models(models);
+                false
+            }
+            UiUpdate::UpdateNotice(notice) => {
+                viewport.set_update_notice(notice);
+                false
+            }
+            UiUpdate::TurnFinished { should_exit } => {
+                self.finalize_live(viewport, !self.turn_completed);
+                self.streamed_any = false;
+                self.turn_completed = false;
+                // A turn unwind always clears any pending approval display
+                // (e.g. Ctrl-C raced the agent's approval await), whatever
+                // follows (exit, queued prompt, or idle).
+                viewport.set_pending_approval(None);
+                self.pending_responder = None;
+                if should_exit {
+                    // Queue behind /quit is discarded with the session.
+                    viewport.queued_count = 0;
+                    viewport.set_turn_running(false);
+                } else if self.queued_count > 0 {
+                    // Next queued prompt auto-starts (PromptStarted follows).
+                    self.queued_count -= 1;
+                    viewport.queued_count = self.queued_count;
+                } else {
+                    viewport.set_turn_running(false);
                 }
-                EditorAction::Redraw => {
-                    redraw(viewport);
+                should_exit
+            }
+        }
+    }
+
+    fn apply_agent_event(&mut self, viewport: &mut TuiViewport, event: AgentEvent) {
+        match event {
+            AgentEvent::TurnStarted { .. } | AgentEvent::ToolStarted { .. } => {
+                // PromptStarted already marked the user entry; tool-call
+                // previews enter via AssistantResponse (ToolStarted's
+                // RunningTool phase arrives as PhaseChanged).
+            }
+            AgentEvent::PhaseChanged { phase, detail } => {
+                if matches!(phase, AgentPhase::Idle) {
+                    viewport.clear_busy_activity();
+                } else {
+                    viewport.set_turn_running(true);
+                    viewport.set_busy_activity(phase, detail);
                 }
-                EditorAction::Continue => {}
-            },
-            _ => {}
+            }
+            AgentEvent::StepStarted { step } => {
+                viewport.push_entry(TranscriptKind::Step, format!("── Step {} ──", step));
+            }
+            AgentEvent::AssistantDelta { text } => {
+                let idx = match self.live_assistant {
+                    Some(idx) => idx,
+                    None => {
+                        let idx = viewport.begin_assistant();
+                        self.live_assistant = Some(idx);
+                        idx
+                    }
+                };
+                viewport.append_assistant_delta(idx, text);
+                self.streamed_any = true;
+            }
+            AgentEvent::AssistantResponse {
+                content,
+                tool_calls,
+            } => {
+                if tool_calls.is_empty() {
+                    if let Some(idx) = self.live_assistant.take() {
+                        viewport.finalize_assistant(idx);
+                        self.streamed_any = true;
+                    } else if !content.trim().is_empty() {
+                        viewport.push_entry(TranscriptKind::Assistant, content);
+                        self.streamed_any = true;
+                    }
+                } else {
+                    if let Some(idx) = self.live_assistant.take() {
+                        viewport.finalize_assistant(idx);
+                    } else if !content.trim().is_empty() {
+                        viewport.push_entry(TranscriptKind::Assistant, content);
+                    }
+                    for call in &tool_calls {
+                        viewport.push_entry(
+                            TranscriptKind::ToolCall,
+                            crate::cli::format_tool_call_preview(call),
+                        );
+                    }
+                }
+            }
+            AgentEvent::ToolApprovalChecked {
+                tool_call,
+                reason,
+                approved,
+            } => {
+                let body = if approved {
+                    format!("Approved `{}` ({})", tool_call.name, reason)
+                } else {
+                    format!("✗ Denied `{}` ({})", tool_call.name, reason)
+                };
+                viewport.push_entry(TranscriptKind::ToolResult, body);
+            }
+            AgentEvent::ToolExecuted { tool_call, output } => {
+                let first = output.content.lines().next().unwrap_or("");
+                let total = output.content.lines().count();
+                let body = if output.is_error {
+                    format!("✗ {} failed: {}", tool_call.name, first)
+                } else if total > 1 {
+                    format!("{} → {} (+{} more lines)", tool_call.name, first, total - 1)
+                } else {
+                    format!("{} → {}", tool_call.name, first)
+                };
+                viewport.push_entry(TranscriptKind::ToolResult, body);
+            }
+            AgentEvent::ContextCompacted {
+                tokens_before,
+                tokens_after,
+            } => {
+                viewport.push_entry(
+                    TranscriptKind::System,
+                    format!(
+                        "⚡ Context compacted: ~{} tokens → ~{} tokens",
+                        tokens_before, tokens_after
+                    ),
+                );
+            }
+            AgentEvent::TurnCompleted {
+                final_response,
+                steps_taken,
+                total_usage,
+            } => {
+                self.turn_completed = true;
+                if let Some(idx) = self.live_assistant.take() {
+                    viewport.finalize_assistant(idx);
+                } else if !self.streamed_any && !final_response.trim().is_empty() {
+                    viewport.push_entry(TranscriptKind::Assistant, final_response);
+                }
+                viewport.push_entry(
+                    TranscriptKind::System,
+                    format!(
+                        "[Turn finished: {} step(s), {} in / {} out tokens]",
+                        steps_taken, total_usage.input_tokens, total_usage.output_tokens
+                    ),
+                );
+            }
+            AgentEvent::CostLimitExceeded {
+                current_cost_usd,
+                max_cost_usd,
+            } => {
+                viewport.push_entry(
+                    TranscriptKind::Error,
+                    format!(
+                        "⚠ Cost limit reached: ${:.4} / ${:.4}",
+                        current_cost_usd, max_cost_usd
+                    ),
+                );
+            }
+            AgentEvent::VerificationGatesCompleted {
+                results,
+                all_passed,
+            } => {
+                if all_passed {
+                    viewport.push_entry(
+                        TranscriptKind::System,
+                        format!("✓ All {} verification gate(s) passed", results.len()),
+                    );
+                } else {
+                    let failed = results.iter().filter(|g| !g.passed).count();
+                    viewport.push_entry(
+                        TranscriptKind::Error,
+                        format!(
+                            "✗ {} of {} verification gate(s) failed",
+                            failed,
+                            results.len()
+                        ),
+                    );
+                }
+            }
+            AgentEvent::SteerApplied { .. } => {
+                // The steer entry was pushed when the user steered.
+            }
+            AgentEvent::SteerDiscarded { count } => {
+                viewport.push_entry(
+                    TranscriptKind::Steer,
+                    format!("{} steering message(s) discarded", count),
+                );
+            }
+        }
+    }
+}
+
+/// Build → Plan → Chat → Build (restores the remembered build mode).
+fn next_approval_mode(viewport: &TuiViewport) -> ApprovalMode {
+    match viewport.approval_mode {
+        ApprovalMode::AutoApprove
+        | ApprovalMode::SmartSandbox
+        | ApprovalMode::ApproveMutations
+        | ApprovalMode::ApproveAll => ApprovalMode::Plan,
+        ApprovalMode::Plan => ApprovalMode::ChatOnly,
+        ApprovalMode::ChatOnly => viewport.build_approval_mode,
+    }
+}
+
+/// Unified poll loop (spec §1): owns raw mode + kitty enhancement for the
+/// whole session; polls keys every 50ms, drains agent updates, ticks the
+/// busy spinner, and redraws on change. Returns when the session ends
+/// (`/quit` executed, EOF/Shutdown, or the agent channel closes); the
+/// guards drop here, popping enhancement on every exit path.
+pub fn run_tui_loop(
+    viewport: &mut TuiViewport,
+    cmd_tx: tokio::sync::mpsc::UnboundedSender<UiCmd>,
+    mut update_rx: tokio::sync::mpsc::UnboundedReceiver<UiUpdate>,
+) -> io::Result<()> {
+    let _raw_guard = RawModeGuard::enter()?;
+    let _enhancement_guard = KeyboardEnhancementGuard::enter();
+    let _mouse_guard = MouseCaptureGuard::enter();
+    viewport.sync_to_editor();
+    let mut state = UiLoopState::new();
+    draw_viewport(viewport);
+
+    loop {
+        // Drain pending updates before blocking on keys.
+        let mut dirty = false;
+        loop {
+            match update_rx.try_recv() {
+                Ok(update) => {
+                    dirty = true;
+                    if state.apply_update(viewport, update) {
+                        return Ok(());
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        if dirty {
+            viewport.tick_activity();
+            draw_viewport(viewport);
+        }
+
+        if event::poll(Duration::from_millis(50))? {
+            match event::read()? {
+                Event::Resize(cols, rows) => {
+                    viewport.on_resize(cols, rows);
+                    draw_viewport(viewport);
+                }
+                Event::Key(key) => {
+                    let action = viewport.handle_key_event(key);
+                    let exit = state.handle_action(viewport, action, &cmd_tx);
+                    draw_viewport(viewport);
+                    if exit {
+                        return Ok(());
+                    }
+                }
+                Event::Mouse(mouse) if viewport.handle_mouse_event(mouse) => {
+                    draw_viewport(viewport);
+                }
+                _ => {}
+            }
+        } else if viewport.busy {
+            viewport.tick_activity();
+            draw_viewport(viewport);
         }
     }
 }
@@ -1221,6 +2505,11 @@ impl LiveActivityState {
         if changed {
             self.started_at = Instant::now();
         }
+        self.frame = (self.frame + 1) % Self::SPINNER_FRAMES.len();
+    }
+
+    /// Advance the spinner one frame without touching the phase timer.
+    pub fn tick(&mut self) {
         self.frame = (self.frame + 1) % Self::SPINNER_FRAMES.len();
     }
 
@@ -1748,10 +3037,11 @@ mod tests {
         let frame = vp.render_frame();
         assert!(frame.contains("line 10"));
 
-        // push_transcript resets scroll
+        // Appends preserve absolute position while scrolled up (spec §9):
+        // the offset grows by the one line added below the viewport.
         vp.scroll_offset = 5;
         vp.push_transcript("new line");
-        assert_eq!(vp.scroll_offset, 0);
+        assert_eq!(vp.scroll_offset, 6);
 
         // on_resize clamps scroll_offset
         vp.scroll_offset = 100;
@@ -1820,6 +3110,556 @@ mod tests {
         // Ctrl+D on empty buffer returns Eof
         let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
         assert!(matches!(action, EditorAction::Eof));
+    }
+
+    fn loop_test_viewport() -> TuiViewport {
+        TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 })
+    }
+
+    #[test]
+    fn test_set_turn_running_syncs_busy_activity() {
+        let mut vp = loop_test_viewport();
+        vp.set_turn_running(true);
+        assert!(vp.busy);
+        assert!(vp.busy_activity.is_some(), "busy_activity must track busy");
+        vp.set_turn_running(false);
+        assert!(!vp.busy);
+        assert!(vp.busy_activity.is_none(), "idle clears busy_activity");
+    }
+
+    #[test]
+    fn test_ui_loop_idle_steer_becomes_prompt() {
+        let mut vp = loop_test_viewport();
+        let mut state = UiLoopState::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        let exit = state.handle_action(&mut vp, EditorAction::Steer("focus".into()), &tx);
+        assert!(!exit);
+        assert!(matches!(rx.try_recv(), Ok(UiCmd::Prompt(s)) if s == "focus"));
+        assert!(vp.busy && vp.busy_activity.is_some());
+        let entry = vp.transcript.last().expect("user entry pushed");
+        assert!(matches!(entry.kind, TranscriptKind::User));
+        assert!(entry.queued, "idle steer-as-prompt starts queued");
+        assert_eq!(entry.source, "focus");
+    }
+
+    #[test]
+    fn test_ui_loop_busy_steer_sends_steer() {
+        let mut vp = loop_test_viewport();
+        vp.set_turn_running(true);
+        let mut state = UiLoopState::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        state.handle_action(&mut vp, EditorAction::Steer("more tests".into()), &tx);
+        assert!(matches!(rx.try_recv(), Ok(UiCmd::Steer(s)) if s == "more tests"));
+        let entry = vp.transcript.last().expect("steer entry pushed");
+        assert!(matches!(entry.kind, TranscriptKind::Steer));
+        assert_eq!(entry.source, "more tests");
+    }
+
+    #[test]
+    fn test_ui_loop_submit_queues_when_busy() {
+        let mut vp = loop_test_viewport();
+        vp.set_turn_running(true);
+        let mut state = UiLoopState::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        state.handle_action(&mut vp, EditorAction::Submit("second".into()), &tx);
+        assert!(matches!(rx.try_recv(), Ok(UiCmd::Prompt(s)) if s == "second"));
+        assert_eq!(state.queued_count(), 1);
+        let entry = vp.transcript.last().expect("queued user entry");
+        assert!(matches!(entry.kind, TranscriptKind::User) && entry.queued);
+    }
+
+    #[test]
+    fn test_busy_status_shows_queued_count_and_steer_hint() {
+        let mut vp = TuiViewport::new(
+            "Test",
+            TerminalSize {
+                cols: 120,
+                rows: 24,
+            },
+        );
+        vp.set_turn_running(true);
+        let mut state = UiLoopState::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        state.handle_action(&mut vp, EditorAction::Submit("second".into()), &tx);
+        state.handle_action(&mut vp, EditorAction::Submit("third".into()), &tx);
+        assert_eq!(state.queued_count(), 2);
+
+        let status = vp.status_lines().join("\n");
+        assert!(
+            status.contains("queued: 2"),
+            "busy status must show queued count: {status:?}"
+        );
+        assert!(
+            status.contains("Enter queue · Ctrl+Enter steer"),
+            "busy status must show steer hint: {status:?}"
+        );
+
+        // One queued prompt starts: count drops but busy hints remain.
+        state.apply_update(&mut vp, UiUpdate::TurnFinished { should_exit: false });
+        let status = vp.status_lines().join("\n");
+        assert!(
+            status.contains("queued: 1"),
+            "queued count must track the drain: {status:?}"
+        );
+        assert!(status.contains("Enter queue · Ctrl+Enter steer"));
+
+        // Queue drained but a turn still runs: hints stay, count segment goes.
+        state.apply_update(&mut vp, UiUpdate::TurnFinished { should_exit: false });
+        assert!(vp.busy);
+        let status = vp.status_lines().join("\n");
+        assert!(
+            !status.contains("queued:"),
+            "no queued segment at zero: {status:?}"
+        );
+        assert!(status.contains("Enter queue · Ctrl+Enter steer"));
+
+        // Idle: hints gone.
+        state.apply_update(&mut vp, UiUpdate::TurnFinished { should_exit: false });
+        assert!(!vp.busy);
+        let status = vp.status_lines().join("\n");
+        assert!(
+            !status.contains("Enter queue"),
+            "steer hint only while busy: {status:?}"
+        );
+    }
+
+    #[test]
+    fn test_busy_scrolled_status_shows_new_indicator_with_hints() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 12 });
+        for i in 0..30 {
+            vp.push_transcript(format!("line {}", i));
+        }
+        vp.set_turn_running(true);
+        let mut state = UiLoopState::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        state.handle_action(&mut vp, EditorAction::Submit("second".into()), &tx);
+        state.handle_action(&mut vp, EditorAction::Submit("third".into()), &tx);
+        vp.scroll_up(5);
+
+        let status = vp.status_lines().join("\n");
+        assert!(
+            status.contains("↓ new"),
+            "scrolled busy status must show ↓ new: {status:?}"
+        );
+        assert!(
+            status.contains("queued: 2"),
+            "scrolled busy status must show queued count: {status:?}"
+        );
+        assert!(
+            status.contains("Enter queue · Ctrl+Enter steer"),
+            "scrolled busy status must show steer hint: {status:?}"
+        );
+    }
+
+    #[test]
+    fn test_mouse_wheel_scrolls_transcript() {
+        // Regression: full-frame redraws leave terminal scrollback empty, so
+        // mouse-wheel history scrolling must be handled by the app itself.
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 12 });
+        for i in 0..40 {
+            vp.push_transcript(format!("line {}", i));
+        }
+        let up = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollUp,
+            column: 5,
+            row: 5,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert!(vp.handle_mouse_event(up), "wheel up should request redraw");
+        assert_eq!(vp.scroll_offset, 3);
+        let down = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollDown,
+            column: 5,
+            row: 5,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert!(
+            vp.handle_mouse_event(down),
+            "wheel down should request redraw"
+        );
+        assert_eq!(vp.scroll_offset, 0);
+    }
+
+    #[test]
+    fn test_ui_loop_turn_finished_drains_queue_then_idles() {
+        let mut vp = loop_test_viewport();
+        let mut state = UiLoopState::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        state.handle_action(&mut vp, EditorAction::Submit("one".into()), &tx);
+        state.handle_action(&mut vp, EditorAction::Submit("two".into()), &tx);
+        assert_eq!(state.queued_count(), 1);
+        let exit = state.apply_update(&mut vp, UiUpdate::TurnFinished { should_exit: false });
+        assert!(!exit);
+        assert!(vp.busy, "queued prompt auto-starts: still busy");
+        assert_eq!(state.queued_count(), 0);
+        state.apply_update(&mut vp, UiUpdate::TurnFinished { should_exit: false });
+        assert!(
+            !vp.busy && vp.busy_activity.is_none(),
+            "queue drained => idle, both cleared"
+        );
+    }
+
+    #[test]
+    fn test_ui_loop_prompt_started_marks_user_started() {
+        let mut vp = loop_test_viewport();
+        let mut state = UiLoopState::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        state.handle_action(&mut vp, EditorAction::Submit("hi".into()), &tx);
+        assert!(vp.transcript[0].queued);
+        state.apply_update(&mut vp, UiUpdate::PromptStarted("hi".to_string()));
+        assert!(!vp.transcript[0].queued, "started prompt flips queued flag");
+    }
+
+    #[test]
+    fn test_ui_loop_cancel_clears_pending_and_resets_panels() {
+        let mut vp = loop_test_viewport();
+        vp.set_turn_running(true);
+        vp.editor.set_buffer("draft text");
+        vp.sync_from_editor();
+        vp.set_pending_approval(Some(PendingApproval {
+            preview: "bash ls".to_string(),
+            reason: "needs approval".to_string(),
+        }));
+        vp.set_popup_items(vec!["item".to_string()]);
+        vp.enter_command_palette("");
+        let mut state = UiLoopState::new();
+        let (rtx, mut rrx) = tokio::sync::oneshot::channel::<bool>();
+        state.pending_responder = Some(rtx);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+
+        state.handle_action(&mut vp, EditorAction::CancelTurn, &tx);
+
+        assert!(matches!(rx.try_recv(), Ok(UiCmd::CancelTurn)));
+        assert!(
+            vp.pending_approval.is_none(),
+            "pending approval cleared on cancel"
+        );
+        assert!(
+            state.pending_responder.is_none(),
+            "responder dropped (deny)"
+        );
+        assert!(
+            rrx.try_recv().is_err(),
+            "dropped responder resolves Err/deny"
+        );
+        assert!(!vp.command_palette_mode, "palette reset after busy Ctrl-C");
+        assert!(vp.popup_items.is_empty(), "popup reset after busy Ctrl-C");
+        assert_eq!(
+            vp.editor.buffer(),
+            "draft text",
+            "draft preserved on cancel"
+        );
+    }
+
+    #[test]
+    fn test_ui_loop_approval_answer_responds() {
+        let mut vp = loop_test_viewport();
+        vp.set_pending_approval(Some(PendingApproval {
+            preview: "bash ls".to_string(),
+            reason: "needs approval".to_string(),
+        }));
+        let mut state = UiLoopState::new();
+        let (rtx, mut rrx) = tokio::sync::oneshot::channel::<bool>();
+        state.pending_responder = Some(rtx);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        state.handle_action(&mut vp, EditorAction::ApprovalAnswer(true), &tx);
+        assert!(vp.pending_approval.is_none());
+        assert!(matches!(rrx.try_recv(), Ok(true)));
+    }
+
+    #[test]
+    fn test_ui_loop_approval_mode_echo_syncs_build_mode() {
+        let mut vp = loop_test_viewport();
+        let mut state = UiLoopState::new();
+
+        state.apply_update(
+            &mut vp,
+            UiUpdate::ApprovalModeChanged(ApprovalMode::ApproveAll),
+        );
+        assert_eq!(vp.approval_mode, ApprovalMode::ApproveAll);
+        assert_eq!(
+            vp.build_approval_mode,
+            ApprovalMode::ApproveAll,
+            "build-mode echo updates the restore slot"
+        );
+
+        // Plan echo must not clobber the remembered build mode, so the
+        // CycleMode restore (ChatOnly -> build_approval_mode) still works.
+        state.apply_update(&mut vp, UiUpdate::ApprovalModeChanged(ApprovalMode::Plan));
+        assert_eq!(vp.approval_mode, ApprovalMode::Plan);
+        assert_eq!(vp.build_approval_mode, ApprovalMode::ApproveAll);
+    }
+
+    #[test]
+    fn test_ui_loop_apply_agent_events_builds_entries() {
+        let mut vp = loop_test_viewport();
+        let mut state = UiLoopState::new();
+        state.apply_update(
+            &mut vp,
+            UiUpdate::Agent(AgentEvent::StepStarted { step: 1 }),
+        );
+        state.apply_update(
+            &mut vp,
+            UiUpdate::Agent(AgentEvent::AssistantDelta {
+                text: "hel".to_string(),
+            }),
+        );
+        state.apply_update(
+            &mut vp,
+            UiUpdate::Agent(AgentEvent::AssistantDelta {
+                text: "lo".to_string(),
+            }),
+        );
+        state.apply_update(
+            &mut vp,
+            UiUpdate::Agent(AgentEvent::AssistantResponse {
+                content: "hello".to_string(),
+                tool_calls: Vec::new(),
+            }),
+        );
+        state.apply_update(
+            &mut vp,
+            UiUpdate::Agent(AgentEvent::ToolExecuted {
+                tool_call: hyperinfer_core::ToolCall {
+                    id: "1".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
+                },
+                output: crate::tool::ToolOutput {
+                    content: "file body".to_string(),
+                    is_error: false,
+                },
+            }),
+        );
+        assert!(vp
+            .transcript
+            .iter()
+            .any(|e| matches!(e.kind, TranscriptKind::Step) && e.source.contains("Step 1")));
+        let assistant = vp
+            .transcript
+            .iter()
+            .find(|e| matches!(e.kind, TranscriptKind::Assistant))
+            .expect("assistant entry");
+        assert_eq!(assistant.source, "hello");
+        assert!(
+            assistant.rendered.is_some(),
+            "final response finalizes entry"
+        );
+        assert!(vp.transcript.iter().any(
+            |e| matches!(e.kind, TranscriptKind::ToolResult) && e.source.contains("read_file")
+        ));
+    }
+
+    #[test]
+    fn test_ctrl_enter_steers_with_draft() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.editor.set_buffer("focus tests");
+        vp.sync_from_editor();
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert!(
+            matches!(action, EditorAction::Steer(ref s) if s == "focus tests"),
+            "expected Steer(\"focus tests\"), got {action:?}"
+        );
+        assert!(
+            vp.editor.buffer().is_empty(),
+            "editor buffer must be cleared"
+        );
+        assert!(vp.input_buffer.is_empty(), "input buffer must be cleared");
+    }
+
+    #[test]
+    fn test_ctrl_j_steers() {
+        // Legacy Ctrl+J: in raw mode crossterm 0.28 parses byte 0x0A as
+        // Char('j')+CONTROL (parse.rs `b'\x01'..=b'\x1A'` arm).
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.editor.set_buffer("steer via ctrl-j");
+        vp.sync_from_editor();
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(action, EditorAction::Steer(ref s) if s == "steer via ctrl-j"),
+            "expected Steer, got {action:?}"
+        );
+        assert!(vp.input_buffer.is_empty());
+
+        // Kitty CSI-u form: codepoint 10 ('\n') with CONTROL modifier
+        // (crossterm parses '\n' as Char('\n') when raw mode is on).
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.editor.set_buffer("steer via lf");
+        vp.sync_from_editor();
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('\n'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(action, EditorAction::Steer(ref s) if s == "steer via lf"),
+            "expected Steer, got {action:?}"
+        );
+        assert!(vp.input_buffer.is_empty());
+    }
+
+    #[test]
+    fn test_alt_enter_steers_with_draft() {
+        // Alt+Enter (ESC-prefixed) is distinguishable from plain Enter in
+        // every legacy terminal — the no-kitty steer path.
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.editor.set_buffer("steer via alt-enter");
+        vp.sync_from_editor();
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert!(
+            matches!(action, EditorAction::Steer(ref s) if s == "steer via alt-enter"),
+            "expected Steer, got {action:?}"
+        );
+        assert!(vp.input_buffer.is_empty());
+    }
+
+    #[test]
+    fn test_parse_ansi_items_tilde_terminated_csi() {
+        // CSI final bytes are 0x40..=0x7E (e.g. '~' in ESC[200~ bracketed
+        // paste), not just alphabetic.
+        let items = parse_ansi_items("\x1b[200~hello");
+        assert!(
+            matches!(&items[0], AnsiItem::Ansi(seq) if seq == "\x1b[200~"),
+            "{items:?}"
+        );
+        assert!(matches!(items[1], AnsiItem::Ch('h')), "{items:?}");
+    }
+
+    #[test]
+    fn test_wrap_ansi_line_reopens_and_closes_sgr() {
+        // A styled span split across wrapped lines must close at each line
+        // end and reopen at the next line start, so styles neither leak
+        // onto following chrome nor vanish at slice boundaries.
+        let lines = wrap_ansi_line("\x1b[1mhello world this is bold", 10);
+        assert!(lines.len() > 1, "{lines:?}");
+        assert!(
+            lines[0].ends_with("\x1b[0m"),
+            "first line must close SGR: {lines:?}"
+        );
+        assert!(
+            lines[1].starts_with("\x1b[1m"),
+            "second line must reopen SGR: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_mouse_capture_opt_out_env() {
+        assert!(!mouse_capture_enabled_for(Some("1")));
+        assert!(!mouse_capture_enabled_for(Some("true")));
+        assert!(!mouse_capture_enabled_for(Some("TRUE")));
+        assert!(mouse_capture_enabled_for(Some("0")));
+        assert!(mouse_capture_enabled_for(Some("false")));
+        assert!(mouse_capture_enabled_for(None));
+    }
+
+    #[test]
+    fn test_ctrl_enter_idle_empty_is_noop() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        assert!(!vp.busy);
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert!(
+            matches!(action, EditorAction::Continue),
+            "empty-draft Ctrl+Enter must be a no-op, got {action:?}"
+        );
+    }
+
+    #[test]
+    fn test_pending_approval_keys() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.editor.set_buffer("keep me");
+        vp.sync_from_editor();
+
+        let pending = || {
+            Some(PendingApproval {
+                preview: "rm -rf /tmp/x".to_string(),
+                reason: "destructive command".to_string(),
+            })
+        };
+
+        // 'y' approves; draft untouched.
+        vp.set_pending_approval(pending());
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(
+            matches!(action, EditorAction::ApprovalAnswer(true)),
+            "expected ApprovalAnswer(true), got {action:?}"
+        );
+        assert_eq!(vp.input_buffer, "keep me");
+        assert_eq!(vp.editor.buffer(), "keep me");
+
+        // Esc denies.
+        vp.set_pending_approval(pending());
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            matches!(action, EditorAction::ApprovalAnswer(false)),
+            "expected ApprovalAnswer(false), got {action:?}"
+        );
+        assert_eq!(vp.input_buffer, "keep me");
+
+        // 'N' denies.
+        vp.set_pending_approval(pending());
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT));
+        assert!(
+            matches!(action, EditorAction::ApprovalAnswer(false)),
+            "expected ApprovalAnswer(false) for N, got {action:?}"
+        );
+
+        // Other keys are swallowed: Continue, draft unchanged, still pending.
+        vp.set_pending_approval(pending());
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(
+            matches!(action, EditorAction::Continue),
+            "expected Continue for unrelated key, got {action:?}"
+        );
+        assert_eq!(vp.input_buffer, "keep me");
+        assert_eq!(vp.editor.buffer(), "keep me");
+        assert!(vp.pending_approval.is_some());
+
+        // Ctrl-C cancels the turn; the loop clears the pending approval.
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(action, EditorAction::CancelTurn),
+            "expected CancelTurn, got {action:?}"
+        );
+    }
+
+    #[test]
+    fn test_busy_ctrl_c_cancels_turn() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_busy(true);
+        vp.editor.set_buffer("draft survives cancel");
+        vp.sync_from_editor();
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(action, EditorAction::CancelTurn),
+            "expected CancelTurn, got {action:?}"
+        );
+        // Spec §6: the current draft is preserved on cancel.
+        assert_eq!(vp.input_buffer, "draft survives cancel");
+        assert_eq!(vp.editor.buffer(), "draft survives cancel");
+    }
+
+    #[test]
+    fn test_busy_ctrl_d_empty_shutdowns() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_busy(true);
+        assert!(vp.input_buffer.is_empty());
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(action, EditorAction::Shutdown),
+            "expected Shutdown, got {action:?}"
+        );
+
+        // Busy Ctrl-D with a non-empty draft keeps existing editor behavior
+        // (forward delete), it must not shut down.
+        vp.editor.set_buffer("abc");
+        vp.sync_from_editor();
+        vp.editor.set_cursor_chars(0);
+        vp.sync_from_editor();
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(action, EditorAction::Redraw),
+            "expected Redraw for busy Ctrl-D with draft, got {action:?}"
+        );
+        assert_eq!(vp.input_buffer, "bc");
     }
 
     #[test]
@@ -2340,5 +4180,299 @@ mod tests {
         vp.approval_mode = ApprovalMode::ChatOnly;
         let lines = vp.status_lines();
         assert!(lines[0].contains("[CHAT]"));
+    }
+
+    #[test]
+    fn test_transcript_kinds_render_distinct_gutters() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_entry(TranscriptKind::User, "hello user");
+        let assistant = vp.begin_assistant();
+        vp.append_assistant_delta(assistant, "hello assistant");
+        vp.finalize_assistant(assistant);
+        vp.push_entry(TranscriptKind::ToolCall, "read_file src/main.rs");
+        vp.push_entry(TranscriptKind::ToolResult, "tool result text");
+        vp.push_entry(TranscriptKind::Step, "── Step 1 ──");
+        vp.push_entry(TranscriptKind::System, "system note");
+        vp.push_entry(TranscriptKind::Error, "something broke");
+        vp.push_entry(TranscriptKind::Steer, "steer text");
+
+        assert_eq!(vp.transcript.len(), 8);
+        assert!(matches!(vp.transcript[0].kind, TranscriptKind::User));
+        assert_eq!(vp.transcript[0].source, "hello user");
+        assert!(!vp.transcript[0].queued);
+        assert!(matches!(vp.transcript[1].kind, TranscriptKind::Assistant));
+        assert!(matches!(vp.transcript[2].kind, TranscriptKind::ToolCall));
+        assert!(matches!(vp.transcript[3].kind, TranscriptKind::ToolResult));
+        assert!(matches!(vp.transcript[4].kind, TranscriptKind::Step));
+        assert!(matches!(vp.transcript[5].kind, TranscriptKind::System));
+        assert!(matches!(vp.transcript[6].kind, TranscriptKind::Error));
+        assert!(matches!(vp.transcript[7].kind, TranscriptKind::Steer));
+
+        let frame = vp.render_frame();
+        // Yellow bold ❯ for user, cyan ▎ for assistant.
+        assert!(
+            frame.contains("\x1b[1;33m❯\x1b[0m"),
+            "user gutter missing/yellow-wrong:\n{}",
+            frame
+        );
+        assert!(
+            frame.contains("\x1b[36m▎\x1b[0m"),
+            "assistant gutter missing/cyan-wrong:\n{}",
+            frame
+        );
+        // Dim yellow ⚙ for tool calls, green ✓ for results, dim ↪ for steers.
+        assert!(
+            frame.contains("\x1b[2;33m⚙\x1b[0m"),
+            "tool-call gutter missing:\n{}",
+            frame
+        );
+        assert!(
+            frame.contains("\x1b[32m✓\x1b[0m"),
+            "tool-result gutter missing:\n{}",
+            frame
+        );
+        assert!(
+            frame.contains("\x1b[90m↪\x1b[0m"),
+            "steer gutter missing:\n{}",
+            frame
+        );
+        for text in [
+            "hello user",
+            "hello assistant",
+            "read_file src/main.rs",
+            "tool result text",
+            "── Step 1 ──",
+            "system note",
+            "something broke",
+            "steer text",
+        ] {
+            assert!(
+                frame.contains(text),
+                "missing entry text {:?}:\n{}",
+                text,
+                frame
+            );
+        }
+    }
+
+    #[test]
+    fn test_assistant_entry_renders_markdown() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        let idx = vp.begin_assistant();
+        vp.append_assistant_delta(idx, "# Title\n\n```rust\ncode\n```");
+        vp.finalize_assistant(idx);
+
+        // Raw source is retained (for resize re-render) and a cols-keyed
+        // rendered cache was populated by finalization.
+        assert!(vp.transcript[idx].source.contains("# Title"));
+        assert!(
+            matches!(&vp.transcript[idx].rendered, Some((80, _))),
+            "finalize must cache rendered lines at cols=80"
+        );
+
+        let frame = vp.render_frame();
+        // Renderer emits "\x1b[1;34m# Title\x1b[0m" for `#` headings and
+        // "\x1b[1;36m┌─ rust ──\x1b[0m" for fenced code (tui_markdown.rs).
+        assert!(
+            frame.contains("\x1b[1;34m# Title\x1b[0m"),
+            "rendered heading ANSI missing:\n{}",
+            frame
+        );
+        assert!(
+            frame.contains("┌─ rust"),
+            "code box header missing:\n{}",
+            frame
+        );
+        assert!(frame.contains("│ code"), "code body missing:\n{}", frame);
+        // Not raw: no bare "# Title" line (rendered line carries the gutter).
+        assert!(
+            !frame.contains("\n# Title\n"),
+            "raw markdown heading leaked into frame:\n{}",
+            frame
+        );
+        assert!(
+            frame.lines().all(|l| strip_ansi(l) != "# Title"),
+            "heading rendered as a bare raw line:\n{}",
+            frame
+        );
+    }
+
+    #[test]
+    fn test_preformatted_lines_not_rewrapped() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 40, rows: 24 });
+        let long_code = "x".repeat(80);
+        let source = format!("Intro\n\n```rust\n{}\nshort\n```", long_code);
+        let idx = vp.begin_assistant();
+        vp.append_assistant_delta(idx, source);
+        vp.finalize_assistant(idx);
+
+        let lines = vp.wrapped_transcript();
+        let stripped: Vec<String> = lines.iter().map(|l| strip_ansi(l)).collect();
+        // The 80-char code line stays on ONE line (clipped), never rewrapped:
+        // code `│` lines == source code lines (2), and box-related lines
+        // (header ┌ + code lines + footer └) == code lines + 2 borders.
+        let code_lines = stripped.iter().filter(|l| l.contains('│')).count();
+        assert_eq!(code_lines, 2, "code lines rewrapped:\n{:?}", stripped);
+        let box_lines = stripped
+            .iter()
+            .filter(|l| l.contains('│') || l.contains('┌') || l.contains('└'))
+            .count();
+        assert_eq!(
+            box_lines, 4,
+            "expected 2 code lines + 2 borders:\n{:?}",
+            stripped
+        );
+        let long_line_count = stripped
+            .iter()
+            .filter(|l| l.contains(&"x".repeat(20)))
+            .count();
+        assert_eq!(
+            long_line_count, 1,
+            "long code line split across lines:\n{:?}",
+            stripped
+        );
+        assert!(stripped.iter().any(|l| l.contains("┌─ rust")));
+        assert!(stripped.iter().any(|l| l.contains('└')));
+        for line in &stripped {
+            assert!(
+                str_display_width(line) <= 40,
+                "line overflows 40 cols: {:?}",
+                line
+            );
+        }
+    }
+
+    #[test]
+    fn test_scroll_position_preserved_on_append() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 40, rows: 12 });
+        for i in 0..25 {
+            vp.push_transcript(format!("line {}", i));
+        }
+        vp.scroll_up(5);
+        assert_eq!(vp.scroll_offset, 5);
+
+        let first_visible = |vp: &TuiViewport| -> String {
+            let frame = vp.render_frame();
+            let lines: Vec<String> = frame.lines().map(strip_ansi).collect();
+            // 3 banner rows precede the transcript region.
+            lines[3].clone()
+        };
+        let before_first = first_visible(&vp);
+        assert!(
+            before_first.contains("line"),
+            "unexpected first line: {:?}",
+            before_first
+        );
+
+        for i in 25..30 {
+            vp.push_transcript(format!("line {}", i));
+        }
+
+        // Offset grew by the lines appended below the viewport, and the
+        // absolute reading position (first visible line) is unchanged.
+        assert_eq!(vp.scroll_offset, 10);
+        assert_eq!(first_visible(&vp), before_first);
+        // Unseen-lines indicator surfaces in the status strip.
+        assert!(
+            vp.status_lines().iter().any(|l| l.contains("↓ new")),
+            "missing ↓ new indicator: {:?}",
+            vp.status_lines()
+        );
+        assert!(vp.render_frame().contains("↓ new"));
+    }
+
+    #[test]
+    fn test_busy_status_ticks() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_busy_activity(AgentPhase::WaitingForModel, Some("qwen".to_string()));
+        assert!(vp.busy_activity.is_some());
+        assert!(vp.render_frame().contains("waiting_for_model"));
+
+        // Inject a start instant in the past so elapsed is deterministic
+        // (not timing-flaky): format_status_line uses started_at.elapsed().
+        if let Some(busy) = vp.busy_activity.as_mut() {
+            busy.started_at = Instant::now() - Duration::from_millis(2500);
+        }
+        let frame0 = vp.render_frame();
+        assert!(frame0.contains("(2.5s)"), "elapsed missing:\n{}", frame0);
+        assert!(
+            !frame0.contains("(0.0s)"),
+            "frozen 0.0s elapsed:\n{}",
+            frame0
+        );
+        let glyph0 = LiveActivityState::SPINNER_FRAMES[vp.busy_activity.as_ref().unwrap().frame];
+        let status0: Vec<String> = vp.status_lines().clone();
+
+        vp.tick_activity();
+        vp.tick_activity();
+
+        let glyph1 = LiveActivityState::SPINNER_FRAMES[vp.busy_activity.as_ref().unwrap().frame];
+        assert_ne!(glyph0, glyph1, "spinner frame must advance on tick");
+        let status1 = vp.status_lines();
+        assert_ne!(status0, status1, "status line must change after ticks");
+        assert!(
+            status1.iter().any(|l| l.contains(glyph1)),
+            "ticked glyph {:?} missing from status: {:?}",
+            glyph1,
+            status1
+        );
+
+        // Elapsed also advances deterministically via the injected instant.
+        if let Some(busy) = vp.busy_activity.as_mut() {
+            busy.started_at = Instant::now() - Duration::from_millis(65_250);
+        }
+        let frame1 = vp.render_frame();
+        assert!(
+            frame1.contains("(1m 05s)"),
+            "elapsed 1m05s missing:\n{}",
+            frame1
+        );
+        assert!(!frame1.contains("(0.0s)"));
+
+        vp.clear_busy_activity();
+        assert!(vp.busy_activity.is_none());
+        assert!(!vp.render_frame().contains("waiting_for_model"));
+    }
+
+    #[test]
+    fn test_queued_user_entry_flips_to_started() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        let idx = vp.push_user("do the thing");
+        assert!(vp.transcript[idx].queued);
+        let frame = vp.render_frame();
+        assert!(
+            frame.contains("…queued"),
+            "queued suffix missing:\n{}",
+            frame
+        );
+        assert!(frame.contains("\x1b[1;33m❯\x1b[0m"));
+
+        vp.mark_user_started(idx);
+        assert!(!vp.transcript[idx].queued);
+        let frame = vp.render_frame();
+        assert!(
+            !frame.contains("…queued"),
+            "queued suffix must clear:\n{}",
+            frame
+        );
+        assert!(frame.contains("do the thing"));
+    }
+
+    #[test]
+    fn test_resize_rerenders_assistant_from_source() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        let idx = vp.begin_assistant();
+        vp.append_assistant_delta(idx, "# Title\n\n```rust\ncode\n```");
+        vp.finalize_assistant(idx);
+        assert!(matches!(&vp.transcript[idx].rendered, Some((80, _))));
+
+        vp.on_resize(40, 24);
+        assert!(
+            matches!(&vp.transcript[idx].rendered, Some((40, _))),
+            "resize must re-render assistant cache at new cols"
+        );
+        let frame = vp.render_frame();
+        assert!(frame.contains("\x1b[1;34m# Title\x1b[0m"));
+        assert!(frame.contains("┌─ rust"));
     }
 }

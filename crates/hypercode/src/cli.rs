@@ -914,6 +914,12 @@ impl EventSink for TerminalEventSink {
                     );
                 }
             }
+            AgentEvent::SteerApplied { text } => {
+                println!("\x1b[90m↪ steering: {}\x1b[0m", text);
+            }
+            AgentEvent::SteerDiscarded { count } => {
+                println!("\x1b[90m↪ {} steering message(s) discarded\x1b[0m", count);
+            }
         }
     }
 }
@@ -940,6 +946,118 @@ impl ApprovalHandler for TerminalApprovalHandler {
         })
         .await
         .unwrap_or(false)
+    }
+}
+
+/// Ask the UI loop a yes/no question over the update channel and await
+/// the answer; a closed channel or dropped responder denies. Used for
+/// the `/update` confirmation in TUI mode (spec §5).
+pub async fn confirm_via_channel(
+    tx: &tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>,
+    prompt: String,
+) -> bool {
+    let (respond_to, rx) = tokio::sync::oneshot::channel();
+    let sent = tx.send(crate::tui::UiUpdate::ApprovalRequest(
+        crate::tui::ApprovalRequest {
+            kind: crate::tui::ApprovalRequestKind::Confirm,
+            preview: prompt,
+            reason: String::new(),
+            respond_to,
+        },
+    ));
+    if sent.is_err() {
+        return false;
+    }
+    rx.await.unwrap_or(false)
+}
+
+/// Decide the `/update` proceed gate. With a UI channel present the
+/// question goes through the approval bridge and `stdin_confirm` is
+/// **never** called (both outcomes); without a channel, non-interactive
+/// refuses and interactive falls back to `stdin_confirm` (which prints
+/// its own prompt lines, ignoring `prompt`).
+async fn confirm_update(
+    ui_tx: Option<&tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>>,
+    prompt: &str,
+    version: &str,
+    interactive_tty: bool,
+    stdin_confirm: &mut (dyn FnMut(&str) -> Result<bool, String> + Send),
+) -> Result<bool, String> {
+    if let Some(tx) = ui_tx {
+        return Ok(confirm_via_channel(tx, prompt.to_string()).await);
+    }
+    if !interactive_tty {
+        return Err(format!(
+            "hypercode update: refusing to update non-interactively without --yes (would install {}). Re-run with --yes.",
+            version
+        ));
+    }
+    stdin_confirm(prompt)
+}
+
+/// `EventSink` bridge for the unified TUI loop: forwards `AgentEvent`
+/// clones to the UI loop over the update channel (`AgentEvent: Clone`
+/// verified, so no `TranscriptOp` translation layer is needed). Tracks
+/// streamed deltas exactly like `TerminalEventSink`.
+#[derive(Clone)]
+pub struct ChannelEventSink {
+    tx: tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>,
+    streamed_any: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ChannelEventSink {
+    pub fn new(tx: tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>) -> Self {
+        Self {
+            tx,
+            streamed_any: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    pub fn take_streamed(&self) -> bool {
+        self.streamed_any
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl EventSink for ChannelEventSink {
+    fn on_event(&self, event: &AgentEvent) {
+        if matches!(event, AgentEvent::AssistantDelta { .. }) {
+            self.streamed_any
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = self.tx.send(crate::tui::UiUpdate::Agent(event.clone()));
+    }
+}
+
+/// `ApprovalHandler` bridge for the unified TUI loop: sends the request
+/// to the UI loop and awaits the oneshot answer. Channel closed or the
+/// UI dropped the responder (turn cancelled) resolves to deny.
+pub struct ChannelApprovalHandler {
+    tx: tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>,
+}
+
+impl ChannelApprovalHandler {
+    pub fn new(tx: tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>) -> Self {
+        Self { tx }
+    }
+}
+
+#[async_trait]
+impl ApprovalHandler for ChannelApprovalHandler {
+    async fn approve(&self, call: &ToolCall, reason: &str) -> bool {
+        let (respond_to, rx) = tokio::sync::oneshot::channel();
+        let sent = self.tx.send(crate::tui::UiUpdate::ApprovalRequest(
+            crate::tui::ApprovalRequest {
+                kind: crate::tui::ApprovalRequestKind::Approval,
+                preview: format_tool_call_preview(call),
+                reason: reason.to_string(),
+                respond_to,
+            },
+        ));
+        if sent.is_err() {
+            return false;
+        }
+        rx.await.unwrap_or(false)
     }
 }
 
@@ -1051,8 +1169,19 @@ pub async fn run_login_command(store: &ConfigStore, cmd: &LoginCommand) -> Resul
     Ok(out)
 }
 
-/// Execute the self-update subcommand and return the output string.
+/// Execute the self-update subcommand and return the output string
+/// (stdin confirmation; non-TUI behavior).
 pub async fn run_update_command(cmd: &UpdateCommand) -> Result<String, String> {
+    run_update_command_with_output(cmd, None).await
+}
+
+/// Like `run_update_command`, but when `ui_tx` is present (unified TUI
+/// loop) the `[y/N]` confirmation and progress steps go over the UI
+/// channel instead of stdin/stderr (spec §5).
+pub async fn run_update_command_with_output(
+    cmd: &UpdateCommand,
+    ui_tx: Option<&tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>>,
+) -> Result<String, String> {
     let opts = crate::updater::UpdateOptions {
         check_only: cmd.check,
         version: cmd.version.clone(),
@@ -1082,36 +1211,52 @@ pub async fn run_update_command(cmd: &UpdateCommand) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
 
     // Confirmation gate: `--yes` skips; non-interactive without `--yes`
-    // refuses rather than silently replacing the binary.
+    // refuses rather than silently replacing the binary. In TUI mode the
+    // same question goes through the approval bridge (confirm kind) and
+    // stdin is never consulted (the UI loop owns it).
     if !cmd.yes {
-        if !crate::tui::is_interactive_tty() {
-            return Err(format!(
-                "hypercode update: refusing to update non-interactively without --yes (would install {}). Re-run with --yes.",
-                resolved.version
-            ));
-        }
-        eprintln!(
-            "Update hypercode {} → {} ({})?",
+        let prompt = format!(
+            "Update hypercode {} → {} ({})? Proceed?",
             crate::updater::current_version(),
             resolved.version,
             resolved.target
         );
-        eprint!("Proceed? [y/N] ");
-        use std::io::Write;
-        std::io::stderr().flush().ok();
-        let mut line = String::new();
-        std::io::stdin()
-            .read_line(&mut line)
-            .map_err(|e| format!("failed to read confirmation: {e}"))?;
-        let answer = line.trim().to_ascii_lowercase();
-        if answer != "y" && answer != "yes" {
+        let mut stdin_confirm = |_prompt: &str| -> Result<bool, String> {
+            eprintln!(
+                "Update hypercode {} → {} ({})?",
+                crate::updater::current_version(),
+                resolved.version,
+                resolved.target
+            );
+            eprint!("Proceed? [y/N] ");
+            std::io::stderr().flush().ok();
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| format!("failed to read confirmation: {e}"))?;
+            let answer = line.trim().to_ascii_lowercase();
+            Ok(answer == "y" || answer == "yes")
+        };
+        let proceed = confirm_update(
+            ui_tx,
+            &prompt,
+            &resolved.version,
+            crate::tui::is_interactive_tty(),
+            &mut stdin_confirm,
+        )
+        .await?;
+        if !proceed {
             return Ok("Update cancelled.".to_string());
         }
     }
 
     let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let out = crate::updater::perform_update(&opts, &current_exe, &mut |step| {
-        eprintln!("\x1b[90m{}\x1b[0m", step);
+        if let Some(tx) = ui_tx {
+            let _ = tx.send(crate::tui::UiUpdate::System(step.to_string()));
+        } else {
+            eprintln!("\x1b[90m{}\x1b[0m", step);
+        }
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -1171,15 +1316,341 @@ pub async fn build_client_and_model(
     build_client_from_effective(&eff).await
 }
 
+/// Output routing for `process_repl_input`: `Terminal` preserves the
+/// historic println behavior for non-TUI paths; `Channel` sends
+/// `UiUpdate`s to the UI loop and never prints. The agent's own events
+/// already ride the channel sink in `Channel` mode, so command/turn-final
+/// text that the terminal path prints is either a `UiUpdate` here or
+/// carried by the forwarded `AgentEvent`s.
+enum ReplOutput<'a> {
+    Terminal {
+        sink: &'a TerminalEventSink,
+    },
+    Channel {
+        tx: &'a tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>,
+        sink: &'a ChannelEventSink,
+        cancel_slot: &'a Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    },
+}
+
+impl ReplOutput<'_> {
+    fn channel_tx(&self) -> Option<&tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>> {
+        match self {
+            ReplOutput::Channel { tx, .. } => Some(tx),
+            ReplOutput::Terminal { .. } => None,
+        }
+    }
+
+    fn system(&mut self, msg: &str) {
+        match self {
+            ReplOutput::Terminal { .. } => println!("{}", msg),
+            ReplOutput::Channel { tx, .. } => {
+                let _ = tx.send(crate::tui::UiUpdate::System(msg.to_string()));
+            }
+        }
+    }
+
+    fn error(&mut self, msg: &str) {
+        match self {
+            ReplOutput::Terminal { .. } => eprintln!("\x1b[31m{}\x1b[0m", msg),
+            ReplOutput::Channel { tx, .. } => {
+                let _ = tx.send(crate::tui::UiUpdate::Error(msg.to_string()));
+            }
+        }
+    }
+
+    /// `/reset`/`/clear`: clear history, then show `msg`.
+    fn reset_transcript(&mut self, msg: &str) {
+        match self {
+            ReplOutput::Terminal { .. } => println!("{}", msg),
+            ReplOutput::Channel { tx, .. } => {
+                let _ = tx.send(crate::tui::UiUpdate::ClearTranscript);
+                let _ = tx.send(crate::tui::UiUpdate::System(msg.to_string()));
+            }
+        }
+    }
+
+    fn assistant_outcome(&mut self, final_response: &str) {
+        match self {
+            ReplOutput::Terminal { sink } => {
+                if !sink.take_streamed() && !final_response.trim().is_empty() {
+                    println!("\n\x1b[1;36mAssistant:\x1b[0m\n{}\n", final_response);
+                }
+            }
+            ReplOutput::Channel { sink, .. } => {
+                // Events (AssistantResponse/TurnCompleted) already carry
+                // the final text; just reset the streamed flag.
+                sink.take_streamed();
+            }
+        }
+    }
+
+    fn turn_cancelled(&mut self) {
+        match self {
+            ReplOutput::Terminal { sink } => {
+                sink.take_streamed();
+                println!("\n[Turn canceled]\n");
+            }
+            ReplOutput::Channel { tx, sink, .. } => {
+                sink.take_streamed();
+                let _ = tx.send(crate::tui::UiUpdate::System("[Turn canceled]".to_string()));
+            }
+        }
+    }
+
+    fn turn_error(&mut self, e: &AgentError) {
+        match self {
+            ReplOutput::Terminal { sink } => {
+                sink.take_streamed();
+                eprintln!("\n\x1b[31;1mError:\x1b[0m {}\n", e);
+            }
+            ReplOutput::Channel { tx, sink, .. } => {
+                sink.take_streamed();
+                let _ = tx.send(crate::tui::UiUpdate::Error(format!("Error: {}", e)));
+            }
+        }
+    }
+}
+
+/// Owned state of the unified-loop agent task (spec §1).
+struct AgentTaskArgs {
+    cmd_rx: tokio::sync::mpsc::UnboundedReceiver<crate::tui::UiCmd>,
+    update_tx: tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>,
+    channel_sink: ChannelEventSink,
+    agent: Agent,
+    sandbox_label: String,
+    eff: crate::config::EffectiveRuntimeConfig,
+    model_cache: crate::models::ModelDiscoveryCache,
+    last_discovered: Vec<crate::models::DiscoveredModelInfo>,
+    steer_queue: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    mode_slot: Arc<std::sync::Mutex<ApprovalMode>>,
+    cancel_slot: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+}
+
+fn cancel_slot_token(slot: &Arc<std::sync::Mutex<Option<CancellationToken>>>) {
+    if let Some(token) = slot.lock().unwrap().as_ref() {
+        token.cancel();
+    }
+}
+
+/// Run the blocking crossterm UI loop off the async runtime:
+/// `run_tui_loop` blocks in `event::poll`, so calling it directly from
+/// `run_cli` would pin a runtime worker thread (starving the agent task
+/// on current-thread/single-core runtimes). The owned loop state moves
+/// into the blocking closure; raw-mode/enhancement guards drop inside
+/// it, channels close identically when it returns, and a join error
+/// (panic) surfaces as an ordinary `io` error.
+async fn run_tui_loop_blocking(
+    viewport: crate::tui::TuiViewport,
+    cmd_tx: tokio::sync::mpsc::UnboundedSender<crate::tui::UiCmd>,
+    update_rx: tokio::sync::mpsc::UnboundedReceiver<crate::tui::UiUpdate>,
+) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let mut viewport = viewport;
+        crate::tui::run_tui_loop(&mut viewport, cmd_tx, update_rx)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))?
+}
+
+/// Agent task: owns the agent and runs prompts sequentially (the command
+/// channel is the prompt queue). While a prompt runs, a `select!` still
+/// receives commands: steers go straight to the steer queue, mode changes
+/// write the slot (visible at the next step boundary), cancels fire the
+/// turn token, and further prompts are stashed in `pending`. Channel
+/// close cancels the current token and exits.
+async fn run_agent_task(mut args: AgentTaskArgs) {
+    use crate::tui::{UiCmd, UiUpdate};
+
+    // Non-blocking background update check, surfaced on the status line.
+    if crate::updater::update_check_enabled(&|key| std::env::var(key).ok()) {
+        let tx = args.update_tx.clone();
+        tokio::spawn(async move {
+            if let Some(outcome) =
+                crate::updater::check_with_cache(crate::updater::DEFAULT_API_BASE).await
+            {
+                if outcome.update_available {
+                    let _ = tx.send(UiUpdate::UpdateNotice(format!(
+                        "update available: v{} — run /update or hypercode update",
+                        outcome.latest
+                    )));
+                }
+            }
+        });
+    }
+
+    let mut pending: std::collections::VecDeque<UiCmd> = std::collections::VecDeque::new();
+    loop {
+        let cmd = match pending.pop_front() {
+            Some(cmd) => Some(cmd),
+            None => args.cmd_rx.recv().await,
+        };
+        let Some(cmd) = cmd else {
+            cancel_slot_token(&args.cancel_slot);
+            break;
+        };
+        match cmd {
+            // Idle steer is a normal submission (spec §7; the UI loop
+            // also converts, this is the defensive half).
+            UiCmd::Prompt(text) | UiCmd::Steer(text) => {
+                if text.starts_with('/') {
+                    // Slash commands always run solo (parsing/routing).
+                    if !run_one_prompt(&mut args, vec![text], &mut pending).await {
+                        break;
+                    }
+                } else {
+                    // Batch consecutive plain prompts that are already
+                    // queued: introduced together as one turn, not one
+                    // by one. Stops at the first slash command or any
+                    // non-prompt command (left buffered for next round).
+                    let mut batch = vec![text];
+                    loop {
+                        match pending.pop_front() {
+                            Some(UiCmd::Prompt(next)) if !next.starts_with('/') => {
+                                batch.push(next);
+                            }
+                            Some(other) => {
+                                pending.push_front(other);
+                                break;
+                            }
+                            None => match args.cmd_rx.try_recv() {
+                                Ok(UiCmd::Prompt(next)) if !next.starts_with('/') => {
+                                    batch.push(next);
+                                }
+                                Ok(other) => {
+                                    pending.push_front(other);
+                                    break;
+                                }
+                                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                    if !run_one_prompt(&mut args, batch, &mut pending).await {
+                        break;
+                    }
+                }
+            }
+            UiCmd::CancelTurn => {
+                // Idle: nothing to cancel.
+            }
+            UiCmd::SetApprovalMode(mode) => {
+                args.agent.set_approval_mode(mode);
+                let _ = args.update_tx.send(UiUpdate::ApprovalModeChanged(mode));
+            }
+            UiCmd::Shutdown => break,
+        }
+    }
+}
+
+/// Run one prompt to completion, servicing steer/mode/cancel commands
+/// mid-turn via `select!`. Returns `false` when the task should exit
+/// (`/quit` executed, shutdown, or the UI channel closed).
+async fn run_one_prompt(
+    args: &mut AgentTaskArgs,
+    prompts: Vec<String>,
+    pending: &mut std::collections::VecDeque<crate::tui::UiCmd>,
+) -> bool {
+    use crate::tui::{UiCmd, UiUpdate};
+
+    // One PromptStarted per batched prompt (flips each queued entry and
+    // decrements the queued count); the turn itself sees one combined
+    // user message joining them in order.
+    for prompt in &prompts {
+        let _ = args.update_tx.send(UiUpdate::PromptStarted(prompt.clone()));
+    }
+    let text = prompts.join("\n\n");
+    let mut shutdown = false;
+    // The turn future borrows `args.agent` mutably; keep it (and the
+    // output handle borrowing other fields) inside this scope so the
+    // borrows end before the echo code below reads `args.agent` again.
+    let cont = {
+        let mut output = ReplOutput::Channel {
+            tx: &args.update_tx,
+            sink: &args.channel_sink,
+            cancel_slot: &args.cancel_slot,
+        };
+        let fut = process_repl_input(
+            &mut args.agent,
+            &mut output,
+            &args.sandbox_label,
+            &text,
+            &args.eff,
+            &args.model_cache,
+            &mut args.last_discovered,
+        );
+        tokio::pin!(fut);
+
+        let mut completed: Option<bool> = None;
+        loop {
+            tokio::select! {
+                res = &mut fut => {
+                    completed = Some(res);
+                    break;
+                }
+                maybe_cmd = args.cmd_rx.recv() => {
+                    match maybe_cmd {
+                        None => {
+                            cancel_slot_token(&args.cancel_slot);
+                            shutdown = true;
+                            break;
+                        }
+                        Some(UiCmd::Steer(steer_text)) => {
+                            args.steer_queue.lock().unwrap().push_back(steer_text);
+                        }
+                        Some(UiCmd::CancelTurn) => {
+                            cancel_slot_token(&args.cancel_slot);
+                        }
+                        Some(UiCmd::SetApprovalMode(mode)) => {
+                            *args.mode_slot.lock().unwrap() = mode;
+                            let _ = args.update_tx.send(UiUpdate::ApprovalModeChanged(mode));
+                        }
+                        Some(UiCmd::Shutdown) => {
+                            cancel_slot_token(&args.cancel_slot);
+                            shutdown = true;
+                            break;
+                        }
+                        Some(cmd @ UiCmd::Prompt(_)) => {
+                            pending.push_back(cmd);
+                        }
+                    }
+                }
+            }
+        }
+        // On shutdown the token was cancelled above; drain the turn so
+        // its final events/cleanup complete before the task exits.
+        match completed {
+            Some(res) => res,
+            None => (&mut fut).await,
+        }
+    };
+
+    // Mode echo (covers /approval and /mode run as commands) and model
+    // discovery refresh for completion, mirroring the old loop tail.
+    let _ = args
+        .update_tx
+        .send(UiUpdate::ApprovalModeChanged(args.agent.approval_mode()));
+    if !args.last_discovered.is_empty() {
+        let mut models: Vec<String> = args.last_discovered.iter().map(|m| m.id.clone()).collect();
+        models.push(args.agent.model().to_string());
+        let _ = args.update_tx.send(UiUpdate::ModelsUpdated(models));
+    }
+
+    let should_exit = !cont || shutdown;
+    let _ = args.update_tx.send(UiUpdate::TurnFinished { should_exit });
+    !should_exit
+}
+
 /// Process a single REPL input line (slash commands or agent turn).
 /// Returns `false` when the user requests to exit (`/quit`).
 #[allow(clippy::too_many_arguments)]
 async fn process_repl_input(
     agent: &mut Agent,
-    event_sink: &TerminalEventSink,
+    output: &mut ReplOutput<'_>,
     sandbox_label: &str,
     trimmed: &str,
-    viewport: Option<&mut crate::tui::TuiViewport>,
     eff: &crate::config::EffectiveRuntimeConfig,
     model_cache: &crate::models::ModelDiscoveryCache,
     last_discovered: &mut Vec<crate::models::DiscoveredModelInfo>,
@@ -1249,10 +1720,7 @@ async fn process_repl_input(
                                 n,
                                 last_discovered.len()
                             );
-                            eprintln!("\x1b[31m{}\x1b[0m", err);
-                            if let Some(vp) = viewport {
-                                vp.push_transcript(err);
-                            }
+                            output.error(&err);
                             return true;
                         }
                     }
@@ -1291,10 +1759,7 @@ async fn process_repl_input(
                             "Unknown /model role '{}'. Use /model [editor|compaction] <name>.",
                             other
                         );
-                        eprintln!("\x1b[31m{}\x1b[0m", err);
-                        if let Some(vp) = viewport {
-                            vp.push_transcript(err);
-                        }
+                        output.error(&err);
                         return true;
                     }
                     (None, Some(_), Some(_)) => {
@@ -1302,25 +1767,15 @@ async fn process_repl_input(
                         let err =
                             "Invalid /model syntax. Use /model [name|N] or /model [role] <name>."
                                 .to_string();
-                        eprintln!("\x1b[31m{}\x1b[0m", err);
-                        if let Some(vp) = viewport {
-                            vp.push_transcript(err);
-                        }
+                        output.error(&err);
                         return true;
                     }
                 };
-                println!("{}", msg);
-                if let Some(vp) = viewport {
-                    vp.push_transcript(msg);
-                }
+                output.system(&msg);
             }
             Ok(cmd @ (ReplCommand::Reset | ReplCommand::Clear)) => {
                 let (msg, _) = execute_repl_command(agent, cmd, sandbox_label).await;
-                println!("{}", msg);
-                if let Some(vp) = viewport {
-                    vp.clear_transcript();
-                    vp.push_transcript(msg);
-                }
+                output.reset_transcript(&msg);
             }
             Ok(ReplCommand::Update {
                 check,
@@ -1334,13 +1789,9 @@ async fn process_repl_input(
                     version,
                     yes,
                 };
-                let msg = match crate::cli::run_update_command(&cmd).await {
-                    Ok(out) => out,
-                    Err(err) => format!("\x1b[31m{}\x1b[0m", err),
-                };
-                println!("{}", msg);
-                if let Some(vp) = viewport {
-                    vp.push_transcript(msg);
+                match crate::cli::run_update_command_with_output(&cmd, output.channel_tx()).await {
+                    Ok(out) => output.system(&out),
+                    Err(err) => output.error(&err),
                 }
             }
             Ok(cmd) => {
@@ -1348,62 +1799,51 @@ async fn process_repl_input(
                 if should_exit {
                     return false;
                 }
-                println!("{}", msg);
-                if let Some(vp) = viewport {
-                    vp.push_transcript(msg);
-                }
+                output.system(&msg);
             }
             Err(msg) => {
-                eprintln!("\x1b[31m{}\x1b[0m", msg);
-                if let Some(vp) = viewport {
-                    vp.push_transcript(msg);
-                }
+                output.error(&msg);
             }
         }
         return true;
     }
 
-    let cancel = CancellationToken::new();
-    let ctrl_c_handle = tokio::spawn({
-        let cancel_inner = cancel.clone();
-        async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                cancel_inner.cancel();
-            }
+    // Channel (TUI) mode: publish the token in the shared slot so the
+    // agent task can cancel it on UiCmd::CancelTurn, and skip the SIGINT
+    // handler (raw mode delivers Ctrl-C as a key). Terminal mode keeps
+    // the historic ctrl_c handler.
+    let (cancel, ctrl_c_handle) = match output {
+        ReplOutput::Channel { cancel_slot, .. } => {
+            let token = CancellationToken::new();
+            *cancel_slot.lock().unwrap() = Some(token.clone());
+            (token, None)
         }
-    });
+        ReplOutput::Terminal { .. } => {
+            let token = CancellationToken::new();
+            let handle = tokio::spawn({
+                let cancel_inner = token.clone();
+                async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        cancel_inner.cancel();
+                    }
+                }
+            });
+            (token, Some(handle))
+        }
+    };
 
     let turn_res = agent.run_turn_with_cancel(trimmed, cancel).await;
-    ctrl_c_handle.abort();
+    if let Some(handle) = ctrl_c_handle {
+        handle.abort();
+    }
+    if let ReplOutput::Channel { cancel_slot, .. } = output {
+        *cancel_slot.lock().unwrap() = None;
+    }
 
     match turn_res {
-        Ok(outcome) => {
-            if !event_sink.take_streamed() && !outcome.final_response.trim().is_empty() {
-                println!(
-                    "\n\x1b[1;36mAssistant:\x1b[0m\n{}\n",
-                    outcome.final_response
-                );
-            }
-            if !outcome.final_response.trim().is_empty() {
-                if let Some(vp) = viewport {
-                    vp.push_transcript(format!("Assistant:\n{}", outcome.final_response));
-                }
-            }
-        }
-        Err(AgentError::Cancelled) => {
-            event_sink.take_streamed();
-            println!("\n[Turn canceled]\n");
-            if let Some(vp) = viewport {
-                vp.push_transcript("[Turn canceled]");
-            }
-        }
-        Err(e) => {
-            event_sink.take_streamed();
-            eprintln!("\n\x1b[31;1mError:\x1b[0m {}\n", e);
-            if let Some(vp) = viewport {
-                vp.push_transcript(format!("Error: {}", e));
-            }
-        }
+        Ok(outcome) => output.assistant_outcome(&outcome.final_response),
+        Err(AgentError::Cancelled) => output.turn_cancelled(),
+        Err(e) => output.turn_error(&e),
     }
     true
 }
@@ -1725,82 +2165,43 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             max_results: 20,
         });
 
-        // Non-blocking background update check. The notice is surfaced on
-        // the status line at the next loop iteration (i.e. after the next
-        // keypress or turn), never blocking startup.
-        let update_slot: Arc<std::sync::Mutex<Option<String>>> =
+        // Unified loop (spec §1): the agent moves into a background task
+        // behind channels; this task owns the terminal for the session.
+        // The background update check runs inside the agent task and its
+        // notice arrives as UiUpdate::UpdateNotice.
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<crate::tui::UiCmd>();
+        let (update_tx, update_rx) = tokio::sync::mpsc::unbounded_channel::<crate::tui::UiUpdate>();
+        let channel_sink = ChannelEventSink::new(update_tx.clone());
+        let steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let mode_slot = Arc::new(std::sync::Mutex::new(agent.approval_mode()));
+        let cancel_slot: Arc<std::sync::Mutex<Option<CancellationToken>>> =
             Arc::new(std::sync::Mutex::new(None));
-        if crate::updater::update_check_enabled(&|key| std::env::var(key).ok()) {
-            let slot = Arc::clone(&update_slot);
-            tokio::spawn(async move {
-                if let Some(outcome) =
-                    crate::updater::check_with_cache(crate::updater::DEFAULT_API_BASE).await
-                {
-                    if outcome.update_available {
-                        if let Ok(mut slot) = slot.lock() {
-                            *slot = Some(format!(
-                                "update available: v{} — run /update or hypercode update",
-                                outcome.latest
-                            ));
-                        }
-                    }
-                }
-            });
-        }
+        agent.set_event_sink(channel_sink.clone());
+        agent.set_approval_handler(ChannelApprovalHandler::new(update_tx.clone()));
+        let agent = agent
+            .with_steer_queue(steer_queue.clone())
+            .with_approval_mode_slot(mode_slot.clone());
+        let task_args = AgentTaskArgs {
+            cmd_rx,
+            update_tx: update_tx.clone(),
+            channel_sink,
+            agent,
+            sandbox_label: sandbox_label.clone(),
+            eff: eff.clone(),
+            model_cache,
+            last_discovered,
+            steer_queue,
+            mode_slot,
+            cancel_slot,
+        };
+        let agent_handle = tokio::spawn(run_agent_task(task_args));
 
-        loop {
-            // Surface a completed background update check, if any.
-            if let Ok(mut slot) = update_slot.lock() {
-                if let Some(notice) = slot.take() {
-                    viewport.set_update_notice(notice);
-                }
-            }
-            match crate::tui::read_interactive_line(&mut viewport) {
-                Ok(Some(input)) => {
-                    // Apply any mode changes made during input
-                    if agent.approval_mode() != viewport.approval_mode {
-                        agent.set_approval_mode(viewport.approval_mode);
-                    }
-
-                    let trimmed = input.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    viewport.push_transcript(format!("> {}", trimmed));
-                    if !process_repl_input(
-                        &mut agent,
-                        &event_sink,
-                        &sandbox_label,
-                        trimmed,
-                        Some(&mut viewport),
-                        &eff,
-                        &model_cache,
-                        &mut last_discovered,
-                    )
-                    .await
-                    {
-                        break;
-                    }
-                    // Update completion models after discovery
-                    if !last_discovered.is_empty() {
-                        let mut models = last_discovered
-                            .iter()
-                            .map(|m| m.id.clone())
-                            .collect::<Vec<String>>();
-                        models.push(agent.model().to_string());
-                        viewport.set_completion_models(models);
-                    }
-                }
-                Ok(None) => {
-                    // EOF (Ctrl-D)
-                    break;
-                }
-                Err(e) => {
-                    eprintln!("\x1b[31mTUI error:\x1b[0m {}", e);
-                    break;
-                }
-            }
+        if let Err(e) = run_tui_loop_blocking(viewport, cmd_tx, update_rx).await {
+            eprintln!("\x1b[31mTUI error:\x1b[0m {}", e);
         }
+        // cmd_tx dropped with the blocking loop's return: the agent task
+        // sees the channel close, cancels any current token, and exits.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), agent_handle).await;
     } else {
         // Non-TTY (piped): use simple read_line
         let stdin = io::stdin();
@@ -1823,12 +2224,12 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             if trimmed.is_empty() {
                 continue;
             }
+            let mut output = ReplOutput::Terminal { sink: &event_sink };
             if !process_repl_input(
                 &mut agent,
-                &event_sink,
+                &mut output,
                 &sandbox_label,
                 trimmed,
-                None,
                 &eff,
                 &model_cache,
                 &mut last_discovered,
@@ -2108,5 +2509,748 @@ mod tests {
         assert!(CliOptions::parse_from(["update", "--dry"]).is_err());
         // unknown positional after update
         assert!(CliOptions::parse_from(["update", "banana"]).is_err());
+    }
+
+    fn bridge_tool_call() -> ToolCall {
+        ToolCall {
+            id: "call-1".to_string(),
+            name: "bash".to_string(),
+            arguments: "{\"command\": \"ls\"}".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_channel_approval_handler_denies_when_receiver_dropped() {
+        use crate::tui::UiUpdate;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        drop(rx);
+        let handler = ChannelApprovalHandler::new(tx);
+        let approved = handler.approve(&bridge_tool_call(), "needs approval").await;
+        assert!(!approved, "closed channel must deny, never hang");
+    }
+
+    #[tokio::test]
+    async fn test_channel_approval_handler_roundtrip() {
+        use crate::tui::{ApprovalRequestKind, UiUpdate};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        let handler = ChannelApprovalHandler::new(tx);
+        let call = bridge_tool_call();
+        let task = tokio::spawn(async move { handler.approve(&call, "needs approval").await });
+
+        let update = rx.recv().await.expect("approval request sent to UI");
+        let respond_to = match update {
+            UiUpdate::ApprovalRequest(req) => {
+                assert_eq!(req.kind, ApprovalRequestKind::Approval);
+                assert!(req.preview.contains("bash"), "preview: {}", req.preview);
+                assert_eq!(req.reason, "needs approval");
+                req.respond_to
+            }
+            other => panic!("expected ApprovalRequest, got {:?}", other),
+        };
+        respond_to.send(true).expect("handler awaiting answer");
+        assert!(task.await.unwrap(), "UI approved => approve() true");
+    }
+
+    #[test]
+    fn test_event_bridge_maps_delta_and_finalize() {
+        use crate::agent::AgentEvent;
+        use crate::tui::UiUpdate;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        let sink = ChannelEventSink::new(tx);
+        sink.on_event(&AgentEvent::AssistantDelta {
+            text: "hel".to_string(),
+        });
+        sink.on_event(&AgentEvent::AssistantDelta {
+            text: "lo".to_string(),
+        });
+        sink.on_event(&AgentEvent::AssistantResponse {
+            content: "hello".to_string(),
+            tool_calls: Vec::new(),
+        });
+
+        let first = rx.try_recv().expect("delta forwarded");
+        assert!(
+            matches!(first, UiUpdate::Agent(AgentEvent::AssistantDelta { text }) if text == "hel")
+        );
+        let second = rx.try_recv().expect("delta forwarded");
+        assert!(
+            matches!(second, UiUpdate::Agent(AgentEvent::AssistantDelta { text }) if text == "lo")
+        );
+        let third = rx.try_recv().expect("finalize forwarded");
+        assert!(matches!(
+            third,
+            UiUpdate::Agent(AgentEvent::AssistantResponse { ref content, ref tool_calls })
+            if content == "hello" && tool_calls.is_empty()
+        ));
+        assert!(rx.try_recv().is_err(), "no extra updates");
+        assert!(sink.take_streamed(), "deltas mark streamed");
+        assert!(!sink.take_streamed(), "take_streamed resets");
+    }
+
+    #[tokio::test]
+    async fn test_confirm_via_channel_roundtrip_and_deny_on_drop() {
+        use crate::tui::{ApprovalRequestKind, UiUpdate};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        let tx2 = tx.clone();
+        let task =
+            tokio::spawn(async move { confirm_via_channel(&tx2, "Proceed?".to_string()).await });
+        let update = rx.recv().await.expect("confirm request sent");
+        match update {
+            UiUpdate::ApprovalRequest(req) => {
+                assert_eq!(req.kind, ApprovalRequestKind::Confirm);
+                assert_eq!(req.preview, "Proceed?");
+                req.respond_to.send(false).expect("awaiting answer");
+            }
+            other => panic!("expected confirm request, got {:?}", other),
+        }
+        assert!(!task.await.unwrap(), "UI denied => confirm false");
+
+        // Closed UI channel denies instead of hanging.
+        let (tx3, rx3) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        drop(rx3);
+        assert!(!confirm_via_channel(&tx3, "Proceed?".to_string()).await);
+    }
+
+    #[tokio::test]
+    async fn test_confirm_update_channel_branch_never_reads_stdin() {
+        use crate::tui::UiUpdate;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn counting_stdin(counter: Arc<AtomicUsize>) -> impl FnMut(&str) -> Result<bool, String> {
+            move |_prompt| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }
+        }
+
+        // Channel present + UI approves: stdin closure must not run.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        let mut stdin_confirm = counting_stdin(reads.clone());
+        let approve_task = tokio::spawn(async move {
+            confirm_update(
+                Some(&tx),
+                "Update hypercode 1 → 2 (x)? Proceed?",
+                "2",
+                true,
+                &mut stdin_confirm,
+            )
+            .await
+        });
+        match rx.recv().await.expect("confirm request sent") {
+            UiUpdate::ApprovalRequest(req) => {
+                req.respond_to.send(true).expect("awaiting answer");
+            }
+            other => panic!("expected ApprovalRequest, got {other:?}"),
+        }
+        assert!(approve_task.await.unwrap().unwrap());
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "stdin consulted despite ui_tx"
+        );
+
+        // Channel present + UI denies: still no stdin.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        let mut stdin_confirm = counting_stdin(reads.clone());
+        let deny_task = tokio::spawn(async move {
+            confirm_update(
+                Some(&tx),
+                "Update hypercode 1 → 2 (x)? Proceed?",
+                "2",
+                true,
+                &mut stdin_confirm,
+            )
+            .await
+        });
+        match rx.recv().await.expect("confirm request sent") {
+            UiUpdate::ApprovalRequest(req) => {
+                req.respond_to.send(false).expect("awaiting answer");
+            }
+            other => panic!("expected ApprovalRequest, got {other:?}"),
+        }
+        assert!(!deny_task.await.unwrap().unwrap());
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "stdin consulted despite ui_tx"
+        );
+
+        // No channel + non-interactive: refusal, still no stdin read.
+        let mut stdin_confirm = counting_stdin(reads.clone());
+        let refused = confirm_update(None, "prompt", "2", false, &mut stdin_confirm).await;
+        assert!(
+            refused.is_err(),
+            "non-interactive without --yes must refuse"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+        // No channel + interactive: stdin consulted exactly once.
+        let mut stdin_confirm = counting_stdin(reads.clone());
+        let proceeded = confirm_update(None, "prompt", "2", true, &mut stdin_confirm).await;
+        assert!(proceeded.unwrap());
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "stdin path reads once");
+    }
+
+    #[test]
+    fn test_repl_output_channel_routes_updates() {
+        use crate::tui::UiUpdate;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        let sink = ChannelEventSink::new(tx.clone());
+        let cancel_slot = Arc::new(std::sync::Mutex::new(None));
+        let mut out = ReplOutput::Channel {
+            tx: &tx,
+            sink: &sink,
+            cancel_slot: &cancel_slot,
+        };
+        out.system("hello");
+        out.error("bad");
+        out.reset_transcript("fresh");
+        assert!(matches!(rx.try_recv(), Ok(UiUpdate::System(s)) if s == "hello"));
+        assert!(matches!(rx.try_recv(), Ok(UiUpdate::Error(s)) if s == "bad"));
+        assert!(matches!(rx.try_recv(), Ok(UiUpdate::ClearTranscript)));
+        assert!(matches!(rx.try_recv(), Ok(UiUpdate::System(s)) if s == "fresh"));
+
+        // Cancelled/error outcomes route as updates and reset streamed.
+        use crate::agent::EventSink as _;
+        ChannelEventSink::new(tx.clone()).on_event(&AgentEvent::AssistantDelta {
+            text: "x".to_string(),
+        });
+        let mut out2 = ReplOutput::Channel {
+            tx: &tx,
+            sink: &sink,
+            cancel_slot: &cancel_slot,
+        };
+        out2.turn_cancelled();
+        // Drain the delta forwarded by the throwaway sink above.
+        let _ = rx.try_recv();
+        assert!(matches!(rx.try_recv(), Ok(UiUpdate::System(s)) if s == "[Turn canceled]"));
+        assert!(out2.channel_tx().is_some());
+    }
+
+    // --- unified-loop agent task ---
+
+    struct DoneBackend;
+
+    #[async_trait]
+    impl crate::agent::ChatBackend for DoneBackend {
+        async fn chat(
+            &self,
+            _key: &str,
+            _request: hyperinfer_core::ChatRequest,
+        ) -> Result<hyperinfer_core::ChatResponse, hyperinfer_core::HyperInferError> {
+            Ok(hyperinfer_core::ChatResponse {
+                id: "done-1".to_string(),
+                model: "mock".to_string(),
+                choices: vec![hyperinfer_core::Choice {
+                    index: 0,
+                    message: hyperinfer_core::ChatMessage {
+                        role: hyperinfer_core::MessageRole::Assistant,
+                        content: "done".to_string(),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                        content_parts: None,
+                    },
+                    finish_reason: Some("stop".to_string()),
+                }],
+                usage: hyperinfer_core::Usage::default(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_run_tui_loop_blocking_returns_and_closes_cmd_channel() {
+        use crate::tui::{TerminalSize, TuiViewport, UiCmd, UiUpdate};
+        // Attached to a real terminal the loop would enable raw mode and
+        // draw a frame; only exercise it headless (raw-mode entry fails
+        // fast, which still proves the return/channel-close wiring).
+        if crate::tui::is_interactive_tty() {
+            return;
+        }
+        let viewport = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        let (update_tx, update_rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        drop(update_tx);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_tui_loop_blocking(viewport, cmd_tx, update_rx),
+        )
+        .await
+        .expect("blocking UI loop must return, not hang");
+        // Without a TTY, raw-mode entry fails (Err); with one, the
+        // disconnected update channel ends the loop (Ok). Either way the
+        // owned `cmd_tx` drops with the blocking closure, closing the
+        // channel the agent task observes.
+        let _ = result;
+        assert!(
+            matches!(
+                cmd_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+            ),
+            "cmd channel must close when the blocking loop exits"
+        );
+    }
+
+    fn spawn_test_agent_task() -> (
+        tokio::sync::mpsc::UnboundedSender<crate::tui::UiCmd>,
+        tokio::sync::mpsc::UnboundedReceiver<crate::tui::UiUpdate>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (tx, rx, handle, _queue) = spawn_test_agent_task_with_backend(Arc::new(DoneBackend));
+        (tx, rx, handle)
+    }
+
+    type AgentTaskTestHandles = (
+        tokio::sync::mpsc::UnboundedSender<crate::tui::UiCmd>,
+        tokio::sync::mpsc::UnboundedReceiver<crate::tui::UiUpdate>,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    );
+
+    fn spawn_test_agent_task_with_backend(
+        backend: Arc<dyn crate::agent::ChatBackend>,
+    ) -> AgentTaskTestHandles {
+        use crate::tui::{UiCmd, UiUpdate};
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        let (upd_tx, upd_rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        let channel_sink = ChannelEventSink::new(upd_tx.clone());
+        let steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let mode_slot = Arc::new(std::sync::Mutex::new(ApprovalMode::SmartSandbox));
+        let cancel_slot = Arc::new(std::sync::Mutex::new(None));
+        let agent = Agent::new(
+            AgentConfig::default(),
+            backend,
+            ToolRegistry::new(),
+            ToolContext::new(std::env::temp_dir()),
+        )
+        .with_approval_handler(ChannelApprovalHandler::new(upd_tx.clone()))
+        .with_event_sink(channel_sink.clone())
+        .with_steer_queue(steer_queue.clone())
+        .with_approval_mode_slot(mode_slot.clone());
+        let handle = tokio::spawn(run_agent_task(AgentTaskArgs {
+            cmd_rx,
+            update_tx: upd_tx,
+            channel_sink,
+            agent,
+            sandbox_label: "test".to_string(),
+            eff: crate::config::EffectiveRuntimeConfig::default(),
+            model_cache: crate::models::ModelDiscoveryCache::default(),
+            last_discovered: Vec::new(),
+            steer_queue: steer_queue.clone(),
+            mode_slot,
+            cancel_slot,
+        }));
+        (cmd_tx, upd_rx, handle, steer_queue)
+    }
+
+    async fn collect_until_turn_finished(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::tui::UiUpdate>,
+    ) -> (Vec<String>, bool) {
+        use crate::tui::UiUpdate;
+        let mut prompts = Vec::new();
+        loop {
+            let update = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("update within timeout")
+                .expect("update channel open");
+            match update {
+                UiUpdate::PromptStarted(p) => prompts.push(p),
+                UiUpdate::TurnFinished { should_exit } => return (prompts, should_exit),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_agent_task_prompt_and_quit() {
+        use crate::tui::UiCmd;
+        let (cmd_tx, mut upd_rx, handle) = spawn_test_agent_task();
+        cmd_tx.send(UiCmd::Prompt("hello".to_string())).unwrap();
+        let (prompts, should_exit) = collect_until_turn_finished(&mut upd_rx).await;
+        assert_eq!(prompts, vec!["hello".to_string()]);
+        assert!(!should_exit);
+
+        cmd_tx.send(UiCmd::Prompt("/quit".to_string())).unwrap();
+        let (prompts, should_exit) = collect_until_turn_finished(&mut upd_rx).await;
+        assert_eq!(prompts, vec!["/quit".to_string()]);
+        assert!(should_exit, "/quit finishes with should_exit");
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("agent task exits after /quit")
+            .expect("agent task panicked");
+    }
+
+    #[tokio::test]
+    async fn test_agent_task_idle_steer_treated_as_prompt() {
+        use crate::tui::UiCmd;
+        let (cmd_tx, mut upd_rx, handle) = spawn_test_agent_task();
+        cmd_tx
+            .send(UiCmd::Steer("focus tests".to_string()))
+            .unwrap();
+        let (prompts, should_exit) = collect_until_turn_finished(&mut upd_rx).await;
+        assert_eq!(prompts, vec!["focus tests".to_string()]);
+        assert!(!should_exit);
+        cmd_tx.send(UiCmd::Shutdown).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("agent task exits on shutdown")
+            .expect("agent task panicked");
+    }
+
+    #[tokio::test]
+    async fn test_agent_task_set_approval_mode_echo() {
+        use crate::agent::ApprovalMode as AM;
+        use crate::tui::{UiCmd, UiUpdate};
+        let (cmd_tx, mut upd_rx, handle) = spawn_test_agent_task();
+        cmd_tx.send(UiCmd::SetApprovalMode(AM::Plan)).unwrap();
+        let update = tokio::time::timeout(std::time::Duration::from_secs(10), upd_rx.recv())
+            .await
+            .expect("echo within timeout")
+            .expect("update channel open");
+        assert!(
+            matches!(update, UiUpdate::ApprovalModeChanged(AM::Plan)),
+            "expected mode echo, got {update:?}"
+        );
+        cmd_tx.send(UiCmd::Shutdown).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("agent task exits on shutdown")
+            .expect("agent task panicked");
+    }
+
+    // --- agent task mid-turn command servicing (gated backend) ---
+
+    /// Backend whose `chat_stream` blocks on a semaphore gate until the
+    /// test releases it, so the agent task's mid-turn `select!` arms
+    /// (steer/cancel/shutdown/prompt-stash) are genuinely polled with the
+    /// turn future pending. `entered` gains a permit per call.
+    struct GatedBackend {
+        entered: Arc<tokio::sync::Semaphore>,
+        gate: Arc<tokio::sync::Semaphore>,
+        requests: Arc<std::sync::Mutex<Vec<Vec<hyperinfer_core::ChatMessage>>>>,
+    }
+
+    impl GatedBackend {
+        fn new() -> Self {
+            Self {
+                entered: Arc::new(tokio::sync::Semaphore::new(0)),
+                gate: Arc::new(tokio::sync::Semaphore::new(0)),
+                requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl crate::agent::ChatBackend for GatedBackend {
+        async fn chat(
+            &self,
+            _key: &str,
+            _request: hyperinfer_core::ChatRequest,
+        ) -> Result<hyperinfer_core::ChatResponse, hyperinfer_core::HyperInferError> {
+            Err(hyperinfer_core::HyperInferError::Config(
+                std::io::Error::other("chat() not implemented in GatedBackend"),
+            ))
+        }
+
+        async fn chat_stream(
+            &self,
+            _key: &str,
+            request: hyperinfer_core::ChatRequest,
+        ) -> Result<crate::agent::ChatStream, hyperinfer_core::HyperInferError> {
+            self.requests.lock().unwrap().push(request.messages.clone());
+            self.entered.add_permits(1);
+            // Owned permit + forget: dropping a plain SemaphorePermit
+            // would return the permit and ungate the next call.
+            if let Ok(permit) = self.gate.clone().acquire_owned().await {
+                permit.forget();
+            }
+            let chunk = hyperinfer_core::ChatChunk {
+                id: "gated-1".to_string(),
+                model: "mock".to_string(),
+                delta: "done".to_string(),
+                tool_calls: None,
+                finish_reason: Some("stop".to_string()),
+                usage: None,
+            };
+            Ok(Box::pin(futures::stream::once(async move { Ok(chunk) })))
+        }
+    }
+
+    async fn wait_entered(entered: &Arc<tokio::sync::Semaphore>) {
+        // forget() so the consumed permit is not returned on drop.
+        let permit = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            entered.clone().acquire_owned(),
+        )
+        .await
+        .expect("backend entered within timeout")
+        .expect("entered semaphore closed");
+        permit.forget();
+    }
+
+    async fn collect_prompts_and_finishes(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::tui::UiUpdate>,
+        want_finishes: usize,
+    ) -> (Vec<String>, Vec<bool>) {
+        use crate::tui::UiUpdate;
+        let mut prompts = Vec::new();
+        let mut finishes = Vec::new();
+        while finishes.len() < want_finishes {
+            let update = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("update within timeout")
+                .expect("update channel open");
+            match update {
+                UiUpdate::PromptStarted(p) => prompts.push(p),
+                UiUpdate::TurnFinished { should_exit } => finishes.push(should_exit),
+                _ => {}
+            }
+        }
+        (prompts, finishes)
+    }
+
+    type GatedAgentTaskHandles = (
+        tokio::sync::mpsc::UnboundedSender<crate::tui::UiCmd>,
+        tokio::sync::mpsc::UnboundedReceiver<crate::tui::UiUpdate>,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+        Arc<GatedBackend>,
+    );
+
+    fn spawn_gated_agent_task() -> GatedAgentTaskHandles {
+        let backend = Arc::new(GatedBackend::new());
+        let (tx, rx, handle, queue) = spawn_test_agent_task_with_backend(
+            backend.clone() as Arc<dyn crate::agent::ChatBackend>
+        );
+        (tx, rx, handle, queue, backend)
+    }
+
+    #[tokio::test]
+    async fn test_agent_task_queued_prompt_and_steer_during_blocked_turn() {
+        use crate::tui::UiCmd;
+        let (cmd_tx, mut upd_rx, handle, steer_queue, backend) = spawn_gated_agent_task();
+        cmd_tx.send(UiCmd::Prompt("first".to_string())).unwrap();
+        wait_entered(&backend.entered).await; // turn 1 in flight, gated
+
+        // Mid-turn commands: steer must land in the queue, prompt stashes.
+        cmd_tx
+            .send(UiCmd::Steer("focus tests".to_string()))
+            .unwrap();
+        cmd_tx.send(UiCmd::Prompt("second".to_string())).unwrap();
+        // Wait until the select! arm has consumed the steer (deterministic
+        // sync point instead of a sleep-and-hope).
+        for _ in 0..200 {
+            if !steer_queue.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            steer_queue.lock().unwrap().front().map(|s| s.as_str()),
+            Some("focus tests"),
+            "steer serviced mid-turn into the steer queue"
+        );
+
+        backend.gate.add_permits(1); // release call 1 -> steer extends the turn
+        wait_entered(&backend.entered).await; // call 2 (extended turn)
+        {
+            let requests = backend.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(
+                requests[1].iter().any(|m| {
+                    m.role == hyperinfer_core::MessageRole::User && m.content == "focus tests"
+                }),
+                "extended turn's request history contains the steer"
+            );
+        }
+        backend.gate.add_permits(1); // release call 2 -> turn 1 finishes
+        wait_entered(&backend.entered).await; // call 3 = queued prompt auto-starts
+        backend.gate.add_permits(1); // release call 3
+
+        let (prompts, finishes) = collect_prompts_and_finishes(&mut upd_rx, 2).await;
+        assert_eq!(prompts, vec!["first".to_string(), "second".to_string()]);
+        assert_eq!(finishes, vec![false, false]);
+        cmd_tx.send(UiCmd::Shutdown).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("agent task exits on shutdown")
+            .expect("agent task panicked");
+    }
+
+    #[tokio::test]
+    async fn test_agent_task_batches_queued_plain_prompts_into_one_turn() {
+        use crate::tui::UiCmd;
+        let (cmd_tx, mut upd_rx, handle, _queue, backend) = spawn_gated_agent_task();
+        cmd_tx.send(UiCmd::Prompt("first".to_string())).unwrap();
+        wait_entered(&backend.entered).await;
+        cmd_tx.send(UiCmd::Prompt("alpha".to_string())).unwrap();
+        cmd_tx.send(UiCmd::Prompt("beta".to_string())).unwrap();
+
+        backend.gate.add_permits(1); // release call 1 -> turn 1 finishes
+        wait_entered(&backend.entered).await; // call 2 = batched turn
+        {
+            let requests = backend.requests.lock().unwrap();
+            assert_eq!(
+                requests.len(),
+                2,
+                "queued plain prompts must be introduced together as ONE turn"
+            );
+            assert!(
+                requests[1].iter().any(|m| {
+                    m.role == hyperinfer_core::MessageRole::User
+                        && m.content.contains("alpha")
+                        && m.content.contains("beta")
+                }),
+                "batched turn's user message must contain both queued prompts"
+            );
+        }
+        backend.gate.add_permits(1); // release call 2
+        let (prompts, finishes) = collect_prompts_and_finishes(&mut upd_rx, 2).await;
+        assert_eq!(
+            prompts,
+            vec!["first".to_string(), "alpha".to_string(), "beta".to_string()],
+            "each batched prompt still gets its own PromptStarted"
+        );
+        assert_eq!(finishes, vec![false, false]);
+        cmd_tx.send(UiCmd::Shutdown).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("agent task exits on shutdown")
+            .expect("agent task panicked");
+    }
+
+    #[tokio::test]
+    async fn test_agent_task_batch_stops_before_slash_command() {
+        use crate::tui::UiCmd;
+        let (cmd_tx, mut upd_rx, handle, _queue, backend) = spawn_gated_agent_task();
+        cmd_tx.send(UiCmd::Prompt("first".to_string())).unwrap();
+        wait_entered(&backend.entered).await;
+        cmd_tx.send(UiCmd::Prompt("alpha".to_string())).unwrap();
+        cmd_tx.send(UiCmd::Prompt("/quit".to_string())).unwrap();
+        cmd_tx.send(UiCmd::Prompt("beta".to_string())).unwrap();
+
+        backend.gate.add_permits(1); // release call 1
+        wait_entered(&backend.entered).await; // call 2 = alpha batch (solo: slash stops batch)
+        backend.gate.add_permits(1); // release call 2 -> alpha turn ends, /quit executes
+        let (prompts, finishes) = collect_prompts_and_finishes(&mut upd_rx, 3).await;
+        assert_eq!(
+            prompts,
+            vec![
+                "first".to_string(),
+                "alpha".to_string(),
+                "/quit".to_string()
+            ]
+        );
+        assert_eq!(
+            finishes,
+            vec![false, false, true],
+            "/quit exits after batch"
+        );
+        assert_eq!(
+            backend.requests.lock().unwrap().len(),
+            2,
+            "beta queued behind /quit must never reach the backend"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("agent task exits on /quit")
+            .expect("agent task panicked");
+    }
+
+    #[tokio::test]
+    async fn test_agent_task_cancel_during_blocked_turn_keeps_queue() {
+        use crate::tui::UiCmd;
+        let (cmd_tx, mut upd_rx, handle, _queue, backend) = spawn_gated_agent_task();
+        cmd_tx.send(UiCmd::Prompt("first".to_string())).unwrap();
+        wait_entered(&backend.entered).await;
+        cmd_tx.send(UiCmd::Prompt("second".to_string())).unwrap();
+
+        // Cancel the blocked turn WITHOUT releasing the gate: the agent
+        // races the token against chat_stream, so the turn unwinds and
+        // the queued prompt auto-starts (enters the gated backend again).
+        cmd_tx.send(UiCmd::CancelTurn).unwrap();
+        wait_entered(&backend.entered).await; // call 2 = queued prompt started
+        assert_eq!(
+            backend.requests.lock().unwrap().len(),
+            2,
+            "queued prompt ran after cancel"
+        );
+
+        backend.gate.add_permits(1); // release call 2
+        let (prompts, finishes) = collect_prompts_and_finishes(&mut upd_rx, 2).await;
+        assert_eq!(prompts, vec!["first".to_string(), "second".to_string()]);
+        assert_eq!(finishes, vec![false, false], "cancel keeps queue, no exit");
+        cmd_tx.send(UiCmd::Shutdown).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("agent task exits on shutdown")
+            .expect("agent task panicked");
+    }
+
+    #[tokio::test]
+    async fn test_agent_task_shutdown_during_blocked_turn_exits_without_queued() {
+        use crate::tui::UiCmd;
+        let (cmd_tx, mut upd_rx, handle, _queue, backend) = spawn_gated_agent_task();
+        cmd_tx.send(UiCmd::Prompt("first".to_string())).unwrap();
+        wait_entered(&backend.entered).await;
+        cmd_tx.send(UiCmd::Prompt("second".to_string())).unwrap();
+        cmd_tx.send(UiCmd::Shutdown).unwrap();
+
+        let (prompts, finishes) = collect_prompts_and_finishes(&mut upd_rx, 1).await;
+        assert_eq!(
+            prompts,
+            vec!["first".to_string()],
+            "queued prompt never started"
+        );
+        assert_eq!(finishes, vec![true], "shutdown finishes with should_exit");
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("agent task exits on shutdown")
+            .expect("agent task panicked");
+        assert_eq!(
+            backend.requests.lock().unwrap().len(),
+            1,
+            "backend never called for the discarded queued prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_agent_task_queued_quit_during_blocked_turn_exits_and_discards_behind() {
+        use crate::tui::UiCmd;
+        let (cmd_tx, mut upd_rx, handle, _queue, backend) = spawn_gated_agent_task();
+        cmd_tx.send(UiCmd::Prompt("first".to_string())).unwrap();
+        wait_entered(&backend.entered).await; // turn 1 in flight, gated
+
+        // Queue /quit behind the blocked turn, plus a prompt behind /quit.
+        cmd_tx.send(UiCmd::Prompt("/quit".to_string())).unwrap();
+        cmd_tx
+            .send(UiCmd::Prompt("behind quit".to_string()))
+            .unwrap();
+        backend.gate.add_permits(1); // release the in-flight turn only
+
+        // /quit executes after turn 1 (FIFO): PromptStarted("/quit") then
+        // TurnFinished{should_exit:true}; the prompt behind /quit is
+        // discarded without ever starting.
+        let (prompts, finishes) = collect_prompts_and_finishes(&mut upd_rx, 2).await;
+        assert_eq!(
+            prompts,
+            vec!["first".to_string(), "/quit".to_string()],
+            "prompt behind /quit never started"
+        );
+        assert_eq!(
+            finishes,
+            vec![false, true],
+            "/quit finishes with should_exit"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("agent task exits after queued /quit")
+            .expect("agent task panicked");
+        assert_eq!(
+            backend.requests.lock().unwrap().len(),
+            1,
+            "backend never called for /quit or the prompt behind it"
+        );
     }
 }
