@@ -872,6 +872,8 @@ pub enum UiUpdate {
     },
     /// Discovered model ids for completion refresh.
     ModelsUpdated(Vec<String>),
+    /// One-line background update notice for the status strip.
+    UpdateNotice(String),
 }
 
 /// Viewport state for the interactive TUI.
@@ -957,6 +959,23 @@ impl TuiViewport {
     /// Set whether a turn is currently running.
     pub fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
+    }
+
+    /// Set the running state, keeping `busy` and `busy_activity` in sync
+    /// (the loop must never show one without the other): starting a turn
+    /// seeds a waiting-for-model activity when none exists; stopping
+    /// clears both.
+    pub fn set_turn_running(&mut self, running: bool) {
+        self.busy = running;
+        if running {
+            if self.busy_activity.is_none() {
+                let mut activity = LiveActivityState::new();
+                activity.set_phase(AgentPhase::WaitingForModel, None);
+                self.busy_activity = Some(activity);
+            }
+        } else {
+            self.busy_activity = None;
+        }
     }
 
     /// Set or clear the pending interactive approval request.
@@ -1880,86 +1899,476 @@ enum PanelKind {
     Completions,
 }
 
-/// Read an interactive line with resize detection and responsive rerendering.
-pub fn read_interactive_line(viewport: &mut TuiViewport) -> io::Result<Option<String>> {
-    let _guard = RawModeGuard::enter()?;
-    viewport.sync_to_editor();
+/// Draw the full viewport frame and park the cursor in the prompt.
+pub fn draw_viewport(viewport: &TuiViewport) {
+    let frame = viewport.render_frame().replace('\n', "\r\n");
+    let (cur_row, cur_col) = viewport.terminal_cursor_position();
+    let _ = write!(
+        io::stdout(),
+        "\x1b[2J\x1b[H{}\x1b[{};{}H",
+        frame,
+        cur_row + 1,
+        cur_col + 1
+    );
+    let _ = io::stdout().flush();
+}
 
-    let redraw = |vp: &TuiViewport| {
-        let frame = vp.render_frame().replace('\n', "\r\n");
-        let (cur_row, cur_col) = vp.terminal_cursor_position();
-        let _ = write!(
-            io::stdout(),
-            "\x1b[2J\x1b[H{}\x1b[{};{}H",
-            frame,
-            cur_row + 1,
-            cur_col + 1
-        );
-        let _ = io::stdout().flush();
-    };
+/// Pure-ish state machine for the unified loop (spec §1): maps
+/// `EditorAction`s to `UiCmd`s and `UiUpdate`s to viewport operations.
+/// Extracted from `run_tui_loop` so the queue/steer/approval transitions
+/// are unit-testable without a terminal. `handle_action`/`apply_update`
+/// return `true` when the loop should exit.
+pub struct UiLoopState {
+    queued_count: usize,
+    live_assistant: Option<usize>,
+    streamed_any: bool,
+    turn_completed: bool,
+    /// Answer channel for the currently displayed approval request; the
+    /// viewport's `PendingApproval` is only the display/key layer.
+    pub pending_responder: Option<tokio::sync::oneshot::Sender<bool>>,
+}
 
-    redraw(viewport);
+impl Default for UiLoopState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-    loop {
-        let event = event::read()?;
+impl UiLoopState {
+    pub fn new() -> Self {
+        Self {
+            queued_count: 0,
+            live_assistant: None,
+            streamed_any: false,
+            turn_completed: false,
+            pending_responder: None,
+        }
+    }
 
-        match event {
-            Event::Resize(cols, rows) => {
-                viewport.on_resize(cols, rows);
-                redraw(viewport);
+    pub fn queued_count(&self) -> usize {
+        self.queued_count
+    }
+
+    fn submit_prompt(
+        &mut self,
+        viewport: &mut TuiViewport,
+        line: &str,
+        cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCmd>,
+    ) {
+        let text = line.trim();
+        if text.is_empty() {
+            return;
+        }
+        viewport.push_user(text.to_string());
+        if viewport.busy {
+            self.queued_count += 1;
+        } else {
+            viewport.set_turn_running(true);
+        }
+        let _ = cmd_tx.send(UiCmd::Prompt(text.to_string()));
+    }
+
+    /// Handle a key action from `TuiViewport::handle_key_event`.
+    /// Returns `true` when the loop should exit.
+    pub fn handle_action(
+        &mut self,
+        viewport: &mut TuiViewport,
+        action: EditorAction,
+        cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCmd>,
+    ) -> bool {
+        match action {
+            EditorAction::Submit(line) => {
+                self.submit_prompt(viewport, &line, cmd_tx);
+                false
             }
-            Event::Key(key) => match viewport.handle_key_event(key) {
-                EditorAction::Submit(line) => {
-                    let _ = write!(io::stdout(), "\r\n");
-                    let _ = io::stdout().flush();
-                    return Ok(Some(line));
+            EditorAction::Steer(text) => {
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    return false;
                 }
-                EditorAction::Eof => {
-                    let _ = write!(io::stdout(), "\r\n");
-                    let _ = io::stdout().flush();
-                    return Ok(None);
+                if viewport.busy {
+                    let _ = cmd_tx.send(UiCmd::Steer(text.clone()));
+                    viewport.push_entry(TranscriptKind::Steer, text);
+                } else {
+                    // Idle Ctrl+Enter is a normal submission (spec §7).
+                    self.submit_prompt(viewport, &text, cmd_tx);
                 }
-                EditorAction::CycleMode => {
-                    match viewport.approval_mode {
-                        ApprovalMode::AutoApprove
-                        | ApprovalMode::SmartSandbox
-                        | ApprovalMode::ApproveMutations
-                        | ApprovalMode::ApproveAll => {
-                            viewport.approval_mode = ApprovalMode::Plan;
-                        }
-                        ApprovalMode::Plan => {
-                            viewport.approval_mode = ApprovalMode::ChatOnly;
-                        }
-                        ApprovalMode::ChatOnly => {
-                            viewport.approval_mode = viewport.build_approval_mode;
+                false
+            }
+            EditorAction::ApprovalAnswer(approved) => {
+                viewport.set_pending_approval(None);
+                if let Some(responder) = self.pending_responder.take() {
+                    let _ = responder.send(approved);
+                }
+                false
+            }
+            EditorAction::CancelTurn => {
+                // Clear pending approval (idempotent; the key handler
+                // left it for the loop), drop the responder so the agent
+                // resolves deny, and reset palette/popup state so it
+                // cannot go stale. The draft is preserved.
+                viewport.set_pending_approval(None);
+                self.pending_responder = None;
+                viewport.exit_command_palette();
+                viewport.clear_popup();
+                viewport.clear_completions();
+                let _ = cmd_tx.send(UiCmd::CancelTurn);
+                false
+            }
+            EditorAction::CycleMode => {
+                let next = next_approval_mode(viewport);
+                viewport.set_approval_mode(next);
+                let _ = cmd_tx.send(UiCmd::SetApprovalMode(next));
+                false
+            }
+            EditorAction::Shutdown | EditorAction::Eof => {
+                let _ = cmd_tx.send(UiCmd::Shutdown);
+                true
+            }
+            EditorAction::Redraw | EditorAction::Continue => false,
+        }
+    }
+
+    fn finalize_live(&mut self, viewport: &mut TuiViewport, interrupted: bool) {
+        if let Some(idx) = self.live_assistant.take() {
+            if interrupted {
+                let empty = viewport
+                    .transcript
+                    .get(idx)
+                    .map(|e| e.source.trim().is_empty())
+                    .unwrap_or(true);
+                if !empty {
+                    viewport.append_assistant_delta(idx, " (interrupted)");
+                }
+            }
+            viewport.finalize_assistant(idx);
+        }
+    }
+
+    /// Apply one update from the agent task. Returns `true` when the
+    /// loop should exit (`/quit` executed).
+    pub fn apply_update(&mut self, viewport: &mut TuiViewport, update: UiUpdate) -> bool {
+        match update {
+            UiUpdate::PromptStarted(prompt) => {
+                self.live_assistant = None;
+                self.streamed_any = false;
+                self.turn_completed = false;
+                let needle = prompt.trim();
+                let idx = viewport
+                    .transcript
+                    .iter()
+                    .position(|e| {
+                        matches!(e.kind, TranscriptKind::User)
+                            && e.queued
+                            && e.source.trim() == needle
+                    })
+                    .or_else(|| {
+                        viewport
+                            .transcript
+                            .iter()
+                            .position(|e| matches!(e.kind, TranscriptKind::User) && e.queued)
+                    });
+                if let Some(idx) = idx {
+                    viewport.mark_user_started(idx);
+                }
+                viewport.set_turn_running(true);
+                false
+            }
+            UiUpdate::Agent(event) => {
+                self.apply_agent_event(viewport, event);
+                false
+            }
+            UiUpdate::System(text) => {
+                viewport.push_entry(TranscriptKind::System, text);
+                false
+            }
+            UiUpdate::Error(text) => {
+                viewport.push_entry(TranscriptKind::Error, text);
+                false
+            }
+            UiUpdate::ClearTranscript => {
+                viewport.clear_transcript();
+                self.live_assistant = None;
+                false
+            }
+            UiUpdate::ApprovalModeChanged(mode) => {
+                viewport.set_approval_mode(mode);
+                false
+            }
+            UiUpdate::ApprovalRequest(req) => {
+                let display = match req.kind {
+                    ApprovalRequestKind::Approval => {
+                        if req.reason.is_empty() {
+                            format!("⚠ Approval required: {} [y/N]", req.preview)
+                        } else {
+                            format!(
+                                "⚠ Approval required: {} ({}) [y/N]",
+                                req.preview, req.reason
+                            )
                         }
                     }
-                    redraw(viewport);
+                    ApprovalRequestKind::Confirm => format!("⚠ {} [y/N]", req.preview),
+                };
+                viewport.push_entry(TranscriptKind::System, display);
+                // Dropping a previous responder resolves it deny.
+                self.pending_responder = Some(req.respond_to);
+                viewport.set_pending_approval(Some(PendingApproval {
+                    preview: req.preview,
+                    reason: req.reason,
+                }));
+                false
+            }
+            UiUpdate::ModelsUpdated(models) => {
+                viewport.set_completion_models(models);
+                false
+            }
+            UiUpdate::UpdateNotice(notice) => {
+                viewport.set_update_notice(notice);
+                false
+            }
+            UiUpdate::TurnFinished { should_exit } => {
+                self.finalize_live(viewport, !self.turn_completed);
+                self.streamed_any = false;
+                self.turn_completed = false;
+                if should_exit {
+                    viewport.set_turn_running(false);
+                } else if self.queued_count > 0 {
+                    // Next queued prompt auto-starts (PromptStarted follows).
+                    self.queued_count -= 1;
+                } else {
+                    viewport.set_pending_approval(None);
+                    self.pending_responder = None;
+                    viewport.set_turn_running(false);
                 }
-                EditorAction::Redraw => {
-                    redraw(viewport);
+                should_exit
+            }
+        }
+    }
+
+    fn apply_agent_event(&mut self, viewport: &mut TuiViewport, event: AgentEvent) {
+        match event {
+            AgentEvent::TurnStarted { .. } | AgentEvent::ToolStarted { .. } => {
+                // PromptStarted already marked the user entry; tool-call
+                // previews enter via AssistantResponse (ToolStarted's
+                // RunningTool phase arrives as PhaseChanged).
+            }
+            AgentEvent::PhaseChanged { phase, detail } => {
+                if matches!(phase, AgentPhase::Idle) {
+                    viewport.clear_busy_activity();
+                } else {
+                    viewport.set_turn_running(true);
+                    viewport.set_busy_activity(phase, detail);
                 }
-                EditorAction::Continue => {}
-                // Transitional until the unified loop replaces this reader:
-                // Ctrl+Enter previously submitted via the editor's Enter
-                // arm, so keep that behavior here.
-                EditorAction::Steer(line) => {
-                    let _ = write!(io::stdout(), "\r\n");
-                    let _ = io::stdout().flush();
-                    return Ok(Some(line));
+            }
+            AgentEvent::StepStarted { step } => {
+                viewport.push_entry(TranscriptKind::Step, format!("── Step {} ──", step));
+            }
+            AgentEvent::AssistantDelta { text } => {
+                let idx = match self.live_assistant {
+                    Some(idx) => idx,
+                    None => {
+                        let idx = viewport.begin_assistant();
+                        self.live_assistant = Some(idx);
+                        idx
+                    }
+                };
+                viewport.append_assistant_delta(idx, text);
+                self.streamed_any = true;
+            }
+            AgentEvent::AssistantResponse {
+                content,
+                tool_calls,
+            } => {
+                if tool_calls.is_empty() {
+                    if let Some(idx) = self.live_assistant.take() {
+                        viewport.finalize_assistant(idx);
+                        self.streamed_any = true;
+                    } else if !content.trim().is_empty() {
+                        viewport.push_entry(TranscriptKind::Assistant, content);
+                        self.streamed_any = true;
+                    }
+                } else {
+                    if let Some(idx) = self.live_assistant.take() {
+                        viewport.finalize_assistant(idx);
+                    } else if !content.trim().is_empty() {
+                        viewport.push_entry(TranscriptKind::Assistant, content);
+                    }
+                    for call in &tool_calls {
+                        viewport.push_entry(
+                            TranscriptKind::ToolCall,
+                            crate::cli::format_tool_call_preview(call),
+                        );
+                    }
                 }
-                // Unreachable in this reader (never busy / no pending
-                // approval); the unified loop handles these actions.
-                EditorAction::ApprovalAnswer(_) | EditorAction::CancelTurn => {
-                    redraw(viewport);
+            }
+            AgentEvent::ToolApprovalChecked {
+                tool_call,
+                reason,
+                approved,
+            } => {
+                let body = if approved {
+                    format!("Approved `{}` ({})", tool_call.name, reason)
+                } else {
+                    format!("✗ Denied `{}` ({})", tool_call.name, reason)
+                };
+                viewport.push_entry(TranscriptKind::ToolResult, body);
+            }
+            AgentEvent::ToolExecuted { tool_call, output } => {
+                let first = output.content.lines().next().unwrap_or("");
+                let total = output.content.lines().count();
+                let body = if output.is_error {
+                    format!("✗ {} failed: {}", tool_call.name, first)
+                } else if total > 1 {
+                    format!("{} → {} (+{} more lines)", tool_call.name, first, total - 1)
+                } else {
+                    format!("{} → {}", tool_call.name, first)
+                };
+                viewport.push_entry(TranscriptKind::ToolResult, body);
+            }
+            AgentEvent::ContextCompacted {
+                tokens_before,
+                tokens_after,
+            } => {
+                viewport.push_entry(
+                    TranscriptKind::System,
+                    format!(
+                        "⚡ Context compacted: ~{} tokens → ~{} tokens",
+                        tokens_before, tokens_after
+                    ),
+                );
+            }
+            AgentEvent::TurnCompleted {
+                final_response,
+                steps_taken,
+                total_usage,
+            } => {
+                self.turn_completed = true;
+                if let Some(idx) = self.live_assistant.take() {
+                    viewport.finalize_assistant(idx);
+                } else if !self.streamed_any && !final_response.trim().is_empty() {
+                    viewport.push_entry(TranscriptKind::Assistant, final_response);
                 }
-                EditorAction::Shutdown => {
-                    let _ = write!(io::stdout(), "\r\n");
-                    let _ = io::stdout().flush();
-                    return Ok(None);
+                viewport.push_entry(
+                    TranscriptKind::System,
+                    format!(
+                        "[Turn finished: {} step(s), {} in / {} out tokens]",
+                        steps_taken, total_usage.input_tokens, total_usage.output_tokens
+                    ),
+                );
+            }
+            AgentEvent::CostLimitExceeded {
+                current_cost_usd,
+                max_cost_usd,
+            } => {
+                viewport.push_entry(
+                    TranscriptKind::Error,
+                    format!(
+                        "⚠ Cost limit reached: ${:.4} / ${:.4}",
+                        current_cost_usd, max_cost_usd
+                    ),
+                );
+            }
+            AgentEvent::VerificationGatesCompleted {
+                results,
+                all_passed,
+            } => {
+                if all_passed {
+                    viewport.push_entry(
+                        TranscriptKind::System,
+                        format!("✓ All {} verification gate(s) passed", results.len()),
+                    );
+                } else {
+                    let failed = results.iter().filter(|g| !g.passed).count();
+                    viewport.push_entry(
+                        TranscriptKind::Error,
+                        format!(
+                            "✗ {} of {} verification gate(s) failed",
+                            failed,
+                            results.len()
+                        ),
+                    );
                 }
-            },
-            _ => {}
+            }
+            AgentEvent::SteerApplied { .. } => {
+                // The steer entry was pushed when the user steered.
+            }
+            AgentEvent::SteerDiscarded { count } => {
+                viewport.push_entry(
+                    TranscriptKind::Steer,
+                    format!("{} steering message(s) discarded", count),
+                );
+            }
+        }
+    }
+}
+
+/// Build → Plan → Chat → Build (restores the remembered build mode).
+fn next_approval_mode(viewport: &TuiViewport) -> ApprovalMode {
+    match viewport.approval_mode {
+        ApprovalMode::AutoApprove
+        | ApprovalMode::SmartSandbox
+        | ApprovalMode::ApproveMutations
+        | ApprovalMode::ApproveAll => ApprovalMode::Plan,
+        ApprovalMode::Plan => ApprovalMode::ChatOnly,
+        ApprovalMode::ChatOnly => viewport.build_approval_mode,
+    }
+}
+
+/// Unified poll loop (spec §1): owns raw mode + kitty enhancement for the
+/// whole session; polls keys every 50ms, drains agent updates, ticks the
+/// busy spinner, and redraws on change. Returns when the session ends
+/// (`/quit` executed, EOF/Shutdown, or the agent channel closes); the
+/// guards drop here, popping enhancement on every exit path.
+pub fn run_tui_loop(
+    viewport: &mut TuiViewport,
+    cmd_tx: tokio::sync::mpsc::UnboundedSender<UiCmd>,
+    mut update_rx: tokio::sync::mpsc::UnboundedReceiver<UiUpdate>,
+) -> io::Result<()> {
+    let _raw_guard = RawModeGuard::enter()?;
+    let _enhancement_guard = KeyboardEnhancementGuard::enter();
+    viewport.sync_to_editor();
+    let mut state = UiLoopState::new();
+    draw_viewport(viewport);
+
+    loop {
+        // Drain pending updates before blocking on keys.
+        let mut dirty = false;
+        loop {
+            match update_rx.try_recv() {
+                Ok(update) => {
+                    dirty = true;
+                    if state.apply_update(viewport, update) {
+                        return Ok(());
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        if dirty {
+            viewport.tick_activity();
+            draw_viewport(viewport);
+        }
+
+        if event::poll(Duration::from_millis(50))? {
+            match event::read()? {
+                Event::Resize(cols, rows) => {
+                    viewport.on_resize(cols, rows);
+                    draw_viewport(viewport);
+                }
+                Event::Key(key) => {
+                    let action = viewport.handle_key_event(key);
+                    let exit = state.handle_action(viewport, action, &cmd_tx);
+                    draw_viewport(viewport);
+                    if exit {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        } else if viewport.busy {
+            viewport.tick_activity();
+            draw_viewport(viewport);
         }
     }
 }
@@ -2596,6 +3005,209 @@ mod tests {
         // Ctrl+D on empty buffer returns Eof
         let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
         assert!(matches!(action, EditorAction::Eof));
+    }
+
+    fn loop_test_viewport() -> TuiViewport {
+        TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 })
+    }
+
+    #[test]
+    fn test_set_turn_running_syncs_busy_activity() {
+        let mut vp = loop_test_viewport();
+        vp.set_turn_running(true);
+        assert!(vp.busy);
+        assert!(vp.busy_activity.is_some(), "busy_activity must track busy");
+        vp.set_turn_running(false);
+        assert!(!vp.busy);
+        assert!(vp.busy_activity.is_none(), "idle clears busy_activity");
+    }
+
+    #[test]
+    fn test_ui_loop_idle_steer_becomes_prompt() {
+        let mut vp = loop_test_viewport();
+        let mut state = UiLoopState::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        let exit = state.handle_action(&mut vp, EditorAction::Steer("focus".into()), &tx);
+        assert!(!exit);
+        assert!(matches!(rx.try_recv(), Ok(UiCmd::Prompt(s)) if s == "focus"));
+        assert!(vp.busy && vp.busy_activity.is_some());
+        let entry = vp.transcript.last().expect("user entry pushed");
+        assert!(matches!(entry.kind, TranscriptKind::User));
+        assert!(entry.queued, "idle steer-as-prompt starts queued");
+        assert_eq!(entry.source, "focus");
+    }
+
+    #[test]
+    fn test_ui_loop_busy_steer_sends_steer() {
+        let mut vp = loop_test_viewport();
+        vp.set_turn_running(true);
+        let mut state = UiLoopState::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        state.handle_action(&mut vp, EditorAction::Steer("more tests".into()), &tx);
+        assert!(matches!(rx.try_recv(), Ok(UiCmd::Steer(s)) if s == "more tests"));
+        let entry = vp.transcript.last().expect("steer entry pushed");
+        assert!(matches!(entry.kind, TranscriptKind::Steer));
+        assert_eq!(entry.source, "more tests");
+    }
+
+    #[test]
+    fn test_ui_loop_submit_queues_when_busy() {
+        let mut vp = loop_test_viewport();
+        vp.set_turn_running(true);
+        let mut state = UiLoopState::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        state.handle_action(&mut vp, EditorAction::Submit("second".into()), &tx);
+        assert!(matches!(rx.try_recv(), Ok(UiCmd::Prompt(s)) if s == "second"));
+        assert_eq!(state.queued_count(), 1);
+        let entry = vp.transcript.last().expect("queued user entry");
+        assert!(matches!(entry.kind, TranscriptKind::User) && entry.queued);
+    }
+
+    #[test]
+    fn test_ui_loop_turn_finished_drains_queue_then_idles() {
+        let mut vp = loop_test_viewport();
+        let mut state = UiLoopState::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        state.handle_action(&mut vp, EditorAction::Submit("one".into()), &tx);
+        state.handle_action(&mut vp, EditorAction::Submit("two".into()), &tx);
+        assert_eq!(state.queued_count(), 1);
+        let exit = state.apply_update(&mut vp, UiUpdate::TurnFinished { should_exit: false });
+        assert!(!exit);
+        assert!(vp.busy, "queued prompt auto-starts: still busy");
+        assert_eq!(state.queued_count(), 0);
+        state.apply_update(&mut vp, UiUpdate::TurnFinished { should_exit: false });
+        assert!(
+            !vp.busy && vp.busy_activity.is_none(),
+            "queue drained => idle, both cleared"
+        );
+    }
+
+    #[test]
+    fn test_ui_loop_prompt_started_marks_user_started() {
+        let mut vp = loop_test_viewport();
+        let mut state = UiLoopState::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        state.handle_action(&mut vp, EditorAction::Submit("hi".into()), &tx);
+        assert!(vp.transcript[0].queued);
+        state.apply_update(&mut vp, UiUpdate::PromptStarted("hi".to_string()));
+        assert!(!vp.transcript[0].queued, "started prompt flips queued flag");
+    }
+
+    #[test]
+    fn test_ui_loop_cancel_clears_pending_and_resets_panels() {
+        let mut vp = loop_test_viewport();
+        vp.set_turn_running(true);
+        vp.editor.set_buffer("draft text");
+        vp.sync_from_editor();
+        vp.set_pending_approval(Some(PendingApproval {
+            preview: "bash ls".to_string(),
+            reason: "needs approval".to_string(),
+        }));
+        vp.set_popup_items(vec!["item".to_string()]);
+        vp.enter_command_palette("");
+        let mut state = UiLoopState::new();
+        let (rtx, mut rrx) = tokio::sync::oneshot::channel::<bool>();
+        state.pending_responder = Some(rtx);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+
+        state.handle_action(&mut vp, EditorAction::CancelTurn, &tx);
+
+        assert!(matches!(rx.try_recv(), Ok(UiCmd::CancelTurn)));
+        assert!(
+            vp.pending_approval.is_none(),
+            "pending approval cleared on cancel"
+        );
+        assert!(
+            state.pending_responder.is_none(),
+            "responder dropped (deny)"
+        );
+        assert!(
+            rrx.try_recv().is_err(),
+            "dropped responder resolves Err/deny"
+        );
+        assert!(!vp.command_palette_mode, "palette reset after busy Ctrl-C");
+        assert!(vp.popup_items.is_empty(), "popup reset after busy Ctrl-C");
+        assert_eq!(
+            vp.editor.buffer(),
+            "draft text",
+            "draft preserved on cancel"
+        );
+    }
+
+    #[test]
+    fn test_ui_loop_approval_answer_responds() {
+        let mut vp = loop_test_viewport();
+        vp.set_pending_approval(Some(PendingApproval {
+            preview: "bash ls".to_string(),
+            reason: "needs approval".to_string(),
+        }));
+        let mut state = UiLoopState::new();
+        let (rtx, mut rrx) = tokio::sync::oneshot::channel::<bool>();
+        state.pending_responder = Some(rtx);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        state.handle_action(&mut vp, EditorAction::ApprovalAnswer(true), &tx);
+        assert!(vp.pending_approval.is_none());
+        assert!(matches!(rrx.try_recv(), Ok(true)));
+    }
+
+    #[test]
+    fn test_ui_loop_apply_agent_events_builds_entries() {
+        let mut vp = loop_test_viewport();
+        let mut state = UiLoopState::new();
+        state.apply_update(
+            &mut vp,
+            UiUpdate::Agent(AgentEvent::StepStarted { step: 1 }),
+        );
+        state.apply_update(
+            &mut vp,
+            UiUpdate::Agent(AgentEvent::AssistantDelta {
+                text: "hel".to_string(),
+            }),
+        );
+        state.apply_update(
+            &mut vp,
+            UiUpdate::Agent(AgentEvent::AssistantDelta {
+                text: "lo".to_string(),
+            }),
+        );
+        state.apply_update(
+            &mut vp,
+            UiUpdate::Agent(AgentEvent::AssistantResponse {
+                content: "hello".to_string(),
+                tool_calls: Vec::new(),
+            }),
+        );
+        state.apply_update(
+            &mut vp,
+            UiUpdate::Agent(AgentEvent::ToolExecuted {
+                tool_call: hyperinfer_core::ToolCall {
+                    id: "1".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
+                },
+                output: crate::tool::ToolOutput {
+                    content: "file body".to_string(),
+                    is_error: false,
+                },
+            }),
+        );
+        assert!(vp
+            .transcript
+            .iter()
+            .any(|e| matches!(e.kind, TranscriptKind::Step) && e.source.contains("Step 1")));
+        let assistant = vp
+            .transcript
+            .iter()
+            .find(|e| matches!(e.kind, TranscriptKind::Assistant))
+            .expect("assistant entry");
+        assert_eq!(assistant.source, "hello");
+        assert!(
+            assistant.rendered.is_some(),
+            "final response finalizes entry"
+        );
+        assert!(vp.transcript.iter().any(
+            |e| matches!(e.kind, TranscriptKind::ToolResult) && e.source.contains("read_file")
+        ));
     }
 
     #[test]
