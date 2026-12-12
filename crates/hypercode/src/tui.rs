@@ -10,6 +10,10 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 
 use crate::commands::filter_commands;
 
+pub use crate::tui_banner::{
+    animation_enabled, banner_height, play_startup_animation, render_banner_for_size,
+    render_banner_frame,
+};
 pub use crate::tui_markdown::{format_latex_for_terminal, render_markdown_for_terminal};
 
 /// Terminal dimensions.
@@ -133,27 +137,16 @@ impl Drop for MouseCaptureGuard {
 }
 
 /// Render a responsive Unicode box banner sized to the terminal width.
+///
+/// Delegates to the animated banner module's final frame for consistent
+/// sizing and theming.
 pub fn render_banner(title: &str, width: u16) -> String {
-    let w = width.clamp(24, 120);
-    let inner = w - 2;
-
-    let title_chars: Vec<char> = title.chars().collect();
-    let display_title = if title_chars.len() > inner as usize {
-        let truncated: String = title_chars[..inner as usize - 1].iter().collect();
-        format!("{}…", truncated)
-    } else {
-        title.to_string()
-    };
-
-    let display_title = format!("{:<width$}", display_title, width = inner as usize);
-    let top = format!("╭{}╮", "─".repeat(inner as usize));
-    let middle = format!("│{}│", display_title);
-    let bottom = format!("╰{}╯", "─".repeat(inner as usize));
-
-    // Default theme follows the HyperCode logo (purple + yellow).
-    format!(
-        "\x1b[1;35m{}\x1b[0m\n\x1b[1;35m{}\x1b[0m\n\x1b[1;35m{}\x1b[0m",
-        top, middle, bottom
+    render_banner_for_size(
+        title,
+        TerminalSize {
+            cols: width,
+            rows: 24,
+        },
     )
 }
 
@@ -917,6 +910,8 @@ pub struct TuiViewport {
     /// Pending interactive approval request, if any; while set, approval
     /// keys take precedence over the draft editor (spec §5).
     pub pending_approval: Option<PendingApproval>,
+    /// Current banner animation frame (0..=FINAL_BANNER_FRAME).
+    pub banner_anim_frame: usize,
 }
 
 impl TuiViewport {
@@ -953,7 +948,13 @@ impl TuiViewport {
             busy: false,
             queued_count: 0,
             pending_approval: None,
+            banner_anim_frame: crate::tui_banner::FINAL_BANNER_FRAME,
         }
+    }
+
+    /// Start the banner animation from frame 0.
+    pub fn start_banner_animation(&mut self) {
+        self.banner_anim_frame = 0;
     }
 
     /// Set whether a turn is currently running.
@@ -1236,8 +1237,9 @@ impl TuiViewport {
         if self.scroll_offset == 0 || self.transcript.is_empty() {
             return false;
         }
-        let available = (self.size.rows as usize)
-            .saturating_sub(3 + 2 + self.prompt_lines().len() + status_len + self.panel_height());
+        let available = (self.size.rows as usize).saturating_sub(
+            self.banner_height() + 2 + self.prompt_lines().len() + status_len + self.panel_height(),
+        );
         self.wrapped_transcript().len() > available
     }
 
@@ -1313,10 +1315,19 @@ impl TuiViewport {
         2 + count + 1
     }
 
+    /// Height of the banner for this viewport's terminal size.
+    pub fn banner_height(&self) -> usize {
+        banner_height(self.size)
+    }
+
     fn available_transcript_rows(&self) -> usize {
-        // 3 banner rows + 2 zone separators (history|input, input|status).
+        // banner rows + 2 zone separators (history|input, input|status).
         (self.size.rows as usize).saturating_sub(
-            3 + 2 + self.prompt_lines().len() + self.status_lines().len() + self.panel_height(),
+            self.banner_height()
+                + 2
+                + self.prompt_lines().len()
+                + self.status_lines().len()
+                + self.panel_height(),
         )
     }
 
@@ -1517,7 +1528,7 @@ impl TuiViewport {
         let available = self.available_transcript_rows();
         let total = self.wrapped_transcript().len();
         let visible_transcript_count = total.min(available);
-        let base_row = 3 + 1 + visible_transcript_count;
+        let base_row = self.banner_height() + 1 + visible_transcript_count;
         let (prompt_row, prompt_col) = self.cursor_row_col();
         let row =
             (base_row + prompt_row as usize).min(self.size.rows.saturating_sub(1) as usize) as u16;
@@ -1845,7 +1856,11 @@ impl TuiViewport {
     pub fn render_frame(&self) -> String {
         let mut out = String::new();
 
-        out.push_str(&render_banner(&self.title, self.size.cols));
+        out.push_str(&render_banner_frame(
+            &self.title,
+            self.size,
+            self.banner_anim_frame,
+        ));
         out.push('\n');
 
         let available_rows = self.available_transcript_rows();
@@ -2386,13 +2401,23 @@ pub fn run_tui_loop(
             draw_viewport(viewport);
         }
 
-        if event::poll(Duration::from_millis(50))? {
+        let animating = viewport.banner_anim_frame < crate::tui_banner::FINAL_BANNER_FRAME;
+        let poll_dur = if animating {
+            crate::tui_banner::BANNER_FRAME_DURATION
+        } else {
+            Duration::from_millis(50)
+        };
+
+        if event::poll(poll_dur)? {
             match event::read()? {
                 Event::Resize(cols, rows) => {
                     viewport.on_resize(cols, rows);
                     draw_viewport(viewport);
                 }
                 Event::Key(key) => {
+                    if animating {
+                        viewport.banner_anim_frame = crate::tui_banner::FINAL_BANNER_FRAME;
+                    }
                     let action = viewport.handle_key_event(key);
                     let exit = state.handle_action(viewport, action, &cmd_tx);
                     draw_viewport(viewport);
@@ -2405,8 +2430,13 @@ pub fn run_tui_loop(
                 }
                 _ => {}
             }
-        } else if viewport.busy {
-            viewport.tick_activity();
+        } else if animating || viewport.busy {
+            if animating {
+                viewport.banner_anim_frame += 1;
+            }
+            if viewport.busy {
+                viewport.tick_activity();
+            }
             draw_viewport(viewport);
         }
     }
@@ -2579,12 +2609,18 @@ mod tests {
     #[test]
     fn test_render_banner_adapts_to_widths() {
         for width in [24, 40, 80, 120] {
+            let size = TerminalSize {
+                cols: width,
+                rows: 24,
+            };
             let banner = render_banner("Test Title", width);
             let lines: Vec<&str> = banner.lines().collect();
+            let expected_height = banner_height(size);
             assert_eq!(
                 lines.len(),
-                3,
-                "banner should have 3 lines at width {}",
+                expected_height,
+                "banner should have {} lines at width {}",
+                expected_height,
                 width
             );
 
@@ -2726,16 +2762,16 @@ mod tests {
     #[test]
     fn test_banner_uses_logo_theme() {
         // Default theme follows the HyperCode logo: purple + yellow.
+        // The animated banner uses 256-color RGB codes.
         let banner = render_banner("HyperCode", 80);
         assert!(
-            banner.contains("\x1b[1;35m"),
-            "banner must be purple (logo theme): {:?}",
-            banner
+            banner.contains("\x1b[38;2;107;54;176m"),
+            "banner must use purple border (logo theme)"
         );
+        // Yellow (248;208;44) appears in various combinations (fg, bg, with reset)
         assert!(
-            !banner.contains("\x1b[1;36m"),
-            "banner must not stay cyan: {:?}",
-            banner
+            banner.contains("248;208;44"),
+            "banner must use yellow accents (logo theme)"
         );
     }
 

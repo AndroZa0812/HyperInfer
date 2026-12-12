@@ -2087,28 +2087,6 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
 
     // Interactive REPL mode
     let term_size = crate::tui::current_terminal_size();
-    let banner = crate::tui::render_banner(
-        "HyperCode — Provider-Agnostic Coding Agent Harness",
-        term_size.cols,
-    );
-    println!("{}", banner);
-    println!("  Model:        \x1b[1m{}\x1b[0m", model);
-    println!(
-        "  Workspace:    \x1b[1m{}\x1b[0m",
-        ws_context.workspace_root.display()
-    );
-    println!("  Sandbox:      \x1b[1m{}\x1b[0m", sandbox_label);
-    println!("  Approval:     \x1b[1m{:?}\x1b[0m", opts.approval_mode);
-    if !ws_context.instruction_files.is_empty() {
-        let names: Vec<&str> = ws_context
-            .instruction_files
-            .iter()
-            .map(|(n, _)| n.as_str())
-            .collect();
-        println!("  Instructions: \x1b[32m{}\x1b[0m", names.join(", "));
-    }
-    println!("  Type \x1b[1m/help\x1b[0m for commands or \x1b[1m/quit\x1b[0m to exit.\n");
-
     let interactive = crate::tui::is_interactive_tty();
 
     if interactive {
@@ -2117,6 +2095,9 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             "HyperCode — Provider-Agnostic Coding Agent Harness",
             term_size,
         );
+        if crate::tui::animation_enabled(&|k| std::env::var(k).ok(), true) {
+            viewport.start_banner_animation();
+        }
         viewport.set_approval_mode(agent.approval_mode());
         viewport.status_bar = format!(
             "Model: {} | Workspace: {} | Sandbox: {}",
@@ -2173,7 +2154,29 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         // sees the channel close, cancels any current token, and exits.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), agent_handle).await;
     } else {
-        // Non-TTY (piped): use simple read_line
+        // Non-TTY (piped): print banner and startup info, then use simple read_line
+        let banner = crate::tui::render_banner(
+            "HyperCode — Provider-Agnostic Coding Agent Harness",
+            term_size.cols,
+        );
+        println!("{}", banner);
+        println!("  Model:        \x1b[1m{}\x1b[0m", model);
+        println!(
+            "  Workspace:    \x1b[1m{}\x1b[0m",
+            ws_context.workspace_root.display()
+        );
+        println!("  Sandbox:      \x1b[1m{}\x1b[0m", sandbox_label);
+        println!("  Approval:     \x1b[1m{:?}\x1b[0m", opts.approval_mode);
+        if !ws_context.instruction_files.is_empty() {
+            let names: Vec<&str> = ws_context
+                .instruction_files
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect();
+            println!("  Instructions: \x1b[32m{}\x1b[0m", names.join(", "));
+        }
+        println!("  Type \x1b[1m/help\x1b[0m for commands or \x1b[1m/quit\x1b[0m to exit.\n");
+
         let stdin = io::stdin();
         loop {
             print!("\x1b[1;32mhypercode>\x1b[0m ");
