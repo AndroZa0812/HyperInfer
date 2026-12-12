@@ -1145,8 +1145,19 @@ pub async fn run_login_command(store: &ConfigStore, cmd: &LoginCommand) -> Resul
     Ok(out)
 }
 
-/// Execute the self-update subcommand and return the output string.
+/// Execute the self-update subcommand and return the output string
+/// (stdin confirmation; non-TUI behavior).
 pub async fn run_update_command(cmd: &UpdateCommand) -> Result<String, String> {
+    run_update_command_with_output(cmd, None).await
+}
+
+/// Like `run_update_command`, but when `ui_tx` is present (unified TUI
+/// loop) the `[y/N]` confirmation and progress steps go over the UI
+/// channel instead of stdin/stderr (spec §5).
+pub async fn run_update_command_with_output(
+    cmd: &UpdateCommand,
+    ui_tx: Option<&tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>>,
+) -> Result<String, String> {
     let opts = crate::updater::UpdateOptions {
         check_only: cmd.check,
         version: cmd.version.clone(),
@@ -1176,9 +1187,20 @@ pub async fn run_update_command(cmd: &UpdateCommand) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
 
     // Confirmation gate: `--yes` skips; non-interactive without `--yes`
-    // refuses rather than silently replacing the binary.
+    // refuses rather than silently replacing the binary. In TUI mode the
+    // same question goes through the approval bridge (confirm kind).
     if !cmd.yes {
-        if !crate::tui::is_interactive_tty() {
+        if let Some(tx) = ui_tx {
+            let prompt = format!(
+                "Update hypercode {} → {} ({})? Proceed?",
+                crate::updater::current_version(),
+                resolved.version,
+                resolved.target
+            );
+            if !confirm_via_channel(tx, prompt).await {
+                return Ok("Update cancelled.".to_string());
+            }
+        } else if !crate::tui::is_interactive_tty() {
             return Err(format!(
                 "hypercode update: refusing to update non-interactively without --yes (would install {}). Re-run with --yes.",
                 resolved.version
@@ -1205,7 +1227,11 @@ pub async fn run_update_command(cmd: &UpdateCommand) -> Result<String, String> {
 
     let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let out = crate::updater::perform_update(&opts, &current_exe, &mut |step| {
-        eprintln!("\x1b[90m{}\x1b[0m", step);
+        if let Some(tx) = ui_tx {
+            let _ = tx.send(crate::tui::UiUpdate::System(step.to_string()));
+        } else {
+            eprintln!("\x1b[90m{}\x1b[0m", step);
+        }
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -1265,15 +1291,140 @@ pub async fn build_client_and_model(
     build_client_from_effective(&eff).await
 }
 
+/// Output routing for `process_repl_input`: `Terminal` preserves the
+/// historic println behavior (plus optional viewport pushes for the
+/// pre-unified-loop TUI caller); `Channel` sends `UiUpdate`s to the UI
+/// loop and never prints. The agent's own events already ride the
+/// channel sink in `Channel` mode, so command/turn-final text that the
+/// terminal path prints is either a `UiUpdate` here or carried by the
+/// forwarded `AgentEvent`s.
+#[allow(dead_code)] // Channel variant is constructed by the agent task (next step).
+enum ReplOutput<'a> {
+    Terminal {
+        sink: &'a TerminalEventSink,
+        viewport: Option<&'a mut crate::tui::TuiViewport>,
+    },
+    Channel {
+        tx: &'a tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>,
+        sink: &'a ChannelEventSink,
+        cancel_slot: &'a Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    },
+}
+
+impl ReplOutput<'_> {
+    fn channel_tx(&self) -> Option<&tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>> {
+        match self {
+            ReplOutput::Channel { tx, .. } => Some(tx),
+            ReplOutput::Terminal { .. } => None,
+        }
+    }
+
+    fn system(&mut self, msg: &str) {
+        match self {
+            ReplOutput::Terminal { viewport, .. } => {
+                println!("{}", msg);
+                if let Some(vp) = viewport.as_deref_mut() {
+                    vp.push_transcript(msg.to_string());
+                }
+            }
+            ReplOutput::Channel { tx, .. } => {
+                let _ = tx.send(crate::tui::UiUpdate::System(msg.to_string()));
+            }
+        }
+    }
+
+    fn error(&mut self, msg: &str) {
+        match self {
+            ReplOutput::Terminal { viewport, .. } => {
+                eprintln!("\x1b[31m{}\x1b[0m", msg);
+                if let Some(vp) = viewport.as_deref_mut() {
+                    vp.push_transcript(msg.to_string());
+                }
+            }
+            ReplOutput::Channel { tx, .. } => {
+                let _ = tx.send(crate::tui::UiUpdate::Error(msg.to_string()));
+            }
+        }
+    }
+
+    /// `/reset`/`/clear`: clear history, then show `msg`.
+    fn reset_transcript(&mut self, msg: &str) {
+        match self {
+            ReplOutput::Terminal { viewport, .. } => {
+                println!("{}", msg);
+                if let Some(vp) = viewport.as_deref_mut() {
+                    vp.clear_transcript();
+                    vp.push_transcript(msg.to_string());
+                }
+            }
+            ReplOutput::Channel { tx, .. } => {
+                let _ = tx.send(crate::tui::UiUpdate::ClearTranscript);
+                let _ = tx.send(crate::tui::UiUpdate::System(msg.to_string()));
+            }
+        }
+    }
+
+    fn assistant_outcome(&mut self, final_response: &str) {
+        match self {
+            ReplOutput::Terminal { sink, viewport, .. } => {
+                if !sink.take_streamed() && !final_response.trim().is_empty() {
+                    println!("\n\x1b[1;36mAssistant:\x1b[0m\n{}\n", final_response);
+                }
+                if !final_response.trim().is_empty() {
+                    if let Some(vp) = viewport.as_deref_mut() {
+                        vp.push_transcript(format!("Assistant:\n{}", final_response));
+                    }
+                }
+            }
+            ReplOutput::Channel { sink, .. } => {
+                // Events (AssistantResponse/TurnCompleted) already carry
+                // the final text; just reset the streamed flag.
+                sink.take_streamed();
+            }
+        }
+    }
+
+    fn turn_cancelled(&mut self) {
+        match self {
+            ReplOutput::Terminal { sink, viewport, .. } => {
+                sink.take_streamed();
+                println!("\n[Turn canceled]\n");
+                if let Some(vp) = viewport.as_deref_mut() {
+                    vp.push_transcript("[Turn canceled]");
+                }
+            }
+            ReplOutput::Channel { tx, sink, .. } => {
+                sink.take_streamed();
+                let _ = tx.send(crate::tui::UiUpdate::System("[Turn canceled]".to_string()));
+            }
+        }
+    }
+
+    fn turn_error(&mut self, e: &AgentError) {
+        match self {
+            ReplOutput::Terminal { sink, viewport, .. } => {
+                sink.take_streamed();
+                eprintln!("\n\x1b[31;1mError:\x1b[0m {}\n", e);
+                if let Some(vp) = viewport.as_deref_mut() {
+                    vp.push_transcript(format!("Error: {}", e));
+                }
+            }
+            ReplOutput::Channel { tx, sink, .. } => {
+                sink.take_streamed();
+                let _ = tx.send(crate::tui::UiUpdate::Error(format!("Error: {}", e)));
+            }
+        }
+    }
+}
+
 /// Process a single REPL input line (slash commands or agent turn).
 /// Returns `false` when the user requests to exit (`/quit`).
 #[allow(clippy::too_many_arguments)]
 async fn process_repl_input(
     agent: &mut Agent,
-    event_sink: &TerminalEventSink,
+    output: &mut ReplOutput<'_>,
     sandbox_label: &str,
     trimmed: &str,
-    viewport: Option<&mut crate::tui::TuiViewport>,
     eff: &crate::config::EffectiveRuntimeConfig,
     model_cache: &crate::models::ModelDiscoveryCache,
     last_discovered: &mut Vec<crate::models::DiscoveredModelInfo>,
@@ -1343,10 +1494,7 @@ async fn process_repl_input(
                                 n,
                                 last_discovered.len()
                             );
-                            eprintln!("\x1b[31m{}\x1b[0m", err);
-                            if let Some(vp) = viewport {
-                                vp.push_transcript(err);
-                            }
+                            output.error(&err);
                             return true;
                         }
                     }
@@ -1385,10 +1533,7 @@ async fn process_repl_input(
                             "Unknown /model role '{}'. Use /model [editor|compaction] <name>.",
                             other
                         );
-                        eprintln!("\x1b[31m{}\x1b[0m", err);
-                        if let Some(vp) = viewport {
-                            vp.push_transcript(err);
-                        }
+                        output.error(&err);
                         return true;
                     }
                     (None, Some(_), Some(_)) => {
@@ -1396,25 +1541,15 @@ async fn process_repl_input(
                         let err =
                             "Invalid /model syntax. Use /model [name|N] or /model [role] <name>."
                                 .to_string();
-                        eprintln!("\x1b[31m{}\x1b[0m", err);
-                        if let Some(vp) = viewport {
-                            vp.push_transcript(err);
-                        }
+                        output.error(&err);
                         return true;
                     }
                 };
-                println!("{}", msg);
-                if let Some(vp) = viewport {
-                    vp.push_transcript(msg);
-                }
+                output.system(&msg);
             }
             Ok(cmd @ (ReplCommand::Reset | ReplCommand::Clear)) => {
                 let (msg, _) = execute_repl_command(agent, cmd, sandbox_label).await;
-                println!("{}", msg);
-                if let Some(vp) = viewport {
-                    vp.clear_transcript();
-                    vp.push_transcript(msg);
-                }
+                output.reset_transcript(&msg);
             }
             Ok(ReplCommand::Update {
                 check,
@@ -1428,76 +1563,73 @@ async fn process_repl_input(
                     version,
                     yes,
                 };
-                let msg = match crate::cli::run_update_command(&cmd).await {
-                    Ok(out) => out,
-                    Err(err) => format!("\x1b[31m{}\x1b[0m", err),
-                };
-                println!("{}", msg);
-                if let Some(vp) = viewport {
-                    vp.push_transcript(msg);
-                }
+                let msg =
+                    match crate::cli::run_update_command_with_output(&cmd, output.channel_tx())
+                        .await
+                    {
+                        Ok(out) => out,
+                        // Terminal mode keeps the historic red-wrapped error
+                        // text; channel mode sends the plain message.
+                        Err(err) => {
+                            if output.channel_tx().is_some() {
+                                err
+                            } else {
+                                format!("\x1b[31m{}\x1b[0m", err)
+                            }
+                        }
+                    };
+                output.system(&msg);
             }
             Ok(cmd) => {
                 let (msg, should_exit) = execute_repl_command(agent, cmd, sandbox_label).await;
                 if should_exit {
                     return false;
                 }
-                println!("{}", msg);
-                if let Some(vp) = viewport {
-                    vp.push_transcript(msg);
-                }
+                output.system(&msg);
             }
             Err(msg) => {
-                eprintln!("\x1b[31m{}\x1b[0m", msg);
-                if let Some(vp) = viewport {
-                    vp.push_transcript(msg);
-                }
+                output.error(&msg);
             }
         }
         return true;
     }
 
-    let cancel = CancellationToken::new();
-    let ctrl_c_handle = tokio::spawn({
-        let cancel_inner = cancel.clone();
-        async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                cancel_inner.cancel();
-            }
+    // Channel (TUI) mode: publish the token in the shared slot so the
+    // agent task can cancel it on UiCmd::CancelTurn, and skip the SIGINT
+    // handler (raw mode delivers Ctrl-C as a key). Terminal mode keeps
+    // the historic ctrl_c handler.
+    let (cancel, ctrl_c_handle) = match output {
+        ReplOutput::Channel { cancel_slot, .. } => {
+            let token = CancellationToken::new();
+            *cancel_slot.lock().unwrap() = Some(token.clone());
+            (token, None)
         }
-    });
+        ReplOutput::Terminal { .. } => {
+            let token = CancellationToken::new();
+            let handle = tokio::spawn({
+                let cancel_inner = token.clone();
+                async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        cancel_inner.cancel();
+                    }
+                }
+            });
+            (token, Some(handle))
+        }
+    };
 
     let turn_res = agent.run_turn_with_cancel(trimmed, cancel).await;
-    ctrl_c_handle.abort();
+    if let Some(handle) = ctrl_c_handle {
+        handle.abort();
+    }
+    if let ReplOutput::Channel { cancel_slot, .. } = output {
+        *cancel_slot.lock().unwrap() = None;
+    }
 
     match turn_res {
-        Ok(outcome) => {
-            if !event_sink.take_streamed() && !outcome.final_response.trim().is_empty() {
-                println!(
-                    "\n\x1b[1;36mAssistant:\x1b[0m\n{}\n",
-                    outcome.final_response
-                );
-            }
-            if !outcome.final_response.trim().is_empty() {
-                if let Some(vp) = viewport {
-                    vp.push_transcript(format!("Assistant:\n{}", outcome.final_response));
-                }
-            }
-        }
-        Err(AgentError::Cancelled) => {
-            event_sink.take_streamed();
-            println!("\n[Turn canceled]\n");
-            if let Some(vp) = viewport {
-                vp.push_transcript("[Turn canceled]");
-            }
-        }
-        Err(e) => {
-            event_sink.take_streamed();
-            eprintln!("\n\x1b[31;1mError:\x1b[0m {}\n", e);
-            if let Some(vp) = viewport {
-                vp.push_transcript(format!("Error: {}", e));
-            }
-        }
+        Ok(outcome) => output.assistant_outcome(&outcome.final_response),
+        Err(AgentError::Cancelled) => output.turn_cancelled(),
+        Err(e) => output.turn_error(&e),
     }
     true
 }
@@ -1861,18 +1993,26 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
                         continue;
                     }
                     viewport.push_transcript(format!("> {}", trimmed));
-                    if !process_repl_input(
-                        &mut agent,
-                        &event_sink,
-                        &sandbox_label,
-                        trimmed,
-                        Some(&mut viewport),
-                        &eff,
-                        &model_cache,
-                        &mut last_discovered,
-                    )
-                    .await
-                    {
+                    // Interim (replaced by the unified loop in the next
+                    // step): route through ReplOutput::Terminal with the
+                    // live viewport, preserving pre-existing behavior.
+                    let cont = {
+                        let mut output = ReplOutput::Terminal {
+                            sink: &event_sink,
+                            viewport: Some(&mut viewport),
+                        };
+                        process_repl_input(
+                            &mut agent,
+                            &mut output,
+                            &sandbox_label,
+                            trimmed,
+                            &eff,
+                            &model_cache,
+                            &mut last_discovered,
+                        )
+                        .await
+                    };
+                    if !cont {
                         break;
                     }
                     // Update completion models after discovery
@@ -1917,12 +2057,15 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             if trimmed.is_empty() {
                 continue;
             }
+            let mut output = ReplOutput::Terminal {
+                sink: &event_sink,
+                viewport: None,
+            };
             if !process_repl_input(
                 &mut agent,
-                &event_sink,
+                &mut output,
                 &sandbox_label,
                 trimmed,
-                None,
                 &eff,
                 &model_cache,
                 &mut last_discovered,
@@ -2302,5 +2445,41 @@ mod tests {
         let (tx3, rx3) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
         drop(rx3);
         assert!(!confirm_via_channel(&tx3, "Proceed?".to_string()).await);
+    }
+
+    #[test]
+    fn test_repl_output_channel_routes_updates() {
+        use crate::tui::UiUpdate;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        let sink = ChannelEventSink::new(tx.clone());
+        let cancel_slot = Arc::new(std::sync::Mutex::new(None));
+        let mut out = ReplOutput::Channel {
+            tx: &tx,
+            sink: &sink,
+            cancel_slot: &cancel_slot,
+        };
+        out.system("hello");
+        out.error("bad");
+        out.reset_transcript("fresh");
+        assert!(matches!(rx.try_recv(), Ok(UiUpdate::System(s)) if s == "hello"));
+        assert!(matches!(rx.try_recv(), Ok(UiUpdate::Error(s)) if s == "bad"));
+        assert!(matches!(rx.try_recv(), Ok(UiUpdate::ClearTranscript)));
+        assert!(matches!(rx.try_recv(), Ok(UiUpdate::System(s)) if s == "fresh"));
+
+        // Cancelled/error outcomes route as updates and reset streamed.
+        use crate::agent::EventSink as _;
+        ChannelEventSink::new(tx.clone()).on_event(&AgentEvent::AssistantDelta {
+            text: "x".to_string(),
+        });
+        let mut out2 = ReplOutput::Channel {
+            tx: &tx,
+            sink: &sink,
+            cancel_slot: &cancel_slot,
+        };
+        out2.turn_cancelled();
+        // Drain the delta forwarded by the throwaway sink above.
+        let _ = rx.try_recv();
+        assert!(matches!(rx.try_recv(), Ok(UiUpdate::System(s)) if s == "[Turn canceled]"));
+        assert!(out2.channel_tx().is_some());
     }
 }
