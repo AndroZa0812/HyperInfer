@@ -486,6 +486,61 @@ impl TranscriptEntry {
     }
 }
 
+/// Slice plain text by display columns `[from, to)` (chars straddling a
+/// boundary are included when they overlap the range).
+fn slice_display_cols(s: &str, from: usize, to: usize) -> String {
+    let mut out = String::new();
+    let mut col = 0usize;
+    for c in s.chars() {
+        let w = char_display_width(c);
+        if col + w > from && col < to {
+            out.push(c);
+        }
+        col += w;
+        if col >= to {
+            break;
+        }
+    }
+    out
+}
+
+/// Wrap the display-column segment `[from, to)` of an ANSI line in reverse
+/// video (selection highlight). Existing sequences pass through; the
+/// segment is closed with a reset (any style active before the segment
+/// is not reopened after it — acceptable for selection highlighting).
+fn highlight_segment(line: &str, from: usize, to: usize) -> String {
+    let mut out = String::new();
+    let mut col = 0usize;
+    let mut opened = false;
+    let mut closed = false;
+    for item in parse_ansi_items(line) {
+        match item {
+            AnsiItem::Ansi(seq) => out.push_str(&seq),
+            AnsiItem::Ch(c) => {
+                let w = char_display_width(c);
+                if !opened && col + w > from && col < to {
+                    out.push_str("\x1b[7m");
+                    opened = true;
+                }
+                if opened && !closed && col >= to {
+                    out.push_str("\x1b[0m");
+                    closed = true;
+                }
+                out.push(c);
+                col += w;
+                if opened && !closed && col >= to {
+                    out.push_str("\x1b[0m");
+                    closed = true;
+                }
+            }
+        }
+    }
+    if opened && !closed {
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
 /// Strip ANSI escape sequences, returning the plain text.
 fn strip_ansi_codes(s: &str) -> String {
     parse_ansi_items(s)
@@ -849,6 +904,36 @@ fn render_entry_lines(entry: &TranscriptEntry, cols: u16) -> Vec<String> {
     }
 }
 
+/// Mouse text selection over the transcript in content coordinates:
+/// wrapped-line indices plus display columns within the body (gutter
+/// excluded). `end` follows the drag; normalize before use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionRange {
+    pub start_line: usize,
+    pub start_col: u16,
+    pub end_line: usize,
+    pub end_col: u16,
+}
+
+impl SelectionRange {
+    fn normalized(&self) -> (usize, u16, usize, u16) {
+        if (self.start_line, self.start_col) <= (self.end_line, self.end_col) {
+            (self.start_line, self.start_col, self.end_line, self.end_col)
+        } else {
+            (self.end_line, self.end_col, self.start_line, self.start_col)
+        }
+    }
+}
+
+/// OSC 52 clipboard sequence for `text` (terminal sets the clipboard).
+pub fn osc52_sequence(text: &str) -> String {
+    use base64::Engine;
+    format!(
+        "\x1b]52;c;{}\x07",
+        base64::engine::general_purpose::STANDARD.encode(text.as_bytes())
+    )
+}
+
 /// A pending interactive approval request shown by the viewport (spec §5):
 /// the tool-call `preview` and the `reason` approval is required.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -957,6 +1042,14 @@ pub struct TuiViewport {
     pub busy_activity: Option<LiveActivityState>,
     /// Whether a turn is currently running (drives busy key semantics).
     pub busy: bool,
+    /// Active mouse text selection over the transcript, in content
+    /// coordinates (wrapped line index + display column within the body,
+    /// i.e. excluding the 2-col gutter). Set by mouse drag; cleared by
+    /// any keypress or a click outside the transcript.
+    pub selection: Option<SelectionRange>,
+    /// Text copied by the last completed mouse selection, awaiting OSC 52
+    /// emission by the loop (copy-on-release, like modern TUIs).
+    pub pending_copy: Option<String>,
     /// Prompts waiting behind the running turn (rendered as `queued: N`
     /// in the busy status segment). Mirrored from `UiLoopState`, which
     /// owns the queue transitions.
@@ -1009,6 +1102,8 @@ impl TuiViewport {
             busy: false,
             queued_count: 0,
             pending_approval: None,
+            selection: None,
+            pending_copy: None,
             kitty_keyboard: false,
             transcript_version: 0,
             wrapped_cache: std::cell::RefCell::new(None),
@@ -1408,6 +1503,68 @@ impl TuiViewport {
         lines
     }
 
+    /// Visible wrapped-line window `[start, end)` for the current scroll
+    /// offset (shared by rendering and mouse hit-testing).
+    fn visible_range(&self, total: usize) -> (usize, usize) {
+        let available = self.available_transcript_rows();
+        let max_scroll = total.saturating_sub(available);
+        let effective = self.scroll_offset.min(max_scroll);
+        let end = total.saturating_sub(effective);
+        let start = end.saturating_sub(available);
+        (start, end)
+    }
+
+    /// Map a screen (row, col) to content coordinates (wrapped line,
+    /// body display col) when inside the transcript viewport. The banner
+    /// occupies rows 0..3.
+    fn content_pos(&self, row: u16, col: u16) -> Option<(usize, u16)> {
+        const BANNER_ROWS: usize = 3;
+        let row = row as usize;
+        if row < BANNER_ROWS {
+            return None;
+        }
+        let (start, end) = self.visible_range(self.wrapped_transcript().len());
+        let idx = start + (row - BANNER_ROWS);
+        if idx >= end {
+            return None;
+        }
+        Some((idx, col.saturating_sub(2)))
+    }
+
+    /// Plain-text content of the current selection (gutter excluded,
+    /// ANSI stripped), or None when empty.
+    pub fn selection_text(&self) -> Option<String> {
+        let (sl, sc, el, ec) = self.selection.as_ref()?.normalized();
+        let wrapped = self.wrapped_transcript();
+        if sl >= wrapped.len() {
+            return None;
+        }
+        let el = el.min(wrapped.len() - 1);
+        let mut parts: Vec<String> = Vec::new();
+        for (off, line) in wrapped[sl..=el].iter().enumerate() {
+            let idx = sl + off;
+            let plain = strip_ansi_codes(line);
+            let from = if idx == sl { sc as usize + 2 } else { 2 };
+            let to = if idx == el {
+                ec as usize + 2
+            } else {
+                usize::MAX
+            };
+            parts.push(slice_display_cols(&plain, from, to).trim_end().to_string());
+        }
+        let text = parts.join("\n").trim_end().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    /// Take text copied by a completed mouse selection (for OSC 52 emission).
+    pub fn take_pending_copy(&mut self) -> Option<String> {
+        self.pending_copy.take()
+    }
+
     pub fn max_scroll_offset(&self) -> usize {
         self.wrapped_transcript()
             .len()
@@ -1421,9 +1578,13 @@ impl TuiViewport {
             .min(self.max_scroll_offset());
     }
 
-    /// Mouse wheel: scroll transcript 3 lines per notch. Returns true when
-    /// the caller should redraw.
+    /// Mouse input: wheel scrolls (3 lines/notch); left-button drag over
+    /// the transcript selects text (app-level selection, since full-frame
+    /// redraws leave terminal-native selection unusable) and release
+    /// copies it via OSC 52 (`pending_copy`). Returns true when the
+    /// caller should redraw.
     pub fn handle_mouse_event(&mut self, event: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::MouseButton;
         use crossterm::event::MouseEventKind;
         match event.kind {
             MouseEventKind::ScrollUp => {
@@ -1432,6 +1593,41 @@ impl TuiViewport {
             }
             MouseEventKind::ScrollDown => {
                 self.scroll_down(3);
+                true
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                match self.content_pos(event.row, event.column) {
+                    Some((line, col)) => {
+                        self.selection = Some(SelectionRange {
+                            start_line: line,
+                            start_col: col,
+                            end_line: line,
+                            end_col: col,
+                        });
+                        true
+                    }
+                    None => {
+                        let had = self.selection.is_some();
+                        self.selection = None;
+                        had
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let pos = self.content_pos(event.row, event.column);
+                match (self.selection.as_mut(), pos) {
+                    (Some(sel), Some((line, col))) => {
+                        sel.end_line = line;
+                        sel.end_col = col;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.selection.is_some() => {
+                if let Some(text) = self.selection_text() {
+                    self.pending_copy = Some(text);
+                }
                 true
             }
             _ => false,
@@ -1610,6 +1806,9 @@ impl TuiViewport {
         if key.kind == KeyEventKind::Release {
             return EditorAction::Continue;
         }
+        // Any keypress dismisses the mouse-selection highlight (the copied
+        // text is already on the clipboard via OSC 52).
+        self.selection = None;
         self.sync_to_editor();
 
         // Pending interactive approval takes precedence over every other
@@ -1931,19 +2130,28 @@ impl TuiViewport {
         out.push_str(&render_banner(&self.title, self.size.cols));
         out.push('\n');
 
-        let available_rows = self.available_transcript_rows();
         let wrapped_transcript = self.wrapped_transcript();
-        let total = wrapped_transcript.len();
-        let max_scroll = self.max_scroll_offset();
-        let effective_scroll = self.scroll_offset.min(max_scroll);
-        let end = total.saturating_sub(effective_scroll);
-        let start = end.saturating_sub(available_rows);
+        let (start, end) = self.visible_range(wrapped_transcript.len());
         let visible = &wrapped_transcript[start..end];
-        for line in visible {
-            out.push_str(line);
+        let selection = self.selection.map(|s| s.normalized());
+        for (i, line) in visible.iter().enumerate() {
+            let idx = start + i;
+            let rendered = match selection {
+                Some((sl, sc, el, ec)) if idx >= sl && idx <= el && !(sl == el && sc == ec) => {
+                    let from = if idx == sl { sc as usize + 2 } else { 2 };
+                    let to = if idx == el {
+                        ec as usize + 2
+                    } else {
+                        usize::MAX
+                    };
+                    highlight_segment(line, from, to)
+                }
+                _ => line.clone(),
+            };
+            out.push_str(&rendered);
             // Safety: never leak an open SGR (bold/underline/bg) onto the
             // separator line below, even for lines sliced mid-span.
-            if line.contains('\x1b') {
+            if rendered.contains('\x1b') {
                 out.push_str("\x1b[0m");
             }
             out.push('\n');
@@ -2494,6 +2702,13 @@ pub fn run_tui_loop(
                 }
                 Event::Mouse(mouse) if viewport.handle_mouse_event(mouse) => {
                     draw_viewport(viewport);
+                    // Copy-on-release: emit OSC 52 so the terminal puts the
+                    // selection on the system clipboard (modern TUIs do
+                    // this instead of breaking native selection entirely).
+                    if let Some(text) = viewport.take_pending_copy() {
+                        let _ = write!(io::stdout(), "{}", osc52_sequence(&text));
+                        let _ = io::stdout().flush();
+                    }
                 }
                 _ => {}
             }
@@ -3330,6 +3545,75 @@ mod tests {
             "wheel down should request redraw"
         );
         assert_eq!(vp.scroll_offset, 0);
+    }
+
+    fn mouse_at(
+        kind: crossterm::event::MouseEventKind,
+        col: u16,
+        row: u16,
+    ) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind,
+            column: col,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn test_mouse_drag_selects_and_copies_text() {
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEventKind;
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_entry(TranscriptKind::System, "hello world");
+        vp.push_entry(TranscriptKind::System, "second line here");
+        // Transcript starts at row 3 (banner); col 2 = first content col.
+        assert!(vp.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 2, 3)));
+        assert!(vp.handle_mouse_event(mouse_at(MouseEventKind::Drag(MouseButton::Left), 8, 4)));
+        assert!(vp.handle_mouse_event(mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 4)));
+        assert_eq!(
+            vp.take_pending_copy().as_deref(),
+            Some("hello world\nsecond"),
+            "drag from (line0,col0) to (line1,col6) copies both lines sliced"
+        );
+        assert!(
+            vp.selection.is_some(),
+            "selection stays highlighted after copy"
+        );
+    }
+
+    #[test]
+    fn test_mouse_click_without_drag_produces_no_copy() {
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEventKind;
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_entry(TranscriptKind::System, "hello world");
+        vp.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 3));
+        vp.handle_mouse_event(mouse_at(MouseEventKind::Up(MouseButton::Left), 3, 3));
+        assert_eq!(vp.take_pending_copy(), None);
+    }
+
+    #[test]
+    fn test_selection_highlight_renders_in_frame() {
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEventKind;
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_entry(TranscriptKind::System, "hello world");
+        vp.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 3));
+        vp.handle_mouse_event(mouse_at(MouseEventKind::Drag(MouseButton::Left), 6, 3));
+        let frame = vp.render_frame();
+        assert!(
+            frame.contains("\x1b[7m"),
+            "selected segment must be reversed: {frame:?}"
+        );
+        // Any keypress clears the selection.
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(vp.selection.is_none());
+    }
+
+    #[test]
+    fn test_osc52_sequence_format() {
+        assert_eq!(osc52_sequence("hello"), "\x1b]52;c;aGVsbG8=\x07");
     }
 
     #[test]
