@@ -915,6 +915,10 @@ pub struct TuiViewport {
     pub busy_activity: Option<LiveActivityState>,
     /// Whether a turn is currently running (drives busy key semantics).
     pub busy: bool,
+    /// Prompts waiting behind the running turn (rendered as `queued: N`
+    /// in the busy status segment). Mirrored from `UiLoopState`, which
+    /// owns the queue transitions.
+    pub queued_count: usize,
     /// Pending interactive approval request, if any; while set, approval
     /// keys take precedence over the draft editor (spec §5).
     pub pending_approval: Option<PendingApproval>,
@@ -952,6 +956,7 @@ impl TuiViewport {
             update_notice: None,
             busy_activity: None,
             busy: false,
+            queued_count: 0,
             pending_approval: None,
         }
     }
@@ -1188,12 +1193,26 @@ impl TuiViewport {
         };
         let mut lines = wrap_text(&full_status, self.size.cols as usize);
 
-        // Busy spinner/phase/elapsed line (elapsed computed fresh at
-        // render time, so poll ticks visibly advance both).
-        if let Some(busy) = &self.busy_activity {
-            let busy_line = busy.format_status_line();
-            if !busy_line.is_empty() {
-                let colored = format!("\x1b[36m{}\x1b[0m", busy_line);
+        // Busy segment (spec §1/§2): spinner/phase/elapsed (elapsed
+        // computed fresh at render time, so poll ticks visibly advance
+        // both) plus, while a turn runs, the queued count and the
+        // queue/steer hints.
+        if self.busy || self.busy_activity.is_some() {
+            let mut segments: Vec<String> = Vec::new();
+            if let Some(busy) = &self.busy_activity {
+                let busy_line = busy.format_status_line();
+                if !busy_line.is_empty() {
+                    segments.push(busy_line);
+                }
+            }
+            if self.busy {
+                if self.queued_count > 0 {
+                    segments.push(format!("queued: {}", self.queued_count));
+                }
+                segments.push("Enter queue · Ctrl+Enter steer".to_string());
+            }
+            if !segments.is_empty() {
+                let colored = format!("\x1b[36m{}\x1b[0m", segments.join(" · "));
                 lines.extend(wrap_ansi_line(&colored, self.size.cols as usize));
             }
         }
@@ -1965,6 +1984,7 @@ impl UiLoopState {
         } else {
             viewport.set_turn_running(true);
         }
+        viewport.queued_count = self.queued_count;
         let _ = cmd_tx.send(UiCmd::Prompt(text.to_string()));
     }
 
@@ -2131,10 +2151,13 @@ impl UiLoopState {
                 self.streamed_any = false;
                 self.turn_completed = false;
                 if should_exit {
+                    // Queue behind /quit is discarded with the session.
+                    viewport.queued_count = 0;
                     viewport.set_turn_running(false);
                 } else if self.queued_count > 0 {
                     // Next queued prompt auto-starts (PromptStarted follows).
                     self.queued_count -= 1;
+                    viewport.queued_count = self.queued_count;
                 } else {
                     viewport.set_pending_approval(None);
                     self.pending_responder = None;
@@ -3064,6 +3087,89 @@ mod tests {
     }
 
     #[test]
+    fn test_busy_status_shows_queued_count_and_steer_hint() {
+        let mut vp = TuiViewport::new(
+            "Test",
+            TerminalSize {
+                cols: 120,
+                rows: 24,
+            },
+        );
+        vp.set_turn_running(true);
+        let mut state = UiLoopState::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        state.handle_action(&mut vp, EditorAction::Submit("second".into()), &tx);
+        state.handle_action(&mut vp, EditorAction::Submit("third".into()), &tx);
+        assert_eq!(state.queued_count(), 2);
+
+        let status = vp.status_lines().join("\n");
+        assert!(
+            status.contains("queued: 2"),
+            "busy status must show queued count: {status:?}"
+        );
+        assert!(
+            status.contains("Enter queue · Ctrl+Enter steer"),
+            "busy status must show steer hint: {status:?}"
+        );
+
+        // One queued prompt starts: count drops but busy hints remain.
+        state.apply_update(&mut vp, UiUpdate::TurnFinished { should_exit: false });
+        let status = vp.status_lines().join("\n");
+        assert!(
+            status.contains("queued: 1"),
+            "queued count must track the drain: {status:?}"
+        );
+        assert!(status.contains("Enter queue · Ctrl+Enter steer"));
+
+        // Queue drained but a turn still runs: hints stay, count segment goes.
+        state.apply_update(&mut vp, UiUpdate::TurnFinished { should_exit: false });
+        assert!(vp.busy);
+        let status = vp.status_lines().join("\n");
+        assert!(
+            !status.contains("queued:"),
+            "no queued segment at zero: {status:?}"
+        );
+        assert!(status.contains("Enter queue · Ctrl+Enter steer"));
+
+        // Idle: hints gone.
+        state.apply_update(&mut vp, UiUpdate::TurnFinished { should_exit: false });
+        assert!(!vp.busy);
+        let status = vp.status_lines().join("\n");
+        assert!(
+            !status.contains("Enter queue"),
+            "steer hint only while busy: {status:?}"
+        );
+    }
+
+    #[test]
+    fn test_busy_scrolled_status_shows_new_indicator_with_hints() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 12 });
+        for i in 0..30 {
+            vp.push_transcript(format!("line {}", i));
+        }
+        vp.set_turn_running(true);
+        let mut state = UiLoopState::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        state.handle_action(&mut vp, EditorAction::Submit("second".into()), &tx);
+        state.handle_action(&mut vp, EditorAction::Submit("third".into()), &tx);
+        vp.scroll_up(5);
+
+        let status = vp.status_lines().join("\n");
+        assert!(
+            status.contains("↓ new"),
+            "scrolled busy status must show ↓ new: {status:?}"
+        );
+        assert!(
+            status.contains("queued: 2"),
+            "scrolled busy status must show queued count: {status:?}"
+        );
+        assert!(
+            status.contains("Enter queue · Ctrl+Enter steer"),
+            "scrolled busy status must show steer hint: {status:?}"
+        );
+    }
+
+    #[test]
     fn test_ui_loop_turn_finished_drains_queue_then_idles() {
         let mut vp = loop_test_viewport();
         let mut state = UiLoopState::new();
@@ -3148,6 +3254,29 @@ mod tests {
         state.handle_action(&mut vp, EditorAction::ApprovalAnswer(true), &tx);
         assert!(vp.pending_approval.is_none());
         assert!(matches!(rrx.try_recv(), Ok(true)));
+    }
+
+    #[test]
+    fn test_ui_loop_approval_mode_echo_syncs_build_mode() {
+        let mut vp = loop_test_viewport();
+        let mut state = UiLoopState::new();
+
+        state.apply_update(
+            &mut vp,
+            UiUpdate::ApprovalModeChanged(ApprovalMode::ApproveAll),
+        );
+        assert_eq!(vp.approval_mode, ApprovalMode::ApproveAll);
+        assert_eq!(
+            vp.build_approval_mode,
+            ApprovalMode::ApproveAll,
+            "build-mode echo updates the restore slot"
+        );
+
+        // Plan echo must not clobber the remembered build mode, so the
+        // CycleMode restore (ChatOnly -> build_approval_mode) still works.
+        state.apply_update(&mut vp, UiUpdate::ApprovalModeChanged(ApprovalMode::Plan));
+        assert_eq!(vp.approval_mode, ApprovalMode::Plan);
+        assert_eq!(vp.build_approval_mode, ApprovalMode::ApproveAll);
     }
 
     #[test]

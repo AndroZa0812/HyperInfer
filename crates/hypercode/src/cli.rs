@@ -1433,6 +1433,26 @@ fn cancel_slot_token(slot: &Arc<std::sync::Mutex<Option<CancellationToken>>>) {
     }
 }
 
+/// Run the blocking crossterm UI loop off the async runtime:
+/// `run_tui_loop` blocks in `event::poll`, so calling it directly from
+/// `run_cli` would pin a runtime worker thread (starving the agent task
+/// on current-thread/single-core runtimes). The owned loop state moves
+/// into the blocking closure; raw-mode/enhancement guards drop inside
+/// it, channels close identically when it returns, and a join error
+/// (panic) surfaces as an ordinary `io` error.
+async fn run_tui_loop_blocking(
+    viewport: crate::tui::TuiViewport,
+    cmd_tx: tokio::sync::mpsc::UnboundedSender<crate::tui::UiCmd>,
+    update_rx: tokio::sync::mpsc::UnboundedReceiver<crate::tui::UiUpdate>,
+) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let mut viewport = viewport;
+        crate::tui::run_tui_loop(&mut viewport, cmd_tx, update_rx)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))?
+}
+
 /// Agent task: owns the agent and runs prompts sequentially (the command
 /// channel is the prompt queue). While a prompt runs, a `select!` still
 /// receives commands: steers go straight to the steer queue, mode changes
@@ -2146,11 +2166,11 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         };
         let agent_handle = tokio::spawn(run_agent_task(task_args));
 
-        if let Err(e) = crate::tui::run_tui_loop(&mut viewport, cmd_tx, update_rx) {
+        if let Err(e) = run_tui_loop_blocking(viewport, cmd_tx, update_rx).await {
             eprintln!("\x1b[31mTUI error:\x1b[0m {}", e);
         }
-        // cmd_tx dropped with run_tui_loop's return: the agent task sees
-        // the channel close, cancels any current token, and exits.
+        // cmd_tx dropped with the blocking loop's return: the agent task
+        // sees the channel close, cancels any current token, and exits.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), agent_handle).await;
     } else {
         // Non-TTY (piped): use simple read_line
@@ -2707,6 +2727,39 @@ mod tests {
                 usage: hyperinfer_core::Usage::default(),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn test_run_tui_loop_blocking_returns_and_closes_cmd_channel() {
+        use crate::tui::{TerminalSize, TuiViewport, UiCmd, UiUpdate};
+        // Attached to a real terminal the loop would enable raw mode and
+        // draw a frame; only exercise it headless (raw-mode entry fails
+        // fast, which still proves the return/channel-close wiring).
+        if crate::tui::is_interactive_tty() {
+            return;
+        }
+        let viewport = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
+        let (update_tx, update_rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        drop(update_tx);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_tui_loop_blocking(viewport, cmd_tx, update_rx),
+        )
+        .await
+        .expect("blocking UI loop must return, not hang");
+        // Without a TTY, raw-mode entry fails (Err); with one, the
+        // disconnected update channel ends the loop (Ok). Either way the
+        // owned `cmd_tx` drops with the blocking closure, closing the
+        // channel the agent task observes.
+        let _ = result;
+        assert!(
+            matches!(
+                cmd_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+            ),
+            "cmd channel must close when the blocking loop exits"
+        );
     }
 
     fn spawn_test_agent_task() -> (
