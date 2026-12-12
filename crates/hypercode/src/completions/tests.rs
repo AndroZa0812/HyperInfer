@@ -8,8 +8,31 @@ fn ctx() -> CompletionContext {
         workspace_root: None,
         models: vec!["gpt-4".into(), "claude-3".into()],
         mcp_servers: vec!["fs".into(), "web".into()],
+        skills: Vec::new(),
         max_results: 0,
     }
+}
+
+#[test]
+fn skills_and_docs_complete_skill_names() {
+    let mut c = ctx();
+    c.skills = vec![
+        "hypercode-setup".into(),
+        "migrate-from-cursor".into(),
+        "create-hypercode-skill".into(),
+    ];
+
+    let skills_cands = complete("/skills mi", "/skills mi".chars().count(), &c);
+    assert!(
+        skills_cands
+            .iter()
+            .any(|x| x.label == "migrate-from-cursor"),
+        "got: {:?}",
+        skills_cands
+    );
+
+    let docs_cands = complete("/docs migrate", "/docs migrate".chars().count(), &c);
+    assert!(docs_cands.iter().any(|x| x.label == "migrate-from-cursor"));
 }
 
 #[test]
@@ -207,4 +230,13 @@ fn apply_completion_utf8_safety() {
     assert!(new_input.starts_with("héllo "));
     assert!(new_input.contains("@src/main.rs"));
     assert_eq!(new_cursor, new_input.chars().count());
+}
+
+#[test]
+fn update_command_completes_flags() {
+    let results = complete("/update --", "/update --".chars().count(), &ctx());
+    let labels: Vec<&str> = results.iter().map(|c| c.label.as_str()).collect();
+    assert!(labels.contains(&"--check"), "got: {labels:?}");
+    assert!(labels.contains(&"--yes"), "got: {labels:?}");
+    assert!(labels.contains(&"--version"), "got: {labels:?}");
 }

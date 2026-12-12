@@ -38,6 +38,8 @@ pub struct CompletionContext {
     pub workspace_root: Option<PathBuf>,
     pub models: Vec<String>,
     pub mcp_servers: Vec<String>,
+    /// Skill names available to `/skills <name>` and `/docs <name>`.
+    pub skills: Vec<String>,
     pub max_results: usize,
 }
 
@@ -132,9 +134,13 @@ pub fn complete(
 
         scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(b.1.name)));
 
+        // Command-name completion must be able to list the whole registry:
+        // never cap below its size (the cap still applies to arg/path
+        // completion, where long lists are expected).
+        let limit = max_results.max(crate::commands::SLASH_COMMANDS.len());
         scored
             .into_iter()
-            .take(max_results)
+            .take(limit)
             .map(|(_, spec)| {
                 let value = if spec.usage.contains('[') {
                     format!("/{} ", spec.name)

@@ -1393,6 +1393,10 @@ async fn completions_handler(
         workspace_root: Some(state.workspace_ctx.workspace_root.clone()),
         models,
         mcp_servers,
+        skills: crate::conventions::list_skills(&state.workspace_ctx.workspace_root)
+            .into_iter()
+            .map(|l| l.skill.name)
+            .collect(),
         max_results: query.limit.unwrap_or(20).clamp(1, 50),
     };
 
@@ -1840,6 +1844,9 @@ async fn conventions_handler(State(state): State<Arc<WebState>>) -> Response {
     Json(serde_json::json!({
         "conventions": conventions,
         "docs": crate::conventions::HYPERCODE_CONVENTIONS_DOCS,
+        "builtin_skills": crate::conventions::builtin_skill_descriptors(),
+        "user_skills": crate::conventions::discover_user_skills(),
+        "skills": crate::conventions::list_skills(&state.workspace_ctx.workspace_root),
     }))
     .into_response()
 }

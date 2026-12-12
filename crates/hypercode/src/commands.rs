@@ -133,6 +133,18 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
         usage: "/workflow [list|<name> key=value ...]",
     },
     SlashCommandSpec {
+        name: "update",
+        aliases: &["self-update"],
+        description: "Check for and install HyperCode updates",
+        usage: "/update [--check|--version <ver>|--yes]",
+    },
+    SlashCommandSpec {
+        name: "skills",
+        aliases: &[],
+        description: "List available skills (built-in, user, project) or load one",
+        usage: "/skills [name]",
+    },
+    SlashCommandSpec {
         name: "docs",
         aliases: &["conventions"],
         description: "Show bundled .hypercode/ conventions reference docs or load a skill",
@@ -188,6 +200,14 @@ pub enum ReplCommand {
     },
     Docs {
         topic: Option<String>,
+    },
+    Skills {
+        name: Option<String>,
+    },
+    Update {
+        check: bool,
+        version: Option<String>,
+        yes: bool,
     },
 }
 
@@ -430,6 +450,42 @@ impl ReplCommand {
             "docs" | "conventions" => {
                 let topic = parts.get(1).map(|s| s.to_string());
                 ReplCommand::Docs { topic }
+            }
+            "skills" => {
+                let name = parts.get(1).map(|s| s.to_string());
+                ReplCommand::Skills { name }
+            }
+            "update" | "self-update" => {
+                let toks: Vec<&str> = trimmed.split_whitespace().collect();
+                let mut check = false;
+                let mut version: Option<String> = None;
+                let mut yes = false;
+                let mut k = 1;
+                while k < toks.len() {
+                    match toks[k] {
+                        "--check" => check = true,
+                        "--yes" => yes = true,
+                        "--version" => {
+                            k += 1;
+                            if k >= toks.len() {
+                                return Some(Err("Missing value for --version".to_string()));
+                            }
+                            version = Some(toks[k].to_string());
+                        }
+                        other => {
+                            return Some(Err(format!(
+                                "Unknown flag '{}' for /update. Use --check, --version <ver>, and --yes.",
+                                other
+                            )))
+                        }
+                    }
+                    k += 1;
+                }
+                ReplCommand::Update {
+                    check,
+                    version,
+                    yes,
+                }
             }
             _ => return Some(Err(format!("Unknown command: /{}", cmd_name))),
         };
@@ -963,6 +1019,104 @@ pub async fn execute_repl_command(
                         }
                     }
                 }
+            };
+            (result, false)
+        }
+        ReplCommand::Skills { name } => {
+            let root = agent.workspace_root();
+            let result = match name.as_deref() {
+                None => {
+                    let listings = crate::conventions::list_skills(root);
+                    let mut out = String::from("Skills:\n");
+                    for listing in &listings {
+                        let source = match listing.source {
+                            crate::conventions::SkillSource::Project => "[project]",
+                            crate::conventions::SkillSource::User => "[user]",
+                            crate::conventions::SkillSource::Builtin => "[built-in]",
+                        };
+                        let desc = if listing.skill.description.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — {}", listing.skill.description)
+                        };
+                        out.push_str(&format!("  {} {}{}\n", source, listing.skill.name, desc));
+                    }
+                    if listings.is_empty() {
+                        out.push_str("  (none)\n");
+                    }
+                    out.push_str("\nUse /skills <name> to load a skill (Tab completes names).");
+                    out
+                }
+                Some(skill_name) => match crate::conventions::load_skill(root, skill_name) {
+                    Some(skill) => skill.body,
+                    None => {
+                        let available: Vec<String> = crate::conventions::list_skills(root)
+                            .into_iter()
+                            .map(|l| l.skill.name)
+                            .collect();
+                        if available.is_empty() {
+                            format!("Skill '{}' not found. No skills available.", skill_name)
+                        } else {
+                            format!(
+                                "Skill '{}' not found. Available skills: {}",
+                                skill_name,
+                                available.join(", ")
+                            )
+                        }
+                    }
+                },
+            };
+            (result, false)
+        }
+        ReplCommand::Update {
+            check,
+            version,
+            yes,
+        } => {
+            // Generic (non-TUI) path: the TUI intercepts /update earlier for
+            // an interactive y/N prompt; web/scripted callers reach this arm.
+            let opts = crate::updater::UpdateOptions {
+                check_only: check,
+                version: version.clone(),
+                yes,
+                ..Default::default()
+            };
+            let result = if check {
+                match crate::updater::check_for_update(&opts.api_base).await {
+                    Ok(outcome) => {
+                        if outcome.update_available {
+                            format!(
+                                "Update available: {} → {}. Run /update --yes to install.",
+                                outcome.current, outcome.latest
+                            )
+                        } else {
+                            format!(
+                                "hypercode {} is up to date (latest: {}).",
+                                outcome.current, outcome.latest
+                            )
+                        }
+                    }
+                    Err(e) => format!("Update check failed: {e}"),
+                }
+            } else if yes {
+                match std::env::current_exe() {
+                    Ok(exe) => {
+                        let mut progress = Vec::new();
+                        let res = crate::updater::perform_update(&opts, &exe, &mut |s| {
+                            progress.push(s.to_string())
+                        })
+                        .await;
+                        match res {
+                            Ok(msg) => format!("{}\n{}", progress.join("\n"), msg),
+                            Err(e) => format!("Update failed: {e}"),
+                        }
+                    }
+                    Err(e) => format!("Cannot locate the current binary: {e}"),
+                }
+            } else {
+                "Update requires confirmation: re-run with /update --yes \
+                 (or run `hypercode update` interactively)."
+                    .to_string()
             };
             (result, false)
         }
@@ -1526,6 +1680,118 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_skills() {
+        assert!(matches!(
+            parse_repl_command("/skills").unwrap().unwrap(),
+            ReplCommand::Skills { name: None }
+        ));
+        assert!(matches!(
+            parse_repl_command("/skills migrate-from-cursor")
+                .unwrap()
+                .unwrap(),
+            ReplCommand::Skills { name: Some(n) } if n == "migrate-from-cursor"
+        ));
+    }
+
+    struct SkillsDummyBackend;
+
+    #[async_trait::async_trait]
+    impl crate::agent::ChatBackend for SkillsDummyBackend {
+        async fn chat(
+            &self,
+            _key: &str,
+            request: hyperinfer_core::ChatRequest,
+        ) -> Result<hyperinfer_core::ChatResponse, hyperinfer_core::HyperInferError> {
+            Ok(hyperinfer_core::ChatResponse {
+                id: "test".to_string(),
+                model: request.model,
+                choices: vec![],
+                usage: hyperinfer_core::Usage::default(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_execute_skills_listing_and_load() {
+        use crate::agent::{Agent, AgentConfig};
+        use crate::tool::{ToolContext, ToolRegistry};
+        use std::sync::Arc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut agent = Agent::new(
+            AgentConfig::default(),
+            Arc::new(SkillsDummyBackend),
+            ToolRegistry::new(),
+            ToolContext::new(tmp.path()),
+        );
+
+        let (listing, exit) =
+            execute_repl_command(&mut agent, ReplCommand::Skills { name: None }, "test").await;
+        assert!(!exit);
+        for expected in [
+            "[built-in] hypercode-setup",
+            "[built-in] migrate-from-claude-code",
+            "[built-in] migrate-from-cursor",
+            "[built-in] migrate-from-agy-codex",
+            "[built-in] create-hypercode-skill",
+            "[built-in] hypercode-conventions",
+        ] {
+            assert!(
+                listing.contains(expected),
+                "listing missing {}: {}",
+                expected,
+                listing
+            );
+        }
+        assert!(listing.contains("/skills <name>"));
+
+        let (body, _) = execute_repl_command(
+            &mut agent,
+            ReplCommand::Skills {
+                name: Some("create-hypercode-skill".into()),
+            },
+            "test",
+        )
+        .await;
+        assert!(body.contains("frontmatter"), "loaded body wrong: {}", body);
+    }
+
+    #[test]
+    fn test_parse_update() {
+        assert!(matches!(
+            parse_repl_command("/update").unwrap().unwrap(),
+            ReplCommand::Update {
+                check: false,
+                version: None,
+                yes: false
+            }
+        ));
+        assert!(matches!(
+            parse_repl_command("/update --check").unwrap().unwrap(),
+            ReplCommand::Update {
+                check: true,
+                version: None,
+                yes: false
+            }
+        ));
+        assert!(matches!(
+            parse_repl_command("/update --version 0.3.0 --yes").unwrap().unwrap(),
+            ReplCommand::Update { check: false, version: Some(v), yes: true } if v == "0.3.0"
+        ));
+        assert!(matches!(
+            parse_repl_command("/self-update --yes").unwrap().unwrap(),
+            ReplCommand::Update {
+                check: false,
+                version: None,
+                yes: true
+            }
+        ));
+        // Parse errors surface as Err, not None.
+        assert!(parse_repl_command("/update --wat").unwrap().is_err());
+        assert!(parse_repl_command("/update --version").unwrap().is_err());
+    }
+
+    #[test]
     fn test_parse_providers() {
         assert!(matches!(
             parse_repl_command("/providers").unwrap().unwrap(),
@@ -1547,6 +1813,9 @@ mod tests {
         assert!(find_command("wf").is_some());
         assert!(find_command("docs").is_some());
         assert!(find_command("conventions").is_some());
+        assert!(find_command("skills").is_some());
+        assert!(find_command("update").is_some());
+        assert!(find_command("self-update").is_some());
         assert!(find_command("providers").is_some());
     }
 }

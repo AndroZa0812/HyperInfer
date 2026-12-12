@@ -74,8 +74,9 @@ pub fn render_banner(title: &str, width: u16) -> String {
     let middle = format!("│{}│", display_title);
     let bottom = format!("╰{}╯", "─".repeat(inner as usize));
 
+    // Default theme follows the HyperCode logo (purple + yellow).
     format!(
-        "\x1b[1;36m{}\x1b[0m\n\x1b[1;36m{}\x1b[0m\n\x1b[1;36m{}\x1b[0m",
+        "\x1b[1;35m{}\x1b[0m\n\x1b[1;35m{}\x1b[0m\n\x1b[1;35m{}\x1b[0m",
         top, middle, bottom
     )
 }
@@ -193,6 +194,161 @@ fn wrap_chars(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// Total terminal display width of a string.
+pub fn str_display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+/// Truncate a string so its display width fits within `width`,
+/// appending `…` when characters were cut.
+fn truncate_to_width(s: &str, width: usize) -> String {
+    if str_display_width(s) <= width {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let ch_w = char_display_width(ch);
+        if used + ch_w > width.saturating_sub(1) {
+            break;
+        }
+        out.push(ch);
+        used += ch_w;
+    }
+    if width >= 1 {
+        out.push('…');
+    }
+    out
+}
+
+/// Full-width dim horizontal rule separating frame zones (history /
+/// command input / status strip).
+fn separator_line(cols: usize) -> String {
+    format!("\x1b[90m{}\x1b[0m", "─".repeat(cols.max(1)))
+}
+
+/// One selectable row in a TUI selection panel.
+struct PickerRow {
+    label: String,
+    description: String,
+}
+
+/// Maximum number of rows visible at once inside a selection panel.
+const PICKER_MAX_VISIBLE: usize = 8;
+
+/// Scroll window over `total` rows that keeps `selected` visible with at
+/// most `max_visible` rows. Returns `(start, count)`.
+fn visible_window(selected: usize, total: usize, max_visible: usize) -> (usize, usize) {
+    if total == 0 || max_visible == 0 {
+        return (0, 0);
+    }
+    let count = total.min(max_visible);
+    let start = selected
+        .min(total - 1)
+        .saturating_sub(count - 1)
+        .min(total - count);
+    (start, count)
+}
+
+const PICKER_FOOTER_HINT: &str = "↑↓ navigate · Tab/Enter accept · Esc close";
+
+/// Render a bordered selection panel ("agy-style"): rounded border with a
+/// dimmed title and an `n/total` scroll counter, `▸`-highlighted active
+/// row, aligned label + dimmed description columns, and a footer hint line.
+/// All lines fit within `cols` display columns.
+fn render_selection_panel(
+    title: &str,
+    rows: &[PickerRow],
+    selected: usize,
+    cols: usize,
+) -> Vec<String> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let inner = cols.saturating_sub(2);
+    let selected = selected.min(rows.len() - 1);
+    let counter = format!("{}/{}", selected + 1, rows.len());
+
+    // Top border: `╭─ title ─…─ counter ─╮`, degrading gracefully when narrow.
+    let top = {
+        let left_w = str_display_width(title) + 3;
+        let right_w = str_display_width(&counter) + 3;
+        if inner.saturating_sub(left_w + right_w) >= 1 {
+            format!(
+                "╭─ \x1b[90m{}\x1b[0m {} \x1b[90m{}\x1b[0m ─╮",
+                title,
+                "─".repeat(inner - left_w - right_w),
+                counter
+            )
+        } else if inner.saturating_sub(right_w + 1) >= 1 {
+            format!(
+                "╭{} \x1b[90m{}\x1b[0m ─╮",
+                "─".repeat(inner - right_w - 1),
+                counter
+            )
+        } else {
+            format!("╭{}╮", "─".repeat(inner))
+        }
+    };
+
+    // Visible window and column layout. `row_space` is the content width
+    // between the `│ ` prefix and the ` │` suffix.
+    let (start, count) = visible_window(selected, rows.len(), PICKER_MAX_VISIBLE);
+    let visible = &rows[start..start + count];
+    let row_space = inner.saturating_sub(2);
+    let any_desc = visible.iter().any(|r| !r.description.is_empty());
+    let widest_label = visible
+        .iter()
+        .map(|r| str_display_width(&r.label))
+        .max()
+        .unwrap_or(0);
+    let label_cap = if any_desc {
+        row_space / 2
+    } else {
+        row_space.saturating_sub(2)
+    };
+    let label_field = widest_label
+        .min(label_cap)
+        .max(3)
+        .min(row_space.saturating_sub(2));
+    let desc_space = if any_desc {
+        row_space.saturating_sub(label_field + 4)
+    } else {
+        0
+    };
+
+    let mut lines = vec![top];
+    for (i, row) in visible.iter().enumerate() {
+        let gi = start + i;
+        let is_active = gi == selected;
+        let label = truncate_to_width(&row.label, label_field);
+        let pad = " ".repeat(label_field - str_display_width(&label));
+        let mut line = String::from("│ ");
+        if is_active {
+            line.push_str(&format!("\x1b[7m▸ {}\x1b[0m{}", label, pad));
+        } else {
+            line.push_str(&format!("  {}{}", label, pad));
+        }
+        if any_desc && desc_space > 0 {
+            line.push_str("  ");
+            line.push_str(&format!(
+                "\x1b[90m{}\x1b[0m",
+                truncate_to_width(&row.description, desc_space)
+            ));
+        }
+        line.push_str(" │");
+        lines.push(line);
+    }
+
+    // Bottom border + footer hint.
+    lines.push(format!("╰{}╯", "─".repeat(inner)));
+    lines.push(format!(
+        "\x1b[90m{}\x1b[0m",
+        truncate_to_width(&format!("  {}", PICKER_FOOTER_HINT), cols)
+    ));
+    lines
+}
+
 /// Format a diff preview to fit within the given width.
 pub fn format_diff_preview_for_width(diff: &str, width: u16) -> String {
     let width = width.max(20) as usize;
@@ -249,6 +405,9 @@ pub struct TuiViewport {
     pub approval_mode: ApprovalMode,
     /// The approval mode to restore when cycling back to Build mode.
     pub build_approval_mode: ApprovalMode,
+    /// One-line update notice (set once per session by the background
+    /// update check), appended dimmed to the status line.
+    pub update_notice: Option<String>,
 }
 
 impl TuiViewport {
@@ -258,7 +417,7 @@ impl TuiViewport {
             title: title.into(),
             transcript: Vec::new(),
             status_bar: String::new(),
-            prompt_label: "hypercode> ".to_string(),
+            prompt_label: "> ".to_string(),
             input_buffer: String::new(),
             cursor_chars: 0,
             popup_items: Vec::new(),
@@ -273,12 +432,14 @@ impl TuiViewport {
                 workspace_root: None,
                 models: Vec::new(),
                 mcp_servers: Vec::new(),
+                skills: Vec::new(),
                 max_results: 20,
             },
             completion_candidates: Vec::new(),
             completion_selected: 0,
             approval_mode: ApprovalMode::default(),
             build_approval_mode: ApprovalMode::default(),
+            update_notice: None,
         }
     }
 
@@ -350,6 +511,10 @@ impl TuiViewport {
         } else {
             format!("{} {}", mode_badge, self.status_bar)
         };
+        let full_status = match &self.update_notice {
+            Some(notice) => format!("{} \x1b[90m│ ↻ {}\x1b[0m", full_status, notice),
+            None => full_status,
+        };
         wrap_text(&full_status, self.size.cols as usize)
     }
 
@@ -360,21 +525,75 @@ impl TuiViewport {
         )
     }
 
-    fn palette_line_count(&self) -> usize {
-        if self.command_palette_mode {
-            self.command_palette_matches.len()
+    /// Which selection panel is currently active, if any.
+    fn active_panel(&self) -> Option<PanelKind> {
+        if !self.popup_items.is_empty() {
+            Some(PanelKind::Popup)
+        } else if self.command_palette_mode {
+            Some(PanelKind::Palette)
+        } else if !self.completion_candidates.is_empty() {
+            Some(PanelKind::Completions)
         } else {
-            0
+            None
         }
     }
 
+    /// The rows backing the active selection panel.
+    fn panel_rows(&self) -> Vec<PickerRow> {
+        match self.active_panel() {
+            Some(PanelKind::Popup) => self
+                .popup_items
+                .iter()
+                .map(|item| PickerRow {
+                    label: item.clone(),
+                    description: String::new(),
+                })
+                .collect(),
+            Some(PanelKind::Palette) => self
+                .command_palette_matches
+                .iter()
+                .map(|spec| PickerRow {
+                    label: spec.usage.to_string(),
+                    description: spec.description.to_string(),
+                })
+                .collect(),
+            Some(PanelKind::Completions) => self
+                .completion_candidates
+                .iter()
+                .map(|cand| PickerRow {
+                    label: cand.label.clone(),
+                    description: cand.description.clone(),
+                })
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Index of the selected row in the active panel.
+    fn panel_selected(&self) -> usize {
+        match self.active_panel() {
+            Some(PanelKind::Popup) => self.popup_selected.unwrap_or(0),
+            Some(PanelKind::Palette) => self.command_palette_selected,
+            Some(PanelKind::Completions) => self.completion_selected,
+            None => 0,
+        }
+    }
+
+    /// Height (in rows) of the active selection panel, borders and footer
+    /// included. `0` when no panel is active.
+    fn panel_height(&self) -> usize {
+        let rows = self.panel_rows();
+        if rows.is_empty() {
+            return 0;
+        }
+        let (_, count) = visible_window(self.panel_selected(), rows.len(), PICKER_MAX_VISIBLE);
+        2 + count + 1
+    }
+
     fn available_transcript_rows(&self) -> usize {
+        // 3 banner rows + 2 zone separators (history|input, input|status).
         (self.size.rows as usize).saturating_sub(
-            3 + self.prompt_lines().len()
-                + self.popup_items.len()
-                + self.palette_line_count()
-                + self.completion_line_count()
-                + self.status_lines().len(),
+            3 + 2 + self.prompt_lines().len() + self.status_lines().len() + self.panel_height(),
         )
     }
 
@@ -469,6 +688,16 @@ impl TuiViewport {
         self.completion_context.models = models;
     }
 
+    /// Set the available skill names for `/skills` / `/docs` completion
+    pub fn set_completion_skills(&mut self, skills: Vec<String>) {
+        self.completion_context.skills = skills;
+    }
+
+    /// Set the one-line update notice shown dimmed on the status line.
+    pub fn set_update_notice(&mut self, notice: String) {
+        self.update_notice = Some(notice);
+    }
+
     /// Clear all completion candidates
     pub fn clear_completions(&mut self) {
         self.completion_candidates.clear();
@@ -514,15 +743,6 @@ impl TuiViewport {
         true
     }
 
-    /// Calculate the number of lines needed for the completion popup
-    fn completion_line_count(&self) -> usize {
-        if self.popup_items.is_empty() && !self.command_palette_mode {
-            self.completion_candidates.len().min(8)
-        } else {
-            0
-        }
-    }
-
     /// Compute the wrapped (row, col) position of the cursor within the prompt line.
     pub fn cursor_row_col(&self) -> (u16, u16) {
         let width = (self.size.cols as usize).max(1);
@@ -548,16 +768,15 @@ impl TuiViewport {
     }
 
     /// Compute the absolute terminal cursor position (0-based row, col) in the rendered frame.
+    ///
+    /// The cursor is anchored in the prompt input line, which sits below
+    /// the history/input separator and above the input/status separator,
+    /// so only the first separator is counted here.
     pub fn terminal_cursor_position(&self) -> (u16, u16) {
         let available = self.available_transcript_rows();
         let total = self.wrapped_transcript().len();
         let visible_transcript_count = total.min(available);
-        let base_row = 3
-            + visible_transcript_count
-            + self.popup_items.len()
-            + self.palette_line_count()
-            + self.completion_line_count()
-            + self.status_lines().len();
+        let base_row = 3 + 1 + visible_transcript_count;
         let (prompt_row, prompt_col) = self.cursor_row_col();
         let row =
             (base_row + prompt_row as usize).min(self.size.rows.saturating_sub(1) as usize) as u16;
@@ -674,7 +893,7 @@ impl TuiViewport {
                     self.clear_popup();
                     return EditorAction::Redraw;
                 }
-                KeyCode::Tab => {
+                KeyCode::Tab | KeyCode::Enter => {
                     if let Some(item) = self
                         .popup_selected
                         .and_then(|idx| self.popup_items.get(idx))
@@ -718,7 +937,7 @@ impl TuiViewport {
                     self.clear_completions();
                     return EditorAction::Redraw;
                 }
-                KeyCode::Tab => {
+                KeyCode::Tab | KeyCode::Enter => {
                     self.apply_selected_completion();
                     return EditorAction::Redraw;
                 }
@@ -816,6 +1035,11 @@ impl TuiViewport {
     }
 
     /// Render the full viewport frame.
+    ///
+    /// Layout order: banner, transcript (history), a dim separator, the
+    /// prompt input line, a second dim separator, the status strip (mode +
+    /// model/workspace/sandbox, plus any update notice), then the active
+    /// selection panel at the bottom, agy-style.
     pub fn render_frame(&self) -> String {
         let mut out = String::new();
 
@@ -835,84 +1059,73 @@ impl TuiViewport {
             out.push('\n');
         }
 
-        for (i, item) in self.popup_items.iter().enumerate() {
-            if self.popup_selected == Some(i) {
-                out.push_str(&format!("\x1b[7m> {}\x1b[0m", item));
-            } else {
-                out.push_str(&format!("  {}", item));
-            }
-            out.push('\n');
-        }
+        // Separator: history above, command input below.
+        out.push_str(&separator_line(self.size.cols as usize));
+        out.push('\n');
 
-        // Render command palette if active
-        if self.command_palette_mode {
-            let palette_lines: Vec<String> = self
-                .command_palette_matches
-                .iter()
-                .enumerate()
-                .map(|(i, spec)| {
-                    let marker = if i == self.command_palette_selected {
-                        "▸ "
-                    } else {
-                        "  "
-                    };
-                    format!("{}{} - {}", marker, spec.usage, spec.description)
-                })
-                .collect();
-            for line in &palette_lines {
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-
-        // Render completion candidates if active
-        if self.popup_items.is_empty()
-            && !self.command_palette_mode
-            && !self.completion_candidates.is_empty()
-        {
-            let max_visible = 8;
-            let total = self.completion_candidates.len();
-            let start = if total <= max_visible {
-                0
-            } else if self.completion_selected >= total - max_visible {
-                total - max_visible
-            } else {
-                self.completion_selected
-            };
-            let end = (start + max_visible).min(total);
-
-            for i in start..end {
-                let cand = &self.completion_candidates[i];
-                let marker = if i == self.completion_selected {
-                    "▸ "
-                } else {
-                    "  "
-                };
-                let desc = if cand.description.is_empty() {
-                    String::new()
-                } else {
-                    format!(" - {}", cand.description)
-                };
-                out.push_str(&format!("{}{}{}", marker, cand.label, desc));
-                out.push('\n');
-            }
-        }
-
-        for line in &self.status_lines() {
-            out.push_str(line);
-            out.push('\n');
-        }
-
+        // Prompt input line, with the `>` marker in theme yellow.
         let prompt_lines = self.prompt_lines();
         for (i, line) in prompt_lines.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            if i == 0 {
+                if let Some(rest) = line.strip_prefix(self.prompt_label.as_str()) {
+                    out.push_str("\x1b[1;33m");
+                    out.push_str(&self.prompt_label);
+                    out.push_str("\x1b[0m");
+                    out.push_str(rest);
+                    continue;
+                }
+            }
+            out.push_str(line);
+        }
+
+        // Separator: command input above, status strip below.
+        out.push('\n');
+        out.push_str(&separator_line(self.size.cols as usize));
+        out.push('\n');
+
+        for (i, line) in self.status_lines().iter().enumerate() {
             if i > 0 {
                 out.push('\n');
             }
             out.push_str(line);
         }
 
+        // Selection panel beneath the status strip.
+        if let Some(kind) = self.active_panel() {
+            let title = match kind {
+                PanelKind::Popup => "select",
+                PanelKind::Palette => "commands",
+                PanelKind::Completions => "completions",
+            };
+            let rows = self.panel_rows();
+            let panel = render_selection_panel(
+                title,
+                &rows,
+                self.panel_selected(),
+                self.size.cols as usize,
+            );
+            if !panel.is_empty() {
+                out.push('\n');
+                for line in &panel {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+
         out
     }
+}
+
+/// Which selection panel is currently active in the viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelKind {
+    Popup,
+    Palette,
+    Completions,
 }
 
 /// Read an interactive line with resize detection and responsive rerendering.
@@ -1072,6 +1285,75 @@ mod tests {
     }
 
     #[test]
+    fn test_visible_window_follows_selection() {
+        assert_eq!(visible_window(0, 30, 8), (0, 8));
+        assert_eq!(visible_window(15, 30, 8), (8, 8)); // selection kept visible
+        assert_eq!(visible_window(29, 30, 8), (22, 8)); // pinned to bottom
+        assert_eq!(visible_window(0, 3, 8), (0, 3));
+    }
+
+    #[test]
+    fn test_truncate_to_width_display_aware() {
+        assert_eq!(truncate_to_width("hello", 10), "hello");
+        let t = truncate_to_width("hello world", 8);
+        assert_eq!(str_display_width(&t), 8); // "hello w…"
+    }
+
+    #[test]
+    fn test_render_selection_panel_structure() {
+        let rows: Vec<PickerRow> = (1..=12)
+            .map(|i| PickerRow {
+                label: format!("label-{}", i),
+                description: format!("desc {}", i),
+            })
+            .collect();
+        let panel = render_selection_panel("commands", &rows, 2, 60);
+        assert!(panel.first().unwrap().starts_with("╭─"));
+        assert!(panel.first().unwrap().contains("3/12")); // selected+1 / total
+        assert!(panel.iter().any(|l| strip_ansi(l).contains("▸ label-3")));
+        assert!(panel.iter().any(|l| l.contains("\x1b[90mdesc 3"))); // dimmed desc
+        assert!(panel.iter().any(|l| l.contains("\x1b[7m"))); // active highlight
+        assert!(panel
+            .iter()
+            .any(|l| l.contains("↑↓ navigate · Tab/Enter accept · Esc close")));
+        assert!(panel.last().unwrap().contains("Esc close")); // footer last
+        assert_eq!(panel.len(), 2 + 8 + 1); // borders + window + footer
+        for line in &panel {
+            assert!(str_display_width(&strip_ansi(line)) <= 60);
+        }
+    }
+
+    #[test]
+    fn test_render_selection_panel_narrow_terminal() {
+        let rows = vec![PickerRow {
+            label: "a-very-long-command-label".into(),
+            description: "desc".into(),
+        }];
+        let panel = render_selection_panel("x", &rows, 0, 20);
+        for line in &panel {
+            assert!(
+                str_display_width(&strip_ansi(line)) <= 20,
+                "panel line overflows 20 cols: {:?}",
+                strip_ansi(line)
+            );
+        }
+        let row = strip_ansi(&panel[1]);
+        assert!(row.contains("▸ a-very"), "active row missing: {:?}", row);
+        assert!(row.contains('…'), "label must truncate: {:?}", row);
+
+        // Extreme narrow: still no overflow, still renders.
+        let tiny = render_selection_panel("x", &rows, 0, 10);
+        for line in &tiny {
+            assert!(
+                str_display_width(&strip_ansi(line)) <= 10,
+                "panel line overflows 10 cols: {:?}",
+                strip_ansi(line)
+            );
+        }
+        assert!(tiny.iter().any(|l| strip_ansi(l).contains("▸")));
+    }
+
+    #[test]
     fn test_render_banner_adapts_to_widths() {
         for width in [24, 40, 80, 120] {
             let banner = render_banner("Test Title", width);
@@ -1179,7 +1461,7 @@ mod tests {
 
         // Render highlights selected
         let frame = vp.render_frame();
-        assert!(frame.contains("> /help"));
+        assert!(frame.contains("▸ /help"));
 
         // Tab fills input and clears popup
         vp.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
@@ -1190,6 +1472,248 @@ mod tests {
         vp.set_popup_items(vec!["/a".into(), "/b".into()]);
         vp.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(vp.popup_items.is_empty());
+    }
+
+    #[test]
+    fn test_prompt_is_yellow_chevron() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        assert_eq!(vp.prompt_label, "> ");
+
+        let frame = vp.render_frame();
+        assert!(
+            !frame.contains("hypercode> "),
+            "the prompt marker must be just `>`, not the app name"
+        );
+        assert!(
+            frame.contains("\x1b[1;33m> \x1b[0m"),
+            "the `>` marker must be yellow: {:?}",
+            frame
+        );
+
+        // Typed input renders after the colored marker, uncolored.
+        vp.input_buffer = "hello".to_string();
+        let frame2 = vp.render_frame();
+        assert!(
+            frame2.lines().any(|l| l == "\x1b[1;33m> \x1b[0mhello"),
+            "expected colored marker followed by plain input, got:\n{}",
+            frame2
+        );
+    }
+
+    #[test]
+    fn test_banner_uses_logo_theme() {
+        // Default theme follows the HyperCode logo: purple + yellow.
+        let banner = render_banner("HyperCode", 80);
+        assert!(
+            banner.contains("\x1b[1;35m"),
+            "banner must be purple (logo theme): {:?}",
+            banner
+        );
+        assert!(
+            !banner.contains("\x1b[1;36m"),
+            "banner must not stay cyan: {:?}",
+            banner
+        );
+    }
+
+    #[test]
+    fn test_separators_distinguish_zones() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_transcript("history line");
+
+        let frame = vp.render_frame();
+        let lines: Vec<String> = frame.lines().map(strip_ansi).collect();
+        let seps: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !l.is_empty() && l.chars().all(|c| c == '─'))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            seps.len(),
+            2,
+            "expected 2 zone separators (history|input, input|status), found at {:?}",
+            seps
+        );
+
+        let transcript_idx = lines
+            .iter()
+            .position(|l| l.contains("history line"))
+            .expect("transcript");
+        let prompt_idx = lines
+            .iter()
+            .position(|l| l.starts_with("> "))
+            .expect("prompt");
+        let status_idx = lines
+            .iter()
+            .position(|l| l.contains("[BUILD]"))
+            .expect("status");
+
+        assert!(
+            seps[0] > transcript_idx && seps[0] < prompt_idx,
+            "first separator must sit between history and input (sep @ {}, history @ {}, prompt @ {})",
+            seps[0],
+            transcript_idx,
+            prompt_idx
+        );
+        assert!(
+            seps[1] > prompt_idx && seps[1] < status_idx,
+            "second separator must sit between input and status (sep @ {}, prompt @ {}, status @ {})",
+            seps[1],
+            prompt_idx,
+            status_idx
+        );
+
+        // Separators are full-width dim rules.
+        let raw_lines: Vec<&str> = frame.lines().collect();
+        for &i in &seps {
+            assert!(
+                raw_lines[i].starts_with("\x1b[90m") && raw_lines[i].contains("\x1b[0m"),
+                "separator must be dimmed: {:?}",
+                raw_lines[i]
+            );
+            assert_eq!(str_display_width(&lines[i]), 80);
+        }
+
+        // The transcript budget accounts for the two separator rows, and
+        // the cursor stays anchored on the input line (which now sits one
+        // row below the first separator).
+        let (crow, _ccol) = vp.terminal_cursor_position();
+        assert_eq!(crow as usize, prompt_idx);
+    }
+
+    #[test]
+    fn test_status_renders_below_prompt() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_transcript("some transcript line");
+        vp.set_update_notice("update available: v9.9.9".to_string());
+
+        let frame = vp.render_frame();
+        let lines: Vec<String> = frame.lines().map(strip_ansi).collect();
+        let prompt_idx = lines
+            .iter()
+            .position(|l| l.starts_with("> "))
+            .expect("prompt rendered");
+        let status_idx = lines
+            .iter()
+            .position(|l| l.contains("[BUILD]"))
+            .expect("status rendered");
+        assert!(
+            status_idx > prompt_idx,
+            "status must render below the prompt input line (status @ {}, prompt @ {})",
+            status_idx,
+            prompt_idx
+        );
+
+        // Cursor stays anchored in the input line, which now sits directly
+        // above the status strip.
+        let (crow, _ccol) = vp.terminal_cursor_position();
+        assert_eq!(crow as usize, prompt_idx);
+    }
+
+    #[test]
+    fn test_panel_renders_below_prompt() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_transcript("some transcript line");
+        vp.set_popup_items(vec!["/help".into(), "/tokens".into()]);
+
+        let frame = vp.render_frame();
+        let lines: Vec<String> = frame.lines().map(strip_ansi).collect();
+        let prompt_idx = lines
+            .iter()
+            .position(|l| l.starts_with("> "))
+            .expect("prompt line rendered");
+        // The banner also uses `╭─`; the panel border is the one carrying
+        // the scroll counter.
+        let border_idx = lines
+            .iter()
+            .position(|l| l.starts_with("╭─") && l.contains("1/2"))
+            .expect("panel top border rendered");
+        assert!(
+            border_idx > prompt_idx,
+            "panel must render below the prompt (panel @ {}, prompt @ {})",
+            border_idx,
+            prompt_idx
+        );
+        assert!(lines[border_idx].contains("1/2")); // scroll counter
+        assert!(lines.iter().any(|l| l.contains("▸ /help")));
+        assert!(lines.last().unwrap().contains("Esc close")); // footer last
+    }
+
+    #[test]
+    fn test_cursor_anchored_above_panel() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_transcript("line one");
+        vp.set_popup_items(vec!["/help".into(), "/tokens".into()]);
+
+        // Cursor must sit on the prompt line, which is ABOVE the panel.
+        let (crow, _ccol) = vp.terminal_cursor_position();
+        let frame = vp.render_frame();
+        let lines: Vec<String> = frame.lines().map(strip_ansi).collect();
+        let border_idx = lines
+            .iter()
+            .position(|l| l.starts_with("╭─") && l.contains("1/2"))
+            .expect("panel rendered");
+        let prompt_idx = lines
+            .iter()
+            .position(|l| l.starts_with("> "))
+            .expect("prompt rendered");
+        assert!(
+            (crow as usize) < border_idx,
+            "cursor row {} must be above panel border {}",
+            crow,
+            border_idx
+        );
+        assert_eq!(crow as usize, prompt_idx);
+
+        // With the panel closed the cursor position is unchanged.
+        vp.clear_popup();
+        let (crow2, _) = vp.terminal_cursor_position();
+        assert_eq!(crow2 as usize, prompt_idx);
+    }
+
+    #[test]
+    fn test_transcript_budget_accounts_for_panel() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        for i in 0..100 {
+            vp.push_transcript(format!("t{}", i));
+        }
+        vp.enter_command_palette("");
+
+        let used = 3
+            + 2 // zone separators (history|input, input|status)
+            + vp.available_transcript_rows()
+            + vp.status_lines().len()
+            + vp.prompt_lines().len()
+            + vp.panel_height();
+        assert!(used <= 24, "layout exceeds terminal rows: {}", used);
+
+        // Panel height stays bounded regardless of match count.
+        assert!(
+            vp.command_palette_matches.len() > PICKER_MAX_VISIBLE,
+            "test needs more matches than the window"
+        );
+        assert!(vp.panel_height() <= 2 + PICKER_MAX_VISIBLE + 1);
+    }
+
+    #[test]
+    fn test_palette_capped_to_window() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 40 });
+        vp.enter_command_palette("");
+
+        let frame = vp.render_frame();
+        let lines: Vec<String> = frame.lines().map(strip_ansi).collect();
+        let counter = format!("1/{}", vp.command_palette_matches.len());
+        let top = lines
+            .iter()
+            .position(|l| l.starts_with("╭─") && l.contains(&counter))
+            .expect("panel top");
+        let bottom = lines
+            .iter()
+            .rposition(|l| l.starts_with("╰"))
+            .expect("panel bottom");
+        assert_eq!(lines[top + 1..bottom].len(), PICKER_MAX_VISIBLE);
+        assert!(lines[top].contains(&counter));
     }
 
     #[test]
@@ -1242,12 +1766,12 @@ mod tests {
         vp.cursor_chars = 3;
 
         let (row, col) = vp.cursor_row_col();
-        // prompt_label is "hypercode> " = 11 chars, cursor at 3 into input
-        assert_eq!(col, 14);
+        // prompt_label is "> " = 2 columns, cursor at 3 into input
+        assert_eq!(col, 5);
         assert_eq!(row, 0);
 
         let (_trow, tcol) = vp.terminal_cursor_position();
-        assert_eq!(tcol, 14);
+        assert_eq!(tcol, 5);
 
         // Wrapped prompt wider than cols
         vp.size = TerminalSize { cols: 20, rows: 12 };
@@ -1329,11 +1853,11 @@ mod tests {
         let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
         vp.input_buffer = "héllo 🚀 世界".to_string();
         // cursor_chars = 9 means after "héllo 🚀 世" (9 codepoints)
-        // Display width: "hypercode> " (11) + "héllo " (6) + "🚀" (2) + " " (1) + "世" (2) = 22
+        // Display width: "> " (2) + "héllo " (6) + "🚀" (2) + " " (1) + "世" (2) = 13
         vp.cursor_chars = 9;
         let (row, col) = vp.cursor_row_col();
         assert_eq!(row, 0);
-        assert_eq!(col, 22);
+        assert_eq!(col, 13);
     }
 
     #[test]
@@ -1458,6 +1982,53 @@ mod tests {
     }
 
     #[test]
+    fn test_enter_accepts_completion_without_submitting() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.input_buffer = "/approval au".to_string();
+        vp.cursor_chars = vp.input_buffer.chars().count();
+        vp.refresh_completions();
+        assert!(!vp.completion_candidates.is_empty());
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            !matches!(action, EditorAction::Submit(_)),
+            "Enter must accept the completion, not submit"
+        );
+        assert!(matches!(action, EditorAction::Redraw));
+        assert_eq!(vp.input_buffer, "/approval auto");
+        assert!(
+            vp.completion_candidates.is_empty(),
+            "panel must close after accept"
+        );
+    }
+
+    #[test]
+    fn test_enter_accepts_popup_item() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_popup_items(vec!["choice-a".into(), "choice-b".into()]);
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!matches!(action, EditorAction::Submit(_)));
+        assert_eq!(vp.input_buffer, "choice-a");
+        assert!(vp.popup_items.is_empty());
+    }
+
+    #[test]
+    fn test_palette_enter_still_submits_command() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.input_buffer = "/mod".to_string();
+        vp.enter_command_palette("mod");
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match action {
+            EditorAction::Submit(line) => {
+                assert!(line.starts_with("/model"), "expected /model…, got {}", line)
+            }
+            other => panic!("palette Enter must submit, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn test_command_palette_space_exit() {
         let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
         vp.enter_command_palette("mo");
@@ -1503,6 +2074,50 @@ mod tests {
     }
 
     #[test]
+    fn test_tui_skills_completion_tab() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_completion_skills(vec!["hypercode-setup".into(), "migrate-from-cursor".into()]);
+        vp.input_buffer = "/skills migrate".to_string();
+        vp.cursor_chars = vp.input_buffer.chars().count();
+        vp.refresh_completions();
+        assert!(!vp.completion_candidates.is_empty());
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(action, EditorAction::Redraw));
+        assert_eq!(vp.input_buffer, "/skills migrate-from-cursor");
+    }
+
+    #[test]
+    fn test_update_notice_status_line() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_transcript("hello");
+
+        vp.set_update_notice("update available: v9.9.9 — run /update".to_string());
+        let status = vp.status_lines();
+        assert!(
+            status[0].contains("↻ update available: v9.9.9"),
+            "status line: {:?}",
+            status[0]
+        );
+        assert!(status[0].contains("\x1b[90m"), "notice must be dimmed");
+
+        // The frame renders the notice.
+        let frame = vp.render_frame();
+        assert!(frame.contains("update available: v9.9.9"));
+
+        // On a narrow terminal the status block wraps and the transcript
+        // budget shrinks accordingly (row math flows through status_lines).
+        let mut narrow = TuiViewport::new("Test", TerminalSize { cols: 30, rows: 24 });
+        narrow.push_transcript("hello");
+        let before = narrow.available_transcript_rows();
+        narrow.set_update_notice("update available: v9.9.9 — run /update".to_string());
+        assert!(
+            narrow.available_transcript_rows() < before,
+            "wrapped notice must consume transcript rows"
+        );
+    }
+
+    #[test]
     fn test_tui_at_path_completion_midline_tab() {
         let tmp = tempfile::tempdir().unwrap();
         let src_dir = tmp.path().join("src");
@@ -1514,6 +2129,7 @@ mod tests {
             workspace_root: Some(tmp.path().to_path_buf()),
             models: Vec::new(),
             mcp_servers: Vec::new(),
+            skills: Vec::new(),
             max_results: 20,
         });
 

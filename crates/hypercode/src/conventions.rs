@@ -22,6 +22,27 @@ description: What this skill does
 ```
 Followed by markdown body with instructions. Load via `load_skill("my-skill")`.
 
+Skills can also live at the user level (`~/.hypercode/skills/<name>.md`),
+applying across all projects. Resolution order for duplicate names:
+project `.hypercode/skills/` > user `~/.hypercode/skills/` > built-in.
+
+## Built-in skills
+The binary bundles ready-to-use skills (always available, overridable by a
+same-named project or user file):
+- `hypercode-setup` — configure providers, local LLMs/gateway,
+  instructions, hooks, gates, worktrees, and the WebUI
+- `migrate-from-claude-code` — migrate CLAUDE.md, .claude/skills/,
+  .claude/commands/, .mcp.json, and hooks
+- `migrate-from-cursor` — migrate .cursorrules, .cursor/rules/*.mdc,
+  and .cursor/mcp.json
+- `migrate-from-agy-codex` — migrate Antigravity, Codex, and
+  Windsurf/OpenCode configs
+- `create-hypercode-skill` — author custom skills, workflows, hooks,
+  and gates
+
+Run `/skills` to list every available skill (with its source) or
+`/skills <name>` to load one; Tab completes skill names.
+
 ## .hypercode/agents/<name>.md
 Custom agent profiles with YAML frontmatter:
 ```yaml
@@ -64,6 +85,172 @@ command = "cargo test"
 timeout_secs = 300
 ```
 "#;
+
+/// A skill bundled with the hypercode binary.
+pub struct BuiltinSkill {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// Raw markdown, including YAML frontmatter (`name`/`description`),
+    /// except for `hypercode-conventions` which embeds the docs above.
+    pub raw: &'static str,
+}
+
+/// Built-in skills: always available out of the box, overridable by a
+/// same-named file in `.hypercode/skills/` (project) or
+/// `~/.hypercode/skills/` (user).
+pub static BUILTIN_SKILLS: &[BuiltinSkill] = &[
+    BuiltinSkill {
+        name: "hypercode-conventions",
+        description: "Reference documentation for .hypercode/ workspace conventions",
+        raw: HYPERCODE_CONVENTIONS_DOCS,
+    },
+    BuiltinSkill {
+        name: "hypercode-setup",
+        description: "Configure HyperCode providers, local LLMs and gateway, instructions, hooks, gates, worktrees, and the WebUI",
+        raw: include_str!("skills/hypercode-setup.md"),
+    },
+    BuiltinSkill {
+        name: "migrate-from-claude-code",
+        description: "Migrate CLAUDE.md, .claude/skills/, .claude/commands/, .mcp.json, and hooks from Claude Code to HyperCode",
+        raw: include_str!("skills/migrate-from-claude-code.md"),
+    },
+    BuiltinSkill {
+        name: "migrate-from-cursor",
+        description: "Migrate .cursorrules, .cursor/rules/*.mdc, and .cursor/mcp.json from Cursor to HyperCode",
+        raw: include_str!("skills/migrate-from-cursor.md"),
+    },
+    BuiltinSkill {
+        name: "migrate-from-agy-codex",
+        description: "Migrate Antigravity (~/.gemini/config/skills/, ~/.agents/skills/, MCPs), Codex (AGENTS.md, .codex/), and Windsurf/OpenCode configs to HyperCode",
+        raw: include_str!("skills/migrate-from-agy-codex.md"),
+    },
+    BuiltinSkill {
+        name: "create-hypercode-skill",
+        description: "Author custom HyperCode skills, workflows, hooks, and gates",
+        raw: include_str!("skills/create-hypercode-skill.md"),
+    },
+];
+
+/// Descriptors for every built-in skill, in registry order.
+pub fn builtin_skill_descriptors() -> Vec<SkillDescriptor> {
+    BUILTIN_SKILLS
+        .iter()
+        .map(|s| {
+            let fm = parse_frontmatter(s.raw);
+            let name = fm
+                .fields
+                .get("name")
+                .cloned()
+                .unwrap_or_else(|| s.name.to_string());
+            let description = fm
+                .fields
+                .get("description")
+                .cloned()
+                .unwrap_or_else(|| s.description.to_string());
+            SkillDescriptor {
+                name,
+                description,
+                path: PathBuf::from("built-in"),
+                body: fm.body,
+            }
+        })
+        .collect()
+}
+
+/// Where a listed skill came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillSource {
+    Project,
+    User,
+    Builtin,
+}
+
+/// A skill together with the layer it was resolved from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillListing {
+    pub skill: SkillDescriptor,
+    pub source: SkillSource,
+}
+
+/// User-level hypercode directory (`$HOME/.hypercode`, Windows
+/// `$USERPROFILE/.hypercode`).
+pub fn user_hypercode_root() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .map(|home| Path::new(&home).join(".hypercode"))
+}
+
+/// User-level skills directory (`~/.hypercode/skills`).
+pub fn user_skills_dir() -> Option<PathBuf> {
+    user_hypercode_root().map(|root| root.join("skills"))
+}
+
+/// Read every skill file in a directory (sorted, frontmatter-parsed).
+fn read_skill_dir(dir: &Path) -> Vec<SkillDescriptor> {
+    let mut skills = Vec::new();
+    if dir.is_dir() {
+        let mut files = list_dir_files(dir);
+        files.sort();
+        for path in files {
+            if let Some(raw) = read_file_if_exists(&path) {
+                let fm = parse_frontmatter(&raw);
+                let name = fm.fields.get("name").cloned().unwrap_or_else(|| {
+                    path.file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                });
+                let description = fm.fields.get("description").cloned().unwrap_or_default();
+                skills.push(SkillDescriptor {
+                    name,
+                    description,
+                    path: path.clone(),
+                    body: fm.body,
+                });
+            }
+        }
+    }
+    skills
+}
+
+/// Discover user-level skills from `~/.hypercode/skills/`.
+pub fn discover_user_skills() -> Vec<SkillDescriptor> {
+    user_skills_dir()
+        .map(|dir| read_skill_dir(&dir))
+        .unwrap_or_default()
+}
+
+/// List all available skills with their source layer. Precedence for
+/// duplicate names: project > user > built-in (first listing wins).
+pub fn list_skills(workspace_root: &Path) -> Vec<SkillListing> {
+    let mut listings = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for skill in HypercodeConventions::discover(workspace_root).skills {
+        seen.insert(skill.name.clone());
+        listings.push(SkillListing {
+            skill,
+            source: SkillSource::Project,
+        });
+    }
+    for skill in discover_user_skills() {
+        if seen.insert(skill.name.clone()) {
+            listings.push(SkillListing {
+                skill,
+                source: SkillSource::User,
+            });
+        }
+    }
+    for skill in builtin_skill_descriptors() {
+        if seen.insert(skill.name.clone()) {
+            listings.push(SkillListing {
+                skill,
+                source: SkillSource::Builtin,
+            });
+        }
+    }
+    listings
+}
 
 /// Parsed YAML frontmatter from a markdown file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +300,9 @@ pub struct HypercodeConventions {
 }
 
 /// Parse YAML frontmatter from a markdown document.
+///
+/// Frontmatter must start at the very first line (`---`); a `---` later
+/// in the document (e.g. inside a code fence) is body content.
 pub fn parse_frontmatter(raw: &str) -> Frontmatter {
     let mut fields = HashMap::new();
     let mut allowed_tools = Vec::new();
@@ -121,10 +311,15 @@ pub fn parse_frontmatter(raw: &str) -> Frontmatter {
     let mut frontmatter_closed = false;
     let mut current_list_key = None;
 
-    for line in raw.lines() {
+    for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed == "---" {
             if !in_frontmatter {
+                if idx != 0 {
+                    // `---` outside the first line is body content.
+                    body_lines.push(line);
+                    continue;
+                }
                 in_frontmatter = true;
                 continue;
             } else {
@@ -187,29 +382,7 @@ impl HypercodeConventions {
         let instructions_path = hypercode_dir.join("instructions.md");
         let instructions = read_file_if_exists(&instructions_path);
 
-        let mut skills = Vec::new();
-        let skills_dir = hypercode_dir.join("skills");
-        if skills_dir.is_dir() {
-            let mut skill_files = list_dir_files(&skills_dir);
-            skill_files.sort();
-            for path in skill_files {
-                if let Some(raw) = read_file_if_exists(&path) {
-                    let fm = parse_frontmatter(&raw);
-                    let name = fm.fields.get("name").cloned().unwrap_or_else(|| {
-                        path.file_stem()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_default()
-                    });
-                    let description = fm.fields.get("description").cloned().unwrap_or_default();
-                    skills.push(SkillDescriptor {
-                        name,
-                        description,
-                        path: path.clone(),
-                        body: fm.body,
-                    });
-                }
-            }
-        }
+        let skills = read_skill_dir(&hypercode_dir.join("skills"));
 
         let mut agents = Vec::new();
         let agents_dir = hypercode_dir.join("agents");
@@ -290,22 +463,23 @@ impl HypercodeConventions {
     }
 }
 
-/// Load a skill by name. Returns the built-in conventions doc for "hypercode-conventions".
+/// Load a skill by name. Resolution order: project `.hypercode/skills/`,
+/// then user `~/.hypercode/skills/`, then the built-in registry (including
+/// `hypercode-conventions`).
 pub fn load_skill(workspace_root: &Path, name: &str) -> Option<SkillDescriptor> {
-    if name == "hypercode-conventions" {
-        return Some(SkillDescriptor {
-            name: "hypercode-conventions".to_string(),
-            description: "Reference documentation for .hypercode/ workspace conventions"
-                .to_string(),
-            path: PathBuf::from("built-in"),
-            body: HYPERCODE_CONVENTIONS_DOCS.to_string(),
-        });
-    }
     if name.contains('/') || name.contains('\\') || name.contains("..") {
         return None;
     }
     let conventions = HypercodeConventions::discover(workspace_root);
-    conventions.skills.into_iter().find(|s| s.name == name)
+    if let Some(skill) = conventions.skills.into_iter().find(|s| s.name == name) {
+        return Some(skill);
+    }
+    if let Some(skill) = discover_user_skills().into_iter().find(|s| s.name == name) {
+        return Some(skill);
+    }
+    builtin_skill_descriptors()
+        .into_iter()
+        .find(|s| s.name == name)
 }
 
 #[cfg(test)]
@@ -313,6 +487,16 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_parse_frontmatter_requires_first_line() {
+        // A `---` in the middle of a document (e.g. inside a code fence)
+        // is not frontmatter.
+        let raw = "# Not frontmatter\n\n```yaml\n---\nname: decoy\n---\n```\n\nBody.";
+        let fm = parse_frontmatter(raw);
+        assert!(fm.fields.is_empty(), "mid-document --- must be ignored");
+        assert!(fm.body.contains("name: decoy"));
+    }
 
     #[test]
     fn test_parse_frontmatter_basic() {
@@ -412,7 +596,9 @@ mod tests {
         assert!(skill.is_some());
         let skill = skill.unwrap();
         assert_eq!(skill.name, "hypercode-conventions");
-        assert_eq!(skill.body, HYPERCODE_CONVENTIONS_DOCS);
+        // Bodies are frontmatter-parsed (trimmed); the doc has no
+        // frontmatter, so the body is the trimmed constant.
+        assert_eq!(skill.body, HYPERCODE_CONVENTIONS_DOCS.trim());
     }
 
     #[test]
@@ -437,5 +623,140 @@ mod tests {
         let skill = load_skill(tmp.path(), "my-skill");
         assert!(skill.is_some());
         assert_eq!(skill.unwrap().name, "my-skill");
+    }
+
+    #[test]
+    fn test_builtin_registry_contains_bundled_skills() {
+        let names: Vec<String> = BUILTIN_SKILLS.iter().map(|s| s.name.to_string()).collect();
+        for expected in [
+            "hypercode-conventions",
+            "hypercode-setup",
+            "migrate-from-claude-code",
+            "migrate-from-cursor",
+            "migrate-from-agy-codex",
+            "create-hypercode-skill",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "built-in skill missing: {} (have {:?})",
+                expected,
+                names
+            );
+        }
+        for d in builtin_skill_descriptors() {
+            assert!(
+                !d.description.is_empty(),
+                "{} has empty description",
+                d.name
+            );
+            assert!(!d.body.is_empty(), "{} has empty body", d.name);
+            assert_eq!(d.path, PathBuf::from("built-in"));
+        }
+    }
+
+    #[test]
+    fn test_load_skill_finds_builtin() {
+        let tmp = TempDir::new().unwrap();
+        let skill = load_skill(tmp.path(), "migrate-from-cursor").expect("builtin must resolve");
+        assert_eq!(skill.name, "migrate-from-cursor");
+        assert!(skill.body.contains(".cursorrules"));
+        assert_eq!(skill.path, PathBuf::from("built-in"));
+    }
+
+    #[test]
+    fn test_project_overrides_builtin() {
+        let tmp = TempDir::new().unwrap();
+        let skills_dir = tmp.path().join(".hypercode/skills");
+        fs::create_dir_all(&skills_dir).unwrap();
+        fs::write(
+            skills_dir.join("custom.md"),
+            "---\nname: migrate-from-cursor\ndescription: Project override\n---\n\nCustom body.",
+        )
+        .unwrap();
+
+        let skill = load_skill(tmp.path(), "migrate-from-cursor").expect("project skill must win");
+        assert_eq!(skill.body, "Custom body.");
+        assert_eq!(skill.description, "Project override");
+    }
+
+    #[test]
+    fn test_user_overrides_builtin() {
+        let home = TempDir::new().unwrap();
+        let user_skills = home.path().join(".hypercode/skills");
+        fs::create_dir_all(&user_skills).unwrap();
+        fs::write(
+            user_skills.join("setup.md"),
+            "---\nname: hypercode-setup\ndescription: User override\n---\n\nUser body.",
+        )
+        .unwrap();
+
+        let prev_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", home.path());
+
+        // Built-in is shadowed by the user-level file...
+        let skill = load_skill(Path::new("/nonexistent-workspace"), "hypercode-setup");
+        let skill = match skill {
+            Some(s) => s,
+            None => {
+                if let Some(h) = prev_home {
+                    std::env::set_var("HOME", h);
+                }
+                panic!("user skill must resolve when HOME is overridden")
+            }
+        };
+        assert_eq!(skill.body, "User body.");
+
+        // ...but a project skill still beats the user file.
+        let tmp = TempDir::new().unwrap();
+        let project_skills = tmp.path().join(".hypercode/skills");
+        fs::create_dir_all(&project_skills).unwrap();
+        fs::write(
+            project_skills.join("setup.md"),
+            "---\nname: hypercode-setup\ndescription: Project override\n---\n\nProject body.",
+        )
+        .unwrap();
+        let skill = load_skill(tmp.path(), "hypercode-setup").expect("project beats user");
+        assert_eq!(skill.body, "Project body.");
+
+        if let Some(h) = prev_home {
+            std::env::set_var("HOME", h);
+        }
+    }
+
+    #[test]
+    fn test_list_skills_precedence_and_dedup() {
+        let tmp = TempDir::new().unwrap();
+        let project_skills = tmp.path().join(".hypercode/skills");
+        fs::create_dir_all(&project_skills).unwrap();
+        fs::write(
+            project_skills.join("mine.md"),
+            "---\nname: migrate-from-cursor\ndescription: Project version\n---\n\nProject.",
+        )
+        .unwrap();
+
+        let listings = list_skills(tmp.path());
+        // Same name at project and built-in layers → exactly one listing.
+        assert_eq!(
+            listings
+                .iter()
+                .filter(|l| l.skill.name == "migrate-from-cursor")
+                .count(),
+            1
+        );
+        assert_eq!(
+            listings
+                .iter()
+                .find(|l| l.skill.name == "migrate-from-cursor")
+                .unwrap()
+                .source,
+            SkillSource::Project
+        );
+        // Built-ins not shadowed anywhere are still listed.
+        assert!(listings
+            .iter()
+            .any(|l| l.skill.name == "hypercode-setup" && l.source == SkillSource::Builtin));
+        assert!(listings
+            .iter()
+            .any(|l| l.skill.name == "create-hypercode-skill"));
     }
 }

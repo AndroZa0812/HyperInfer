@@ -105,6 +105,30 @@ jobs:
         run: cargo nextest run --profile ci --workspace --test integration
 
   # ---------------------------------------------------------------------------
+  # Compile-check the Windows-only code paths (cfg(windows) updater arm,
+  # zip dependency, etc.) so they do not surface for the first time in a
+  # tagged release build.
+  # ---------------------------------------------------------------------------
+  windows-check:
+    name: Windows Compile Check
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: hypercode-windows-check
+
+      - name: Check hypercode (windows-only code paths)
+        run: cargo check -p hypercode --all-targets
+
+  # ---------------------------------------------------------------------------
   # Fan-in: single required status check for branch protection / merge queue.
   # Always runs; fails if any upstream job failed or was cancelled.
   # Register "ci-success (Rust)" as the required check in branch protection.
@@ -112,7 +136,7 @@ jobs:
   ci-success:
     name: ci-success (Rust)
     runs-on: ubuntu-latest
-    needs: [unit-tests, integration-tests]
+    needs: [unit-tests, integration-tests, windows-check]
     if: always()
     steps:
       - name: Check all jobs passed
