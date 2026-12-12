@@ -299,6 +299,34 @@ pub trait Database: Clone + Send + Sync + 'static {
         Err(DbError::NotFound)
     }
 
+    // Provider instances (admin-configured upstream providers)
+    async fn list_provider_instances(&self) -> Result<Vec<ProviderInstance>, DbError> {
+        Ok(vec![])
+    }
+    async fn get_provider_instance(&self, id: &str) -> Result<Option<ProviderInstance>, DbError> {
+        let _ = id;
+        Ok(None)
+    }
+    async fn create_provider_instance(
+        &self,
+        req: CreateProviderInstanceRequest,
+    ) -> Result<ProviderInstance, DbError> {
+        let _ = req;
+        Err(DbError::NotFound)
+    }
+    async fn update_provider_instance(
+        &self,
+        id: &str,
+        req: UpdateProviderInstanceRequest,
+    ) -> Result<ProviderInstance, DbError> {
+        let _ = (id, req);
+        Err(DbError::NotFound)
+    }
+    async fn delete_provider_instance(&self, id: &str) -> Result<(), DbError> {
+        let _ = id;
+        Err(DbError::NotFound)
+    }
+
     // Model access grants
     async fn list_model_access_grants(
         &self,
@@ -733,4 +761,112 @@ pub struct UpdateGatewayModelRequest {
     pub aliases: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     pub description: Option<Option<String>>,
+}
+
+/// One admin-configured upstream provider instance (persisted server-side;
+/// the unit the dashboard manages and deployments may reference).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderInstance {
+    pub id: String,
+    pub name: String,
+    pub preset_id: Option<String>,
+    /// Coarse category: `local` | `gateway` | `custom`.
+    pub kind: String,
+    /// `$VAR` / `env:VAR` reference or a literal key; never serialized.
+    #[serde(skip_serializing)]
+    pub api_key_ref: Option<String>,
+    pub base_url: String,
+    /// Extra upstream request headers (e.g. `x-opencode-session`).
+    pub headers: Option<serde_json::Value>,
+    pub is_active: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Input payload for creating a provider instance. `preset_id` prefills
+/// kind/base_url/required headers server-side when those are absent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateProviderInstanceRequest {
+    pub name: String,
+    #[serde(default)]
+    pub preset_id: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key_ref: Option<String>,
+    #[serde(default)]
+    pub headers: Option<serde_json::Value>,
+    #[serde(default = "default_true")]
+    pub is_active: bool,
+}
+
+/// Input payload for updating a provider instance.
+///
+/// `api_key_ref`/`headers` use double-option semantics: omitted (`None`)
+/// keeps the stored value, explicit `null` (`Some(None)`) clears it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateProviderInstanceRequest {
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub preset_id: Option<Option<String>>,
+    pub kind: Option<String>,
+    pub base_url: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub api_key_ref: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub headers: Option<Option<serde_json::Value>>,
+    pub is_active: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_provider_instance_never_serializes_api_key_ref() {
+        let instance = ProviderInstance {
+            id: "00000000-0000-0000-0000-000000000001".to_string(),
+            name: "nim".to_string(),
+            preset_id: Some("nim".to_string()),
+            kind: "custom".to_string(),
+            api_key_ref: Some("nvapi-super-secret".to_string()),
+            base_url: "https://integrate.api.nvidia.com/v1".to_string(),
+            headers: None,
+            is_active: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let json = serde_json::to_string(&instance).unwrap();
+        assert!(!json.contains("nvapi-super-secret"), "{json}");
+        assert!(!json.contains("api_key_ref"), "{json}");
+    }
+
+    #[test]
+    fn test_update_provider_instance_request_distinguishes_omitted_from_null() {
+        let omitted: UpdateProviderInstanceRequest =
+            serde_json::from_str(r#"{"name":"x"}"#).unwrap();
+        assert_eq!(omitted.api_key_ref, None);
+        assert_eq!(omitted.headers, None);
+
+        let cleared: UpdateProviderInstanceRequest =
+            serde_json::from_str(r#"{"api_key_ref":null,"headers":null}"#).unwrap();
+        assert_eq!(cleared.api_key_ref, Some(None));
+        assert_eq!(cleared.headers, Some(None));
+
+        let set: UpdateProviderInstanceRequest =
+            serde_json::from_str(r#"{"api_key_ref":"env:NVIDIA_API_KEY"}"#).unwrap();
+        assert_eq!(
+            set.api_key_ref,
+            Some(Some("env:NVIDIA_API_KEY".to_string()))
+        );
+
+        // preset_id follows the same omitted-vs-null contract (clearable).
+        assert_eq!(omitted.preset_id, None);
+        let cleared_preset: UpdateProviderInstanceRequest =
+            serde_json::from_str(r#"{"preset_id":null}"#).unwrap();
+        assert_eq!(cleared_preset.preset_id, Some(None));
+    }
 }

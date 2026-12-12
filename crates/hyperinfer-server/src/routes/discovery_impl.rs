@@ -12,6 +12,7 @@ pub async fn discover_local_or_compatible(
     base_url: &str,
     api_key: Option<&str>,
     allow_localhost: bool,
+    extra_headers: &[(String, String)],
 ) -> Result<LocalDiscoveryResult, (StatusCode, String)> {
     if let Err(e) = crate::proxy::validate_base_url(base_url, allow_localhost) {
         if crate::proxy::is_localhost_url(base_url) && !allow_localhost {
@@ -34,7 +35,11 @@ pub async fn discover_local_or_compatible(
 
     if provider == "ollama" {
         let tags_url = format!("{}/api/tags", base);
-        let resp = client.get(&tags_url).send().await.map_err(|e| {
+        let mut tags_req = client.get(&tags_url);
+        for (name, value) in extra_headers {
+            tags_req = tags_req.header(name, value);
+        }
+        let resp = tags_req.send().await.map_err(|e| {
             (
                 StatusCode::BAD_GATEWAY,
                 format!("Failed to reach Ollama at {base_url}: {e}"),
@@ -73,7 +78,11 @@ pub async fn discover_local_or_compatible(
         for model in models.iter_mut().take(10) {
             let show_url = format!("{}/api/show", base);
             let body = serde_json::json!({ "name": model.id });
-            if let Ok(resp) = show_client.post(&show_url).json(&body).send().await {
+            let mut show_req = show_client.post(&show_url);
+            for (name, value) in extra_headers {
+                show_req = show_req.header(name, value);
+            }
+            if let Ok(resp) = show_req.json(&body).send().await {
                 if resp.status().is_success() {
                     if let Ok(raw) = resp.text().await {
                         if let Some(ctx) = parse_ollama_show_context_window(&raw) {
@@ -99,6 +108,13 @@ pub async fn discover_local_or_compatible(
         };
 
         let mut req = client.get(&models_url);
+        // Extra headers come from a saved instance and are already filtered
+        // of reserved names (see proxy::headers_json_to_vec), so they can
+        // never carry a competing Authorization. Order alone would not
+        // protect it: reqwest's RequestBuilder::header() appends.
+        for (name, value) in extra_headers {
+            req = req.header(name, value);
+        }
         if let Some(key) = api_key {
             req = req.header("Authorization", format!("Bearer {key}"));
         }
@@ -135,8 +151,15 @@ pub async fn discover_local_or_compatible(
             )
         })?;
 
-        let (tokenizer_supported, tokenizer_endpoint) =
-            probe_tokenizer_endpoint(base, provider, api_key, &models, allow_localhost).await;
+        let (tokenizer_supported, tokenizer_endpoint) = probe_tokenizer_endpoint(
+            base,
+            provider,
+            api_key,
+            &models,
+            allow_localhost,
+            extra_headers,
+        )
+        .await;
 
         Ok(LocalDiscoveryResult {
             provider: provider.to_string(),
@@ -154,6 +177,7 @@ async fn probe_tokenizer_endpoint(
     api_key: Option<&str>,
     models: &[DiscoveredModel],
     allow_localhost: bool,
+    extra_headers: &[(String, String)],
 ) -> (bool, Option<String>) {
     if provider != "vllm"
         && provider != "llamacpp"
@@ -189,6 +213,9 @@ async fn probe_tokenizer_endpoint(
     let fallback_body = serde_json::json!({ "content": "Hello world" });
 
     let mut req = probe_client.post(&tokenize_url).json(&primary_body);
+    for (name, value) in extra_headers {
+        req = req.header(name, value);
+    }
     if let Some(key) = api_key {
         req = req.header("Authorization", format!("Bearer {key}"));
     }
@@ -204,6 +231,9 @@ async fn probe_tokenizer_endpoint(
         } else if status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY {
             // Retry with {"content": "..."} body
             let mut req2 = probe_client.post(&tokenize_url).json(&fallback_body);
+            for (name, value) in extra_headers {
+                req2 = req2.header(name, value);
+            }
             if let Some(key) = api_key {
                 req2 = req2.header("Authorization", format!("Bearer {key}"));
             }

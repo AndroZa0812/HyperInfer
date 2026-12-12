@@ -33,12 +33,19 @@ impl OpenAiProvider {
 
     /// Like [`with_name_and_base_url`], but every outgoing request also
     /// carries `extra_headers` (e.g. gateway-mandated session headers).
+    /// Reserved names (auth/framing/hop-by-hop) are dropped: reqwest's
+    /// `RequestBuilder::header()` appends, so an extra `Authorization`
+    /// would otherwise ride alongside the real credential.
     pub fn with_name_base_url_and_headers(
         name: impl Into<String>,
         base_url: impl Into<String>,
         extra_headers: Vec<(String, String)>,
     ) -> Result<Self, reqwest::Error> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
+        let extra_headers = extra_headers
+            .into_iter()
+            .filter(|(name, _)| !is_reserved_extra_header(name))
+            .collect();
         Ok(Self {
             http_client: Client::builder()
                 .timeout(std::time::Duration::from_secs(300))
@@ -55,9 +62,31 @@ impl OpenAiProvider {
     }
 }
 
-/// Attach `extra_headers` to a request builder. Applied BEFORE the standard
-/// headers so a preset header can never clobber `Authorization` or
-/// `Content-Type` (reqwest is last-write-wins).
+fn is_reserved_extra_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "host"
+            | "content-length"
+            | "content-type"
+            | "content-encoding"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "cookie"
+            | "set-cookie"
+    )
+}
+
+/// Attach `extra_headers` to a request builder. Reserved names were already
+/// dropped at construction; ordering does not protect the standard headers
+/// because reqwest's `RequestBuilder::header()` appends rather than
+/// replaces.
 fn apply_extra_headers(
     req_builder: reqwest::RequestBuilder,
     extra_headers: &[(String, String)],
@@ -620,6 +649,23 @@ mod tests {
         assert_eq!(headers.len(), 1);
         assert_eq!(headers[0].0, "x-opencode-session");
         assert_eq!(headers[0].1, "ses_test123");
+    }
+
+    #[test]
+    fn test_openai_provider_drops_reserved_extra_headers() {
+        let provider = OpenAiProvider::with_name_base_url_and_headers(
+            "x",
+            "https://example.com",
+            vec![
+                ("Authorization".to_string(), "Bearer stolen".to_string()),
+                ("host".to_string(), "evil.example.com".to_string()),
+                ("x-opencode-session".to_string(), "ses_ok".to_string()),
+            ],
+        )
+        .unwrap();
+        let headers = provider.extra_headers();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "x-opencode-session");
     }
 
     #[test]

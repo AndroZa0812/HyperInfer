@@ -97,17 +97,26 @@ fn test_parse_openai_models() {
 #[test]
 fn test_builtin_provider_presets() {
     let presets = super::super::provider_presets::builtin_provider_presets();
-    assert_eq!(presets.len(), 8);
+    assert_eq!(presets.len(), 13);
 
     let ids: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
-    assert!(ids.contains(&"openai"));
-    assert!(ids.contains(&"anthropic"));
-    assert!(ids.contains(&"gemini"));
-    assert!(ids.contains(&"ollama"));
-    assert!(ids.contains(&"llamacpp"));
-    assert!(ids.contains(&"vllm"));
-    assert!(ids.contains(&"lmstudio"));
-    assert!(ids.contains(&"openai-compatible"));
+    for id in [
+        "openai",
+        "anthropic",
+        "gemini",
+        "ollama",
+        "llamacpp",
+        "vllm",
+        "lmstudio",
+        "openai-compatible",
+        "nim",
+        "nim-local",
+        "opencode-zen",
+        "opencode-go",
+        "nous-portal",
+    ] {
+        assert!(ids.contains(&id), "missing preset {id}");
+    }
 
     // Check local providers
     let ollama = presets.iter().find(|p| p.id == "ollama").unwrap();
@@ -120,6 +129,23 @@ fn test_builtin_provider_presets() {
     assert!(!openai.is_local);
     assert!(openai.api_key_required);
     assert!(!openai.default_zero_cost);
+
+    // Shared-catalog additions: generic compatible endpoints are custom-kind
+    // (an arbitrary remote endpoint is not local), and only OpenCode Go
+    // requires a per-client session header.
+    let compatible = presets
+        .iter()
+        .find(|p| p.id == "openai-compatible")
+        .unwrap();
+    assert!(!compatible.is_local);
+    let go = presets.iter().find(|p| p.id == "opencode-go").unwrap();
+    assert!(go.requires_session_header);
+    assert_eq!(
+        presets.iter().filter(|p| p.requires_session_header).count(),
+        1
+    );
+    let portal = presets.iter().find(|p| p.id == "nous-portal").unwrap();
+    assert!(portal.enabled);
 }
 
 #[test]
@@ -130,6 +156,9 @@ fn test_find_provider_preset_normalization() {
     assert!(find_provider_preset("lm-studio").is_some());
     assert!(find_provider_preset("google").is_some());
     assert!(find_provider_preset("OLLAMA").is_some());
+    assert!(find_provider_preset("nvidia").is_some());
+    assert!(find_provider_preset("Go").is_some());
+    assert!(find_provider_preset("zen").is_some());
     assert!(find_provider_preset("unknown").is_none());
 }
 
@@ -188,7 +217,207 @@ async fn test_list_provider_presets() {
     assert_eq!(resp.status_code(), 200);
     let body: serde_json::Value = resp.json();
     let providers = body["providers"].as_array().unwrap();
-    assert_eq!(providers.len(), 8);
+    assert_eq!(providers.len(), 13);
+}
+
+#[tokio::test]
+async fn test_discover_via_saved_provider_instance_resolves_secret_server_side() {
+    use hyperinfer_core::{CreateProviderInstanceRequest, Database as _};
+
+    let _guard = ENV_MUTEX.lock().await;
+    std::env::set_var("ALLOW_LOCALHOST_UPSTREAMS", "true");
+
+    // Mock upstream: only answers when BOTH the session header and the
+    // bearer key from the saved instance are present.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let ok = request.contains("x-opencode-session: ses_e2e")
+                    && request.contains("authorization: bearer oc_sk-e2e");
+                let (status, body) = if ok {
+                    ("200 OK", r#"{"data":[{"id":"glm-5.3"}]}"#.to_string())
+                } else {
+                    (
+                        "401 Unauthorized",
+                        r#"{"error":"missing headers"}"#.to_string(),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    // Saved instance holding the secret + session header.
+    let db = InMemoryDb::new();
+    let instance = db
+        .create_provider_instance(CreateProviderInstanceRequest {
+            name: "go".to_string(),
+            preset_id: Some("opencode-go".to_string()),
+            kind: Some("gateway".to_string()),
+            base_url: Some(format!("http://{upstream_addr}")),
+            api_key_ref: Some("oc_sk-e2e".to_string()),
+            headers: Some(serde_json::json!({"x-opencode-session": "ses_e2e"})),
+            is_active: true,
+        })
+        .await
+        .unwrap();
+
+    let db_for_resolver = db.clone();
+    let catalog_state = crate::routes::catalog::CatalogState::with_catalog(
+        hyperinfer_core::catalog::ModelCatalog::default(),
+    )
+    .with_provider_resolver(std::sync::Arc::new(move |id| {
+        let db = db_for_resolver.clone();
+        Box::pin(async move { db.get_provider_instance(&id).await.ok().flatten() })
+    }));
+
+    let jwt_secret = "test-secret-12345678901234567890";
+    let app = Router::new()
+        .route(
+            "/v1/admin/catalog/discover",
+            post(crate::routes::catalog::discover_provider_models),
+        )
+        .layer(middleware::from_fn_with_state(
+            std::sync::Arc::new(jwt_secret.to_string()),
+            auth_middleware,
+        ))
+        .with_state(catalog_state);
+    let server = TestServer::new(app);
+
+    let user = User {
+        id: "test-user".to_string(),
+        team_id: "test-team".to_string(),
+        email: "test@example.com".to_string(),
+        role: "admin".to_string(),
+        password_hash: None,
+        created_at: Utc::now(),
+    };
+    let token = create_auth_token(&user, jwt_secret, 3600).unwrap();
+
+    // No key and no base_url in the request — the server resolves both
+    // (plus headers) from the saved instance row.
+    let resp = server
+        .post("/v1/admin/catalog/discover")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(&serde_json::json!({
+            "provider": "opencode-go",
+            "provider_instance_id": instance.id,
+        }))
+        .await;
+    assert_eq!(resp.status_code(), 200, "body: {}", resp.text());
+    let body: serde_json::Value = resp.json();
+    let models = body.as_array().expect("enriched models array");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["id"].as_str().unwrap(), "glm-5.3");
+}
+
+#[tokio::test]
+async fn test_discover_via_custom_keyless_local_instance() {
+    use hyperinfer_core::{CreateProviderInstanceRequest, Database as _};
+
+    let _guard = ENV_MUTEX.lock().await;
+    std::env::set_var("ALLOW_LOCALHOST_UPSTREAMS", "true");
+
+    // Mock OpenAI-compatible upstream at /v1/models (no auth required).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let _ = stream.read(&mut buf).await.unwrap_or(0);
+                let body = r#"{"data":[{"id":"local-model"}]}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    // Custom instance: no preset, kind=local, no key.
+    let db = InMemoryDb::new();
+    let instance = db
+        .create_provider_instance(CreateProviderInstanceRequest {
+            name: "my-local".to_string(),
+            preset_id: None,
+            kind: Some("local".to_string()),
+            base_url: Some(format!("http://{upstream_addr}")),
+            api_key_ref: None,
+            headers: None,
+            is_active: true,
+        })
+        .await
+        .unwrap();
+
+    let db_for_resolver = db.clone();
+    let catalog_state = crate::routes::catalog::CatalogState::with_catalog(
+        hyperinfer_core::catalog::ModelCatalog::default(),
+    )
+    .with_provider_resolver(std::sync::Arc::new(move |id| {
+        let db = db_for_resolver.clone();
+        Box::pin(async move { db.get_provider_instance(&id).await.ok().flatten() })
+    }));
+
+    let jwt_secret = "test-secret-12345678901234567890";
+    let app = Router::new()
+        .route(
+            "/v1/admin/catalog/discover",
+            post(crate::routes::catalog::discover_provider_models),
+        )
+        .layer(middleware::from_fn_with_state(
+            std::sync::Arc::new(jwt_secret.to_string()),
+            auth_middleware,
+        ))
+        .with_state(catalog_state);
+    let server = TestServer::new(app);
+
+    let user = User {
+        id: "test-user".to_string(),
+        team_id: "test-team".to_string(),
+        email: "test@example.com".to_string(),
+        role: "admin".to_string(),
+        password_hash: None,
+        created_at: Utc::now(),
+    };
+    let token = create_auth_token(&user, jwt_secret, 3600).unwrap();
+
+    let resp = server
+        .post("/v1/admin/catalog/discover")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(&serde_json::json!({
+            "provider": "my-local",
+            "provider_instance_id": instance.id,
+        }))
+        .await;
+    assert_eq!(resp.status_code(), 200, "body: {}", resp.text());
+    let body: serde_json::Value = resp.json();
+    let models = body.as_array().expect("enriched models array");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["id"].as_str().unwrap(), "local-model");
+    assert!(models[0]["is_local"].as_bool().unwrap());
+
+    std::env::remove_var("ALLOW_LOCALHOST_UPSTREAMS");
 }
 
 #[tokio::test]

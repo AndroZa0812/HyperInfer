@@ -7,6 +7,8 @@
 //! - `POST /v1/admin/catalog/discover` — Query a provider's live `list_models()` endpoint
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +22,7 @@ use axum::{
 };
 use hyperinfer_core::{
     default_cache_path, Database, DiscoveredModel, ModelAccessGrant, ModelCatalog, ModelPricing,
-    ModelSpec, DEFAULT_CACHE_TTL_SECS, DEFAULT_CATALOG_URL,
+    ModelSpec, ProviderInstance, DEFAULT_CACHE_TTL_SECS, DEFAULT_CATALOG_URL,
 };
 
 use serde::{Deserialize, Serialize};
@@ -29,22 +31,36 @@ use tokio::sync::RwLock;
 use crate::auth::{extract_bearer_token, extract_cookie_token, validate_auth_token, RequireAdmin};
 use crate::proxy::validate_api_key;
 
+/// Resolves a saved provider instance by id (wired from `AppState.db` in
+/// `build_router` so discovery can use the saved credential server-side).
+pub type ProviderInstanceResolver = Arc<
+    dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<ProviderInstance>> + Send>> + Send + Sync,
+>;
+
 #[derive(Clone, Default)]
 pub struct CatalogState {
     pub catalog: Arc<RwLock<ModelCatalog>>,
+    pub provider_resolver: Option<ProviderInstanceResolver>,
 }
 
 impl CatalogState {
     pub fn new() -> Self {
         Self {
             catalog: Arc::new(RwLock::new(ModelCatalog::new())),
+            provider_resolver: None,
         }
     }
 
     pub fn with_catalog(catalog: ModelCatalog) -> Self {
         Self {
             catalog: Arc::new(RwLock::new(catalog)),
+            provider_resolver: None,
         }
+    }
+
+    pub fn with_provider_resolver(mut self, resolver: ProviderInstanceResolver) -> Self {
+        self.provider_resolver = Some(resolver);
+        self
     }
 
     /// Spawn a non-blocking background task to warm the catalog from disk cache or `models.dev`.
@@ -87,6 +103,11 @@ pub struct DiscoverModelsRequest {
     pub api_key_ref: Option<String>,
     /// Optional custom base URL (validated against SSRF).
     pub base_url: Option<String>,
+    /// Discover against a saved provider instance: the server resolves
+    /// base_url, credential, and headers from the providers row, so the
+    /// caller never needs the write-only key. Overrides `base_url`/`api_key_ref`.
+    #[serde(default)]
+    pub provider_instance_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -294,7 +315,7 @@ pub async fn list_openai_models<D: Database>(
 }
 
 /// Resolve caller identity from headers.
-async fn resolve_caller<D: Database>(
+pub(crate) async fn resolve_caller<D: Database>(
     state: &ModelsRouteState<D>,
     headers: &axum::http::HeaderMap,
 ) -> CallerIdentity {
@@ -328,7 +349,7 @@ async fn resolve_caller<D: Database>(
     CallerIdentity::Anonymous
 }
 
-enum CallerIdentity {
+pub(crate) enum CallerIdentity {
     Anonymous,
     ApiKey {
         team_id: String,
@@ -557,15 +578,64 @@ pub async fn discover_provider_models(
     _admin: RequireAdmin,
     Json(req): Json<DiscoverModelsRequest>,
 ) -> impl IntoResponse {
-    let provider_name = req.provider.trim().to_lowercase();
+    // Saved-instance resolution: the providers row is the single source
+    // for base_url, credential, and headers — the browser never holds the
+    // (write-only) key.
+    let resolved_instance: Option<ProviderInstance> = match &req.provider_instance_id {
+        Some(id) => {
+            let resolver = match &state.provider_resolver {
+                Some(r) => r.clone(),
+                None => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "provider instance resolution is unavailable",
+                    )
+                        .into_response()
+                }
+            };
+            match resolver(id.clone()).await {
+                Some(instance) => {
+                    if !instance.is_active {
+                        return (StatusCode::BAD_REQUEST, "provider instance is inactive")
+                            .into_response();
+                    }
+                    Some(instance)
+                }
+                None => {
+                    return (StatusCode::NOT_FOUND, "provider instance not found").into_response()
+                }
+            }
+        }
+        None => None,
+    };
 
-    // Look up provider preset for defaults
+    let provider_name = match &resolved_instance {
+        Some(instance) => instance
+            .preset_id
+            .clone()
+            .unwrap_or_else(|| instance.name.clone())
+            .trim()
+            .to_lowercase(),
+        None => req.provider.trim().to_lowercase(),
+    };
+
+    // Look up provider preset for defaults. A saved instance without a
+    // preset (e.g. a custom local server) derives its defaults from its
+    // kind instead: local instances are keyless and zero-cost, and a
+    // preset-less instance generally must not be blocked upfront for a
+    // missing key — if the upstream needs one it will say so.
     let preset = super::provider_presets::find_provider_preset(&provider_name);
-    let is_local = preset.as_ref().map(|p| p.is_local).unwrap_or(false);
-    let api_key_required = preset.as_ref().map(|p| p.api_key_required).unwrap_or(true);
+    let (is_local, api_key_required) = match (&preset, &resolved_instance) {
+        (Some(p), _) => (p.is_local, p.api_key_required),
+        (None, Some(instance)) => (instance.kind == "local", false),
+        (None, None) => (false, true),
+    };
 
     // Resolve API key (optional for local providers)
-    let api_key = resolve_env_key(&provider_name, req.api_key_ref.as_deref());
+    let api_key = match &resolved_instance {
+        Some(instance) => resolve_env_key(&provider_name, instance.api_key_ref.as_deref()),
+        None => resolve_env_key(&provider_name, req.api_key_ref.as_deref()),
+    };
     if api_key_required && api_key.is_none() {
         return (
             StatusCode::BAD_REQUEST,
@@ -574,26 +644,36 @@ pub async fn discover_provider_models(
             .into_response();
     }
 
-    // Determine base URL
-    let base_url = match req.base_url {
-        Some(url) => url,
-        None => {
-            if let Some(p) = &preset {
-                if !p.default_base_url.is_empty() {
-                    p.default_base_url.clone()
+    // Extra headers from the saved instance (OpenAI-compatible path only).
+    let extra_headers: Vec<(String, String)> = match &resolved_instance {
+        Some(instance) => crate::proxy::headers_json_to_vec(&instance.headers),
+        None => Vec::new(),
+    };
+
+    // Determine base URL (saved instance wins over the request's)
+    let base_url = if let Some(instance) = &resolved_instance {
+        instance.base_url.clone()
+    } else {
+        match req.base_url.clone() {
+            Some(url) => url,
+            None => {
+                if let Some(p) = &preset {
+                    if !p.default_base_url.is_empty() {
+                        p.default_base_url.clone()
+                    } else {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            "base_url required for openai-compatible provider",
+                        )
+                            .into_response();
+                    }
                 } else {
                     return (
                         StatusCode::BAD_REQUEST,
-                        "base_url required for openai-compatible provider",
+                        "base_url required for unknown provider",
                     )
                         .into_response();
                 }
-            } else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    "base_url required for unknown provider",
-                )
-                    .into_response();
             }
         }
     };
@@ -633,6 +713,7 @@ pub async fn discover_provider_models(
             &base_url,
             api_key.as_deref(),
             allow_localhost,
+            &extra_headers,
         )
         .await
         {
@@ -740,6 +821,7 @@ mod tests {
             provider: "openai".to_string(),
             model: "gpt-6".to_string(),
             api_key_ref: Some("sk-test".to_string()),
+            provider_instance_id: None,
             base_url: "https://api.openai.com/v1".to_string(),
             is_active: true,
             weight: 1,
@@ -758,6 +840,7 @@ mod tests {
             provider: "openai".to_string(),
             model: "qwen3-local-gguf".to_string(),
             api_key_ref: Some("local".to_string()),
+            provider_instance_id: None,
             base_url: "http://127.0.0.1:9931".to_string(),
             is_active: true,
             weight: 1,
@@ -776,6 +859,7 @@ mod tests {
             provider: "anthropic".to_string(),
             model: "claude-fable-5".to_string(),
             api_key_ref: Some("sk-ant".to_string()),
+            provider_instance_id: None,
             base_url: "https://api.anthropic.com".to_string(),
             is_active: false,
             weight: 1,

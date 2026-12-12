@@ -43,11 +43,12 @@ pub use tokenizer::{
 };
 pub use traits::{
     AgentSession, AgentSessionsPage, ApiKey, ConfigStore, CreateGatewayModelRequest,
-    CreateMemoryRequest, Database, GatewayModel, GrantInput, ListAgentSessionsFilter,
-    ListMemoriesFilter, ListUsageLogsFilter, McpToolCallSummary, Memory, MemorySearchResult,
-    ModelAccessGrant, ModelAlias, NewUsageLog, Quota, SearchMemoriesRequest, Team, TrajectoryEvent,
-    UpdateGatewayModelRequest, UpdateMemoryRequest, UpsertAgentSessionRequest, UsageLog,
-    UsageLogsPage, UsageSummary, User,
+    CreateMemoryRequest, CreateProviderInstanceRequest, Database, GatewayModel, GrantInput,
+    ListAgentSessionsFilter, ListMemoriesFilter, ListUsageLogsFilter, McpToolCallSummary, Memory,
+    MemorySearchResult, ModelAccessGrant, ModelAlias, NewUsageLog, ProviderInstance, Quota,
+    SearchMemoriesRequest, Team, TrajectoryEvent, UpdateGatewayModelRequest, UpdateMemoryRequest,
+    UpdateProviderInstanceRequest, UpsertAgentSessionRequest, UsageLog, UsageLogsPage,
+    UsageSummary, User,
 };
 pub use types::{
     ChatChunk, ChatMessage, ChatRequest, ChatResponse, Choice, Config, ContentPart,

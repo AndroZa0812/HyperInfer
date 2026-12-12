@@ -84,6 +84,16 @@ async fn setup_test_db() -> (SqlxDb, ContainerAsync<Postgres>) {
         .await
         .expect("Failed to run migration 011");
 
+    sqlx::raw_sql(include_str!("../migrations/012_gateway_models.sql"))
+        .execute(&pool)
+        .await
+        .expect("Failed to run migration 012");
+
+    sqlx::raw_sql(include_str!("../migrations/013_providers.sql"))
+        .execute(&pool)
+        .await
+        .expect("Failed to run migration 013");
+
     (SqlxDb::new(pool), postgres)
 }
 
@@ -912,6 +922,7 @@ async fn test_deployment_crud() {
         provider: "openai".to_string(),
         model: "gpt-4".to_string(),
         api_key_ref: Some("sk-test123".to_string()),
+        provider_instance_id: None,
         base_url: "https://api.openai.com/v1".to_string(),
         is_active: true,
         weight: 5,
@@ -957,6 +968,7 @@ async fn test_deployment_crud() {
         provider: "openai".to_string(),
         model: "gpt-4".to_string(),
         api_key_ref: None,
+        provider_instance_id: None,
         base_url: "https://api.openai.com/v1".to_string(),
         is_active: false,
         weight: 10,
@@ -1000,6 +1012,7 @@ async fn test_deployment_list_filter_by_active() {
         provider: "openai".to_string(),
         model: "gpt-4".to_string(),
         api_key_ref: None,
+        provider_instance_id: None,
         base_url: "https://api.openai.com/v1".to_string(),
         is_active: true,
         weight: 1,
@@ -1019,6 +1032,7 @@ async fn test_deployment_list_filter_by_active() {
         provider: "openai".to_string(),
         model: "gpt-4".to_string(),
         api_key_ref: None,
+        provider_instance_id: None,
         base_url: "https://api.openai.com/v1".to_string(),
         is_active: false,
         weight: 1,
@@ -1074,6 +1088,7 @@ async fn test_deployment_unique_name_constraint() {
         provider: "openai".to_string(),
         model: "gpt-4".to_string(),
         api_key_ref: None,
+        provider_instance_id: None,
         base_url: "https://api.openai.com/v1".to_string(),
         is_active: true,
         weight: 1,
@@ -1095,4 +1110,103 @@ async fn test_deployment_unique_name_constraint() {
         result,
         Err(hyperinfer_core::DbError::UniqueViolation(_))
     ));
+}
+
+#[tokio::test]
+async fn test_provider_instance_crud_postgres() {
+    let (db, _container) = setup_test_db().await;
+
+    let created = db
+        .create_provider_instance(hyperinfer_core::CreateProviderInstanceRequest {
+            name: "nim".to_string(),
+            preset_id: Some("nim".to_string()),
+            kind: Some("custom".to_string()),
+            base_url: Some("https://integrate.api.nvidia.com/v1".to_string()),
+            api_key_ref: Some("env:NVIDIA_API_KEY".to_string()),
+            headers: Some(serde_json::json!({"x-opencode-session": "ses_pg"})),
+            is_active: true,
+        })
+        .await
+        .expect("create provider instance");
+
+    let got = db
+        .get_provider_instance(&created.id)
+        .await
+        .expect("get provider instance")
+        .expect("provider instance exists");
+    assert_eq!(got.name, "nim");
+    assert_eq!(got.api_key_ref.as_deref(), Some("env:NVIDIA_API_KEY"));
+
+    // Case-insensitive duplicate name must violate the LOWER(name) index.
+    let dup = db
+        .create_provider_instance(hyperinfer_core::CreateProviderInstanceRequest {
+            name: "NIM".to_string(),
+            preset_id: None,
+            kind: Some("custom".to_string()),
+            base_url: Some("https://example.com".to_string()),
+            api_key_ref: None,
+            headers: None,
+            is_active: true,
+        })
+        .await;
+    assert!(matches!(
+        dup,
+        Err(hyperinfer_core::DbError::UniqueViolation(_))
+    ));
+
+    let updated = db
+        .update_provider_instance(
+            &created.id,
+            hyperinfer_core::UpdateProviderInstanceRequest {
+                is_active: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update provider instance");
+    assert!(!updated.is_active);
+
+    // Key rotation + header writes persist through the bind ordering.
+    let rotated = db
+        .update_provider_instance(
+            &created.id,
+            hyperinfer_core::UpdateProviderInstanceRequest {
+                api_key_ref: Some(Some("oc_sk-rotated".to_string())),
+                headers: Some(Some(
+                    serde_json::json!({"x-opencode-session": "ses_rotated"}),
+                )),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("rotate key");
+    assert_eq!(rotated.api_key_ref.as_deref(), Some("oc_sk-rotated"));
+    assert_eq!(
+        rotated.headers.as_ref().unwrap()["x-opencode-session"].as_str(),
+        Some("ses_rotated")
+    );
+
+    // Explicit null clears preset and key at the SQL layer too.
+    let cleared = db
+        .update_provider_instance(
+            &created.id,
+            hyperinfer_core::UpdateProviderInstanceRequest {
+                preset_id: Some(None),
+                api_key_ref: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("clear preset/key");
+    assert_eq!(cleared.preset_id, None);
+    assert_eq!(cleared.api_key_ref, None);
+
+    db.delete_provider_instance(&created.id)
+        .await
+        .expect("delete provider instance");
+    assert!(db
+        .get_provider_instance(&created.id)
+        .await
+        .expect("get after delete")
+        .is_none());
 }

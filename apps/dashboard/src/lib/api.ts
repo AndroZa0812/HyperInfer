@@ -38,6 +38,9 @@ import type {
   DiscoverModelsRequest,
   EnrichedDiscoveredModel,
   ProviderPresetsResponse,
+  ProviderInstance,
+  CreateProviderInstanceRequest,
+  UpdateProviderInstanceRequest,
 } from "./types";
 
 const API_BASE = "/v1";
@@ -315,6 +318,23 @@ export const api = {
     }),
   getProviderPresets: () =>
     fetchApi<ProviderPresetsResponse>("/admin/providers"),
+  getProviderInstances: () => fetchApi<ProviderInstance[]>("/admin/provider-instances"),
+  getProviderInstance: (id: string) =>
+    fetchApi<ProviderInstance>(`/admin/provider-instances/${encodeURIComponent(id)}`),
+  createProviderInstance: (req: CreateProviderInstanceRequest) =>
+    fetchApi<ProviderInstance>("/admin/provider-instances", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  updateProviderInstance: (id: string, req: UpdateProviderInstanceRequest) =>
+    fetchApi<ProviderInstance>(`/admin/provider-instances/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(req),
+    }),
+  deleteProviderInstance: (id: string) =>
+    fetchApi<void>(`/admin/provider-instances/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
   getTeamModels: (teamId: string) =>
     fetchApi<GatewayModel[]>(`/teams/${encodeURIComponent(teamId)}/models`),
 };

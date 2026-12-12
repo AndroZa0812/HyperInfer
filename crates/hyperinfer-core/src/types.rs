@@ -392,9 +392,19 @@ pub struct Deployment {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateDeploymentRequest {
     pub name: String,
+    /// Optional on the wire: when `provider_instance_id` is given the
+    /// server fills it from the instance (preset_id ?? name).
+    #[serde(default)]
     pub provider: String,
     pub model: String,
     pub api_key_ref: Option<String>,
+    /// Save a provider instance instead of a raw key: the server resolves
+    /// base_url/key/headers from that instance at create/proxy time and
+    /// stores `api_key_ref = "provider-instance:<id>"`.
+    #[serde(default)]
+    pub provider_instance_id: Option<String>,
+    /// Optional on the wire for the same reason as `provider`.
+    #[serde(default)]
     pub base_url: String,
     #[serde(default = "default_true")]
     pub is_active: bool,
@@ -476,6 +486,7 @@ mod tests {
             provider: "openai".to_string(),
             model: "gpt-4".to_string(),
             api_key_ref: None,
+            provider_instance_id: None,
             base_url: "https://api.openai.com".to_string(),
             is_active: true,
             weight: 1,
@@ -497,6 +508,7 @@ mod tests {
             provider: "openai".to_string(),
             model: "gpt-4".to_string(),
             api_key_ref: None,
+            provider_instance_id: None,
             base_url: "https://api.openai.com".to_string(),
             is_active: true,
             weight: 1,
@@ -518,6 +530,7 @@ mod tests {
             provider: "openai".to_string(),
             model: "gpt-4".to_string(),
             api_key_ref: None,
+            provider_instance_id: None,
             base_url: "https://api.openai.com".to_string(),
             is_active: true,
             weight: 1,

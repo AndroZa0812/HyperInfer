@@ -1,6 +1,6 @@
 <script lang="ts">
     import { api } from '#lib/api';
-    import type { ProviderPreset, EnrichedDiscoveredModel } from '#lib/types';
+    import type { ProviderInstance, ProviderPreset, EnrichedDiscoveredModel } from '#lib/types';
     import Modal from '@hyperinfer/ui/Modal.svelte';
     import Button from '@hyperinfer/ui/Button.svelte';
     import Input from '@hyperinfer/ui/Input.svelte';
@@ -12,9 +12,10 @@
         allowLocalhostUpstreams: boolean;
         onClose: () => void;
         onImported: () => Promise<void> | void;
+        providerInstance?: ProviderInstance | null;
     }
 
-    let { open, providers, allowLocalhostUpstreams, onClose, onImported }: Props = $props();
+    let { open, providers, allowLocalhostUpstreams, onClose, onImported, providerInstance = null }: Props = $props();
 
     let provider = $state('');
     let baseUrl = $state('');
@@ -26,23 +27,30 @@
     let error = $state('');
     let success = $state('');
 
-    const providerOptions = $derived(
-        providers.length > 0
-            ? providers.map((p) => ({ value: p.id, label: p.label }))
-            : [
-                { value: 'openai', label: 'OpenAI' },
-                { value: 'anthropic', label: 'Anthropic' },
-                { value: 'gemini', label: 'Gemini' },
-                { value: 'ollama', label: 'Ollama (local)' },
-            ]
-    );
+    const providerOptions = $derived.by(() => {
+        const base =
+            providers.length > 0
+                ? providers.map((p) => ({ value: p.id, label: p.label }))
+                : [
+                      { value: 'openai', label: 'OpenAI' },
+                      { value: 'anthropic', label: 'Anthropic' },
+                      { value: 'gemini', label: 'Gemini' },
+                      { value: 'ollama', label: 'Ollama (local)' },
+                  ];
+        // A preset-less instance's name is not a preset option; surface it
+        // explicitly so the (disabled) Select does not render blank.
+        if (providerInstance && provider && !base.some((o) => o.value === provider)) {
+            return [{ value: provider, label: providerInstance.name }, ...base];
+        }
+        return base;
+    });
 
     const selectedPreset = $derived(providers.find((p) => p.id === provider) ?? null);
 
     $effect(() => {
         if (open) {
-            provider = '';
-            baseUrl = '';
+            provider = providerInstance?.preset_id ?? providerInstance?.name ?? '';
+            baseUrl = providerInstance?.base_url ?? '';
             apiKeyRef = '';
             discovered = [];
             selected = new Set();
@@ -52,7 +60,7 @@
     });
 
     $effect(() => {
-        if (selectedPreset) {
+        if (selectedPreset && !providerInstance) {
             baseUrl = selectedPreset.default_base_url;
         }
     });
@@ -67,8 +75,9 @@
         try {
             const results = await api.discoverProviderModels({
                 provider,
-                base_url: baseUrl || undefined,
-                api_key_ref: apiKeyRef || undefined,
+                base_url: providerInstance ? providerInstance.base_url : baseUrl || undefined,
+                api_key_ref: providerInstance ? undefined : apiKeyRef || undefined,
+                provider_instance_id: providerInstance?.id,
             });
             discovered = results;
             selected = new Set(results.map((m) => m.id));
@@ -98,13 +107,20 @@
         try {
             for (const m of discovered) {
                 if (!selected.has(m.id)) continue;
-                const isLocal = m.is_local ?? selectedPreset?.is_local ?? false;
+                const isLocal = Boolean(
+                    m.is_local || providerInstance?.kind === 'local' || selectedPreset?.is_local
+                );
                 const dep = await api.createDeployment({
-                    name: `${provider}/${m.id}`,
+                    // Instance-scoped name: two instances of the same preset
+                    // (nim-prod / nim-dev) must not collide on "nim/<model>".
+                    name: `${providerInstance?.name ?? provider}/${m.id}`,
                     provider,
                     model: m.id,
-                    base_url: baseUrl,
-                    api_key_ref: apiKeyRef || undefined,
+                    base_url: providerInstance?.base_url ?? baseUrl,
+                    api_key_ref: providerInstance
+                        ? `provider-instance:${providerInstance.id}`
+                        : apiKeyRef || undefined,
+                    provider_instance_id: providerInstance?.id,
                     is_active: true,
                     weight: 1,
                     priority: 0,
@@ -150,14 +166,26 @@
             <div class="mb-4 p-3 bg-[var(--success)]/10 border border-[var(--success)] rounded-lg text-sm text-[var(--success)]">{success}</div>
         {/if}
         <div class="space-y-4">
-            <Select label="Provider" options={providerOptions} value={provider} onchange={(v) => { provider = v; }} />
-            <Input label="Base URL" bind:value={baseUrl} placeholder="https://api.openai.com/v1" />
-            <Input
-                label={selectedPreset?.api_key_required ? "API Key Ref" : "API Key Ref (optional for local providers)"}
-                bind:value={apiKeyRef}
-                placeholder="env:OPENAI_API_KEY"
-            />
-            {#if selectedPreset?.is_local && !allowLocalhostUpstreams}
+            <Select label="Provider" options={providerOptions} value={provider} disabled={!!providerInstance} onchange={(v) => { provider = v; }} />
+            {#if providerInstance}
+                <div class="text-sm text-[var(--on-surface-variant)]">
+                    Base URL: <span class="font-mono">{providerInstance.base_url}</span> (from the saved instance)
+                </div>
+            {:else}
+                <Input label="Base URL" bind:value={baseUrl} placeholder="https://api.openai.com/v1" />
+            {/if}
+            {#if providerInstance}
+                <div class="p-3 bg-[var(--surface-container)] border border-[var(--outline-variant)] rounded-lg text-sm text-[var(--on-surface-variant)]">
+                    Using the saved credential + headers from provider instance <strong>{providerInstance.name}</strong> — resolved server-side.
+                </div>
+            {:else}
+                <Input
+                    label={selectedPreset?.api_key_required ? "API Key Ref" : "API Key Ref (optional for local providers)"}
+                    bind:value={apiKeyRef}
+                    placeholder="env:OPENAI_API_KEY"
+                />
+            {/if}
+            {#if (selectedPreset?.is_local || providerInstance?.kind === 'local') && !allowLocalhostUpstreams}
                 <div class="p-3 bg-[var(--warning)]/10 border border-[var(--warning)] rounded-lg text-sm text-[var(--warning)]">
                     Local provider detected. Set <code class="font-mono">ALLOW_LOCALHOST_UPSTREAMS=true</code> on the gateway for localhost discovery.
                 </div>

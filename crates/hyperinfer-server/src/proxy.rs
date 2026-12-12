@@ -359,6 +359,114 @@ fn resolve_api_key_ref(raw: &str) -> String {
     }
 }
 
+/// Header names a provider instance may never set on outbound upstream
+/// requests: auth credentials the proxy itself owns, framing headers
+/// reqwest manages, and hop-by-hop headers. Compared case-insensitively.
+/// `RequestBuilder::header()` appends rather than replaces, so letting an
+/// instance carry e.g. `Authorization` would send a duplicate, competing
+/// credential alongside the resolved one.
+pub(crate) fn is_reserved_header_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "host"
+            | "content-length"
+            | "content-type"
+            | "content-encoding"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "cookie"
+            | "set-cookie"
+    )
+}
+
+/// Pre-resolve every candidate deployment's credentials, dropping the ones
+/// bound to a missing/inactive provider instance so routing can fail over
+/// to the remaining healthy deployments instead of failing the request
+/// after the engine already picked the dead one.
+pub(crate) async fn filter_unresolvable_deployments<D: Database>(
+    db: &D,
+    deployments: &[hyperinfer_core::Deployment],
+) -> (
+    Vec<hyperinfer_core::Deployment>,
+    std::collections::HashMap<String, (String, Vec<(String, String)>, Option<String>)>,
+) {
+    let mut candidates = Vec::with_capacity(deployments.len());
+    let mut resolved = std::collections::HashMap::new();
+    for deployment in deployments {
+        match resolve_deployment_credentials(db, &deployment.api_key_ref).await {
+            Ok(credentials) => {
+                resolved.insert(deployment.id.clone(), credentials);
+                candidates.push(deployment.clone());
+            }
+            Err(e) => {
+                tracing::warn!(
+                    deployment_id = %deployment.id,
+                    error = %e,
+                    "skipping deployment whose provider instance cannot be resolved"
+                );
+            }
+        }
+    }
+    (candidates, resolved)
+}
+
+/// Convert a provider instance's `headers` JSON object into header pairs
+/// (string values only; reserved names dropped, anything else dropped).
+pub(crate) fn headers_json_to_vec(headers: &Option<serde_json::Value>) -> Vec<(String, String)> {
+    match headers {
+        Some(serde_json::Value::Object(map)) => map
+            .iter()
+            .filter_map(|(k, v)| {
+                if is_reserved_header_name(k) {
+                    None
+                } else {
+                    v.as_str().map(|s| (k.clone(), s.to_string()))
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Resolve a deployment's stored `api_key_ref` into (key, extra headers,
+/// live base_url override).
+///
+/// The `provider-instance:<id>` form (written when a deployment is created
+/// from a saved provider instance) resolves key, headers, AND base_url
+/// from the providers row at proxy time — rotating the instance key (or
+/// changing its base_url) takes effect without touching deployments, and
+/// a missing/inactive instance **fails selection outright** (Err) instead
+/// of forwarding with an empty key (which keyless local upstreams would
+/// happily serve).
+pub(crate) async fn resolve_deployment_credentials<D: Database>(
+    db: &D,
+    raw: &str,
+) -> Result<(String, Vec<(String, String)>, Option<String>), String> {
+    if let Some(id) = raw.strip_prefix("provider-instance:") {
+        let id = id.trim();
+        let instance = db
+            .get_provider_instance(id)
+            .await
+            .map_err(|e| format!("provider instance resolution failed for {id}: {e}"))?
+            .ok_or_else(|| format!("provider instance not found: {id}"))?;
+        if !instance.is_active {
+            return Err(format!("provider instance is inactive: {id}"));
+        }
+        let key = resolve_api_key_ref(instance.api_key_ref.as_deref().unwrap_or(""));
+        let headers = headers_json_to_vec(&instance.headers);
+        Ok((key, headers, Some(instance.base_url.clone())))
+    } else {
+        Ok((resolve_api_key_ref(raw), Vec::new(), None))
+    }
+}
+
 fn default_base_url_for_provider(provider: &Provider) -> String {
     match provider {
         Provider::Anthropic => "https://api.anthropic.com".to_string(),
@@ -500,6 +608,16 @@ impl ProxyRouter {
             return Err(RoutingError::NoDeployments(request.model.clone()));
         }
 
+        // Exclude deployments bound to a missing/inactive provider
+        // instance up front so the engine fails over to healthy ones;
+        // if none remain, selection fails closed.
+        let (candidates, resolved_credentials) =
+            filter_unresolvable_deployments(db, deployments).await;
+        if candidates.is_empty() {
+            return Err(RoutingError::AllDeploymentsFailed(request.model.clone()));
+        }
+        let deployments = &candidates;
+
         // Build a per-request engine to avoid mutating the shared pool.
         let engine = RouterEngine::new(GlobalLimits::default());
         Self::register_all_strategies(&engine).await;
@@ -556,10 +674,16 @@ impl ProxyRouter {
             );
         }
 
+        let (api_key, headers, instance_base_url) = resolved_credentials
+            .get(&selected.id)
+            .cloned()
+            .ok_or_else(|| RoutingError::AllDeploymentsFailed(request.model.clone()))?;
+        let base_url = instance_base_url.unwrap_or(base_url);
         Ok(SelectedDeployment {
             deployment: selected.as_ref().clone(),
             base_url,
-            api_key: resolve_api_key_ref(&selected.api_key_ref),
+            api_key,
+            headers,
             provider: selected.provider.clone(),
             mutators,
         })
@@ -617,11 +741,12 @@ fn resolve_provider(
     registry: &ProviderRegistry,
     provider: &Provider,
     base_url: &str,
+    extra_headers: &[(String, String)],
 ) -> Result<Arc<dyn LlmProvider>, u16> {
     let default_url = default_base_url_for_provider(provider);
     let normalized = normalize_provider_base_url(base_url, provider);
 
-    if normalized == default_url {
+    if normalized == default_url && extra_headers.is_empty() {
         if let Some(p) = registry.get(&provider.to_string()) {
             return Ok(p);
         }
@@ -638,9 +763,17 @@ fn resolve_provider(
             .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
             .map_err(|_| 500u16),
         Provider::OpenAI | Provider::Other | Provider::Custom(_) => {
-            OpenAiProvider::with_base_url(normalized)
-                .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
-                .map_err(|_| 500u16)
+            // Extra headers (e.g. an instance's x-opencode-session) apply on
+            // the OpenAI-compatible path via the headers-aware constructor.
+            // Anthropic/Gemini branches above intentionally ignore them:
+            // those provider types have no extra-headers constructor.
+            OpenAiProvider::with_name_base_url_and_headers(
+                provider.to_string(),
+                normalized,
+                extra_headers.to_vec(),
+            )
+            .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+            .map_err(|_| 500u16)
         }
     }
 }
@@ -662,9 +795,10 @@ pub async fn forward_chat(
     api_key: &str,
     provider: &Provider,
     allow_localhost: bool,
+    extra_headers: &[(String, String)],
 ) -> Result<ChatResponse, u16> {
     validate_base_url(base_url, allow_localhost)?;
-    let llm_provider = resolve_provider(registry, provider, base_url)?;
+    let llm_provider = resolve_provider(registry, provider, base_url, extra_headers)?;
     llm_provider
         .chat(request, api_key)
         .await
@@ -679,9 +813,10 @@ pub async fn forward_chat_stream(
     api_key: &str,
     provider: &Provider,
     allow_localhost: bool,
+    extra_headers: &[(String, String)],
 ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatChunk, HyperInferError>> + Send>>, u16> {
     validate_base_url(base_url, allow_localhost)?;
-    let llm_provider = resolve_provider(registry, provider, base_url)?;
+    let llm_provider = resolve_provider(registry, provider, base_url, extra_headers)?;
     Ok(llm_provider.stream(request, api_key))
 }
 
@@ -715,6 +850,9 @@ pub struct SelectedDeployment {
     pub deployment: RouterDeployment,
     pub base_url: String,
     pub api_key: String,
+    /// Extra upstream headers resolved from the deployment's provider
+    /// instance (empty for plain `api_key_ref` deployments).
+    pub headers: Vec<(String, String)>,
     pub provider: Provider,
     pub mutators: crate::mutators::DeploymentMutators,
 }
@@ -729,6 +867,15 @@ pub async fn select_deployment<D: Database>(
     if deployments.is_empty() {
         return Err(RoutingError::NoDeployments(request.model.clone()));
     }
+
+    // Exclude deployments bound to a missing/inactive provider instance
+    // up front so the engine fails over to healthy ones; if none remain,
+    // selection fails closed.
+    let (candidates, resolved_credentials) = filter_unresolvable_deployments(db, deployments).await;
+    if candidates.is_empty() {
+        return Err(RoutingError::AllDeploymentsFailed(request.model.clone()));
+    }
+    let deployments = &candidates;
 
     let engine = RouterEngine::new(GlobalLimits::default());
     engine
@@ -804,6 +951,11 @@ pub async fn select_deployment<D: Database>(
         .map(|d| crate::mutators::DeploymentMutators::from_metadata(&d.metadata))
         .unwrap_or_default();
 
+    let (api_key, headers, instance_base_url) = resolved_credentials
+        .get(&selected.id)
+        .cloned()
+        .ok_or_else(|| RoutingError::AllDeploymentsFailed(request.model.clone()))?;
+    let base_url = instance_base_url.unwrap_or(base_url);
     Ok(SelectedDeployment {
         deployment: RouterDeployment::new(
             selected.model_name.clone(),
@@ -812,7 +964,8 @@ pub async fn select_deployment<D: Database>(
             selected.api_key_ref.clone(),
         ),
         base_url,
-        api_key: resolve_api_key_ref(&selected.api_key_ref),
+        api_key,
+        headers,
         provider: selected.provider.clone(),
         mutators,
     })
@@ -871,6 +1024,138 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[tokio::test]
+    async fn test_resolve_deployment_credentials_from_provider_instance() {
+        use crate::standalone::InMemoryDb;
+        use hyperinfer_core::{CreateProviderInstanceRequest, Database as _};
+
+        let db = InMemoryDb::new();
+        let instance = db
+            .create_provider_instance(CreateProviderInstanceRequest {
+                name: "go".to_string(),
+                preset_id: Some("opencode-go".to_string()),
+                kind: Some("gateway".to_string()),
+                base_url: Some("https://opencode.ai/inference/go/openai".to_string()),
+                api_key_ref: Some("oc_sk-first".to_string()),
+                headers: Some(serde_json::json!({"x-opencode-session": "ses_abc"})),
+                is_active: true,
+            })
+            .await
+            .unwrap();
+
+        let (key, headers, base_url) =
+            resolve_deployment_credentials(&db, &format!("provider-instance:{}", instance.id))
+                .await
+                .unwrap();
+        assert_eq!(key, "oc_sk-first");
+        assert_eq!(
+            headers,
+            vec![("x-opencode-session".to_string(), "ses_abc".to_string())]
+        );
+        assert_eq!(
+            base_url.as_deref(),
+            Some("https://opencode.ai/inference/go/openai")
+        );
+
+        // Rotating the instance key is picked up through the same ref form.
+        db.update_provider_instance(
+            &instance.id,
+            hyperinfer_core::UpdateProviderInstanceRequest {
+                api_key_ref: Some(Some("oc_sk-rotated".to_string())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (key2, _, _) =
+            resolve_deployment_credentials(&db, &format!("provider-instance:{}", instance.id))
+                .await
+                .unwrap();
+        assert_eq!(key2, "oc_sk-rotated");
+
+        // Unknown instance fails closed (selection error upstream).
+        let missing = resolve_deployment_credentials(&db, "provider-instance:does-not-exist").await;
+        assert!(missing.is_err(), "{missing:?}");
+
+        // Inactive instance also fails closed.
+        db.update_provider_instance(
+            &instance.id,
+            hyperinfer_core::UpdateProviderInstanceRequest {
+                is_active: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let inactive =
+            resolve_deployment_credentials(&db, &format!("provider-instance:{}", instance.id))
+                .await;
+        assert!(inactive.is_err(), "{inactive:?}");
+
+        // Plain refs keep their existing semantics.
+        let (key4, headers4, base4) = resolve_deployment_credentials(&db, "literal-key")
+            .await
+            .unwrap();
+        assert_eq!(key4, "literal-key");
+        assert!(headers4.is_empty());
+        assert_eq!(base4, None);
+    }
+
+    #[test]
+    fn test_headers_json_to_vec_filters_reserved_headers() {
+        let headers = Some(serde_json::json!({
+            "x-opencode-session": "ses_abc",
+            "Authorization": "Bearer stolen",
+            "host": "evil.example.com",
+            "content-type": "text/plain",
+            "Content-Length": "5",
+            "cookie": "a=b",
+        }));
+        let vec = headers_json_to_vec(&headers);
+        assert_eq!(
+            vec,
+            vec![("x-opencode-session".to_string(), "ses_abc".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_filter_unresolvable_deployments_skips_dead_instances() {
+        use crate::standalone::InMemoryDb;
+
+        let db = InMemoryDb::new();
+        let dead = hyperinfer_core::Deployment {
+            id: "dep-dead".to_string(),
+            name: "dead".to_string(),
+            provider: "openai".to_string(),
+            model: "m".to_string(),
+            api_key_ref: "provider-instance:does-not-exist".to_string(),
+            base_url: "https://dead.example.com".to_string(),
+            is_active: true,
+            weight: 1,
+            priority: 0,
+            max_tpm: None,
+            max_rpm: None,
+            cost_per_1k_input_tokens: None,
+            cost_per_1k_output_tokens: None,
+            metadata: serde_json::Value::Null,
+            sort_order: 0,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let mut healthy = dead.clone();
+        healthy.id = "dep-healthy".to_string();
+        healthy.api_key_ref = "literal-key".to_string();
+
+        let (candidates, resolved) = filter_unresolvable_deployments(&db, &[dead, healthy]).await;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, "dep-healthy");
+        assert_eq!(
+            resolved.get("dep-healthy").map(|(k, _, _)| k.as_str()),
+            Some("literal-key")
+        );
+        assert!(!resolved.contains_key("dep-dead"));
+    }
+
     #[test]
     fn test_normalize_provider_base_url() {
         assert_eq!(
@@ -914,14 +1199,20 @@ mod tests {
         let registry = ProviderRegistry::new();
         hyperinfer_providers::init_default_registry(&registry);
 
-        let openai = resolve_provider(&registry, &Provider::OpenAI, "https://api.openai.com/v1")
-            .expect("openai");
+        let openai = resolve_provider(
+            &registry,
+            &Provider::OpenAI,
+            "https://api.openai.com/v1",
+            &[],
+        )
+        .expect("openai");
         assert_eq!(openai.name(), "openai");
 
         let anthropic = resolve_provider(
             &registry,
             &Provider::Anthropic,
             "https://api.anthropic.com/v1",
+            &[],
         )
         .expect("anthropic");
         assert_eq!(anthropic.name(), "anthropic");
@@ -930,6 +1221,7 @@ mod tests {
             &registry,
             &Provider::Anthropic,
             "https://proxy.example.com/v1",
+            &[],
         )
         .expect("custom anthropic");
         assert_eq!(custom.name(), "anthropic");

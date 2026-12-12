@@ -12,6 +12,7 @@ pub mod logs;
 pub mod mcp_admin;
 pub mod memories;
 pub mod multi_sdk;
+pub mod provider_instances;
 pub mod provider_presets;
 pub mod routing;
 pub mod teams;
@@ -119,6 +120,11 @@ pub async fn auth_config_handler<D: Database + 'static, C: ConfigStore>() -> imp
         users::me_handler,
         users::logout_handler,
         users::change_password_handler,
+        provider_instances::list_provider_instances,
+        provider_instances::get_provider_instance,
+        provider_instances::create_provider_instance,
+        provider_instances::update_provider_instance,
+        provider_instances::delete_provider_instance,
     ),
     components(schemas(
         teams::CreateTeamRequest,
@@ -130,6 +136,8 @@ pub async fn auth_config_handler<D: Database + 'static, C: ConfigStore>() -> imp
         LoginRequest,
         LoginResponse,
         MeResponse,
+        provider_instances::CreateProviderInstanceRequestBody,
+        provider_instances::UpdateProviderInstanceRequestBody,
     )),
     tags(
         (name = "teams", description = "Team management"),
@@ -139,6 +147,7 @@ pub async fn auth_config_handler<D: Database + 'static, C: ConfigStore>() -> imp
         (name = "model_aliases", description = "Model alias management"),
         (name = "quotas", description = "Quota management"),
         (name = "auth", description = "Authentication"),
+        (name = "providers", description = "Provider instance management"),
     ),
     info(
         title = "HyperInfer Control Plane API",
@@ -282,6 +291,17 @@ where
                 .delete(deployments::delete_deployment),
         )
         .route(
+            "/v1/admin/provider-instances",
+            get(provider_instances::list_provider_instances)
+                .post(provider_instances::create_provider_instance),
+        )
+        .route(
+            "/v1/admin/provider-instances/{id}",
+            get(provider_instances::get_provider_instance)
+                .put(provider_instances::update_provider_instance)
+                .delete(provider_instances::delete_provider_instance),
+        )
+        .route(
             "/v1/admin/routing/config",
             get(routing::admin_get_routing_config).put(routing::admin_update_routing_config),
         )
@@ -350,11 +370,24 @@ where
         ));
 
     // Dynamic model catalog & provider discovery routes (HYP-77)
-    let catalog_state = catalog::CatalogState::new();
+    let mut catalog_state = catalog::CatalogState::new();
+    // Discovery resolves saved provider instances (secret + headers)
+    // server-side by id.
+    {
+        let db_for_resolver = state.db.clone();
+        catalog_state.provider_resolver = Some(std::sync::Arc::new(move |id| {
+            let db = db_for_resolver.clone();
+            Box::pin(async move { db.get_provider_instance(&id).await.ok().flatten() })
+        }));
+    }
     catalog_state.spawn_background_load();
 
     let catalog_public_router = Router::new()
         .route("/v1/models", get(catalog::list_openai_models::<D>))
+        .route(
+            "/v1/providers",
+            get(provider_instances::list_public_providers::<D>),
+        )
         .with_state(catalog::ModelsRouteState {
             db: state.db.clone(),
             catalog: catalog_state.clone(),

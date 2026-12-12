@@ -170,6 +170,7 @@ async fn dispatch_sdk_chat<D: Database + Clone + Send + Sync + 'static, C: Confi
             &selected.api_key,
             &selected.provider,
             proxy_router.allows_localhost(),
+            &selected.headers,
         )
         .await
         {
@@ -285,6 +286,7 @@ async fn dispatch_sdk_chat<D: Database + Clone + Send + Sync + 'static, C: Confi
         &selected.api_key,
         &selected.provider,
         proxy_router.allows_localhost(),
+        &selected.headers,
     )
     .await
     {
