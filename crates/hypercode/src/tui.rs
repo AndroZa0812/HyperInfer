@@ -4,7 +4,7 @@
 use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
-use crate::agent::{AgentPhase, ApprovalMode};
+use crate::agent::{AgentEvent, AgentPhase, ApprovalMode};
 use crate::line_editor::{EditorAction, LineEditor};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -813,6 +813,65 @@ fn render_entry_lines(entry: &TranscriptEntry, cols: u16) -> Vec<String> {
 pub struct PendingApproval {
     pub preview: String,
     pub reason: String,
+}
+
+/// Commands from the UI loop to the agent task (unified loop, spec §1).
+/// `Prompt` commands queue in the channel itself while a turn runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiCmd {
+    /// Submit a prompt (or slash command) for processing.
+    Prompt(String),
+    /// Steer the in-flight turn; the agent task pushes it onto the steer
+    /// queue. While idle the loop converts this to `Prompt` (spec §7).
+    Steer(String),
+    /// Cancel the in-flight turn only (queued prompts are kept).
+    CancelTurn,
+    /// Apply a new approval mode (agent is the source of truth, spec §8).
+    SetApprovalMode(ApprovalMode),
+    /// Busy Ctrl-D / EOF: cancel the turn, discard the queue, exit.
+    Shutdown,
+}
+
+/// What kind of yes/no question an `ApprovalRequest` asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalRequestKind {
+    /// A tool-call approval (`ApprovalHandler::approve`).
+    Approval,
+    /// A free-form confirmation (`/update` proceed prompt).
+    Confirm,
+}
+
+/// A yes/no request from the agent task to the UI loop; dropping the
+/// responder (or the UI channel) resolves the ask as deny.
+#[derive(Debug)]
+pub struct ApprovalRequest {
+    pub kind: ApprovalRequestKind,
+    pub preview: String,
+    pub reason: String,
+    pub respond_to: tokio::sync::oneshot::Sender<bool>,
+}
+
+/// Updates from the agent task to the UI loop. `AgentEvent`s are forwarded
+/// verbatim (`AgentEvent: Clone`, verified against `ToolCall`/`ToolOutput`/
+/// `Usage`/`GateResult` derives) and mapped to transcript entries by the
+/// UI loop; repl-command output rides the `System`/`Error` variants.
+#[derive(Debug)]
+pub enum UiUpdate {
+    Agent(AgentEvent),
+    System(String),
+    Error(String),
+    ClearTranscript,
+    ApprovalModeChanged(ApprovalMode),
+    ApprovalRequest(ApprovalRequest),
+    /// A queued prompt has started processing (its user entry flips from
+    /// queued to started).
+    PromptStarted(String),
+    /// Processing of one prompt finished. `should_exit` is `/quit`.
+    TurnFinished {
+        should_exit: bool,
+    },
+    /// Discovered model ids for completion refresh.
+    ModelsUpdated(Vec<String>),
 }
 
 /// Viewport state for the interactive TUI.

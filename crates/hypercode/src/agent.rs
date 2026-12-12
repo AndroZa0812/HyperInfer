@@ -457,6 +457,10 @@ pub struct Agent {
     checkpoints: CheckpointManager,
     turn_counter: usize,
     steer_queue: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    /// Optional shared approval-mode slot (unified TUI loop): when set,
+    /// `approval_mode()` reads it so a mode change sent mid-turn applies
+    /// at the next step boundary without `&mut self` (spec §8).
+    approval_mode_slot: Option<Arc<std::sync::Mutex<ApprovalMode>>>,
 }
 
 impl Agent {
@@ -502,6 +506,7 @@ impl Agent {
             checkpoints,
             turn_counter: 0,
             steer_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            approval_mode_slot: None,
         }
     }
 
@@ -537,6 +542,14 @@ impl Agent {
 
     pub fn with_event_sink<S: EventSink + 'static>(mut self, sink: S) -> Self {
         self.event_sink = Arc::new(sink);
+        self
+    }
+
+    /// Attach a shared approval-mode slot (seeded by the caller with the
+    /// current mode). External writes take effect at the next approval
+    /// check; `set_approval_mode` writes through to the slot.
+    pub fn with_approval_mode_slot(mut self, slot: Arc<std::sync::Mutex<ApprovalMode>>) -> Self {
+        self.approval_mode_slot = Some(slot);
         self
     }
 
@@ -984,14 +997,20 @@ impl Agent {
         }
     }
 
-    /// Get the current approval mode.
+    /// Get the current approval mode (shared slot wins when attached).
     pub fn approval_mode(&self) -> ApprovalMode {
-        self.config.approval_mode
+        match &self.approval_mode_slot {
+            Some(slot) => *slot.lock().unwrap(),
+            None => self.config.approval_mode,
+        }
     }
 
-    /// Set the approval mode.
+    /// Set the approval mode (writes through to the shared slot if any).
     pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
         self.config.approval_mode = mode;
+        if let Some(slot) = &self.approval_mode_slot {
+            *slot.lock().unwrap() = mode;
+        }
     }
 
     /// Replace the chat backend.
@@ -1043,7 +1062,7 @@ impl Agent {
             ));
         }
 
-        match self.config.approval_mode {
+        match self.approval_mode() {
             ApprovalMode::AutoApprove => None,
             ApprovalMode::ApproveAll => Some(format!(
                 "ApprovalMode::ApproveAll requires approval for '{}'",
@@ -1215,9 +1234,9 @@ impl Agent {
         // Build tool context with the cancellation token for this turn
         let turn_tool_ctx = self.tool_ctx.clone().with_cancel_token(cancel.clone());
 
-        let tool_defs = if self.config.approval_mode == ApprovalMode::ChatOnly {
+        let tool_defs = if self.approval_mode() == ApprovalMode::ChatOnly {
             None
-        } else if self.config.approval_mode == ApprovalMode::Plan {
+        } else if self.approval_mode() == ApprovalMode::Plan {
             // In Plan mode, only expose read-only tools
             let defs: Vec<_> = self
                 .registry
@@ -1388,7 +1407,7 @@ impl Agent {
             self.history.push(assistant_msg.clone());
 
             // Base case: no tool calls or chat-only/plan mode -> turn is complete
-            if tool_calls.is_empty() || self.config.approval_mode == ApprovalMode::ChatOnly {
+            if tool_calls.is_empty() || self.approval_mode() == ApprovalMode::ChatOnly {
                 let steers = self.drain_steers();
                 if !steers.is_empty() {
                     for text in steers {
@@ -2302,6 +2321,28 @@ mod tests {
         history
             .iter()
             .any(|m| m.role == hyperinfer_core::MessageRole::User && m.content == text)
+    }
+
+    #[test]
+    fn test_approval_mode_slot_override() {
+        let slot = Arc::new(Mutex::new(ApprovalMode::Plan));
+        let backend = Arc::new(SteerMockBackend::new(vec!["done"], None, None));
+        let mut agent = Agent::new(
+            AgentConfig::default(),
+            backend,
+            ToolRegistry::new(),
+            ToolContext::new(std::env::temp_dir()),
+        )
+        .with_approval_mode_slot(slot.clone());
+        // Slot overrides the config value (default SmartSandbox).
+        assert_eq!(agent.approval_mode(), ApprovalMode::Plan);
+        // External writes (agent task SetApprovalMode) are visible at once.
+        *slot.lock().unwrap() = ApprovalMode::ChatOnly;
+        assert_eq!(agent.approval_mode(), ApprovalMode::ChatOnly);
+        // set_approval_mode keeps config and slot in sync.
+        agent.set_approval_mode(ApprovalMode::AutoApprove);
+        assert_eq!(agent.approval_mode(), ApprovalMode::AutoApprove);
+        assert_eq!(*slot.lock().unwrap(), ApprovalMode::AutoApprove);
     }
 
     #[tokio::test]

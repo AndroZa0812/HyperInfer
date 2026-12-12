@@ -949,6 +949,94 @@ impl ApprovalHandler for TerminalApprovalHandler {
     }
 }
 
+/// Ask the UI loop a yes/no question over the update channel and await
+/// the answer; a closed channel or dropped responder denies. Used for
+/// the `/update` confirmation in TUI mode (spec §5).
+pub async fn confirm_via_channel(
+    tx: &tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>,
+    prompt: String,
+) -> bool {
+    let (respond_to, rx) = tokio::sync::oneshot::channel();
+    let sent = tx.send(crate::tui::UiUpdate::ApprovalRequest(
+        crate::tui::ApprovalRequest {
+            kind: crate::tui::ApprovalRequestKind::Confirm,
+            preview: prompt,
+            reason: String::new(),
+            respond_to,
+        },
+    ));
+    if sent.is_err() {
+        return false;
+    }
+    rx.await.unwrap_or(false)
+}
+
+/// `EventSink` bridge for the unified TUI loop: forwards `AgentEvent`
+/// clones to the UI loop over the update channel (`AgentEvent: Clone`
+/// verified, so no `TranscriptOp` translation layer is needed). Tracks
+/// streamed deltas exactly like `TerminalEventSink`.
+#[derive(Clone)]
+pub struct ChannelEventSink {
+    tx: tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>,
+    streamed_any: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ChannelEventSink {
+    pub fn new(tx: tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>) -> Self {
+        Self {
+            tx,
+            streamed_any: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    pub fn take_streamed(&self) -> bool {
+        self.streamed_any
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl EventSink for ChannelEventSink {
+    fn on_event(&self, event: &AgentEvent) {
+        if matches!(event, AgentEvent::AssistantDelta { .. }) {
+            self.streamed_any
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = self.tx.send(crate::tui::UiUpdate::Agent(event.clone()));
+    }
+}
+
+/// `ApprovalHandler` bridge for the unified TUI loop: sends the request
+/// to the UI loop and awaits the oneshot answer. Channel closed or the
+/// UI dropped the responder (turn cancelled) resolves to deny.
+pub struct ChannelApprovalHandler {
+    tx: tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>,
+}
+
+impl ChannelApprovalHandler {
+    pub fn new(tx: tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>) -> Self {
+        Self { tx }
+    }
+}
+
+#[async_trait]
+impl ApprovalHandler for ChannelApprovalHandler {
+    async fn approve(&self, call: &ToolCall, reason: &str) -> bool {
+        let (respond_to, rx) = tokio::sync::oneshot::channel();
+        let sent = self.tx.send(crate::tui::UiUpdate::ApprovalRequest(
+            crate::tui::ApprovalRequest {
+                kind: crate::tui::ApprovalRequestKind::Approval,
+                preview: format_tool_call_preview(call),
+                reason: reason.to_string(),
+                respond_to,
+            },
+        ));
+        if sent.is_err() {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+}
+
 /// Format a redacted config view for display (never shows raw secrets).
 pub fn format_redacted_config(view: &crate::config::RedactedConfigView) -> String {
     let mut out = String::new();
@@ -2114,5 +2202,105 @@ mod tests {
         assert!(CliOptions::parse_from(["update", "--dry"]).is_err());
         // unknown positional after update
         assert!(CliOptions::parse_from(["update", "banana"]).is_err());
+    }
+
+    fn bridge_tool_call() -> ToolCall {
+        ToolCall {
+            id: "call-1".to_string(),
+            name: "bash".to_string(),
+            arguments: "{\"command\": \"ls\"}".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_channel_approval_handler_denies_when_receiver_dropped() {
+        use crate::tui::UiUpdate;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        drop(rx);
+        let handler = ChannelApprovalHandler::new(tx);
+        let approved = handler.approve(&bridge_tool_call(), "needs approval").await;
+        assert!(!approved, "closed channel must deny, never hang");
+    }
+
+    #[tokio::test]
+    async fn test_channel_approval_handler_roundtrip() {
+        use crate::tui::{ApprovalRequestKind, UiUpdate};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        let handler = ChannelApprovalHandler::new(tx);
+        let call = bridge_tool_call();
+        let task = tokio::spawn(async move { handler.approve(&call, "needs approval").await });
+
+        let update = rx.recv().await.expect("approval request sent to UI");
+        let respond_to = match update {
+            UiUpdate::ApprovalRequest(req) => {
+                assert_eq!(req.kind, ApprovalRequestKind::Approval);
+                assert!(req.preview.contains("bash"), "preview: {}", req.preview);
+                assert_eq!(req.reason, "needs approval");
+                req.respond_to
+            }
+            other => panic!("expected ApprovalRequest, got {:?}", other),
+        };
+        respond_to.send(true).expect("handler awaiting answer");
+        assert!(task.await.unwrap(), "UI approved => approve() true");
+    }
+
+    #[test]
+    fn test_event_bridge_maps_delta_and_finalize() {
+        use crate::agent::AgentEvent;
+        use crate::tui::UiUpdate;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        let sink = ChannelEventSink::new(tx);
+        sink.on_event(&AgentEvent::AssistantDelta {
+            text: "hel".to_string(),
+        });
+        sink.on_event(&AgentEvent::AssistantDelta {
+            text: "lo".to_string(),
+        });
+        sink.on_event(&AgentEvent::AssistantResponse {
+            content: "hello".to_string(),
+            tool_calls: Vec::new(),
+        });
+
+        let first = rx.try_recv().expect("delta forwarded");
+        assert!(
+            matches!(first, UiUpdate::Agent(AgentEvent::AssistantDelta { text }) if text == "hel")
+        );
+        let second = rx.try_recv().expect("delta forwarded");
+        assert!(
+            matches!(second, UiUpdate::Agent(AgentEvent::AssistantDelta { text }) if text == "lo")
+        );
+        let third = rx.try_recv().expect("finalize forwarded");
+        assert!(matches!(
+            third,
+            UiUpdate::Agent(AgentEvent::AssistantResponse { ref content, ref tool_calls })
+            if content == "hello" && tool_calls.is_empty()
+        ));
+        assert!(rx.try_recv().is_err(), "no extra updates");
+        assert!(sink.take_streamed(), "deltas mark streamed");
+        assert!(!sink.take_streamed(), "take_streamed resets");
+    }
+
+    #[tokio::test]
+    async fn test_confirm_via_channel_roundtrip_and_deny_on_drop() {
+        use crate::tui::{ApprovalRequestKind, UiUpdate};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        let tx2 = tx.clone();
+        let task =
+            tokio::spawn(async move { confirm_via_channel(&tx2, "Proceed?".to_string()).await });
+        let update = rx.recv().await.expect("confirm request sent");
+        match update {
+            UiUpdate::ApprovalRequest(req) => {
+                assert_eq!(req.kind, ApprovalRequestKind::Confirm);
+                assert_eq!(req.preview, "Proceed?");
+                req.respond_to.send(false).expect("awaiting answer");
+            }
+            other => panic!("expected confirm request, got {:?}", other),
+        }
+        assert!(!task.await.unwrap(), "UI denied => confirm false");
+
+        // Closed UI channel denies instead of hanging.
+        let (tx3, rx3) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        drop(rx3);
+        assert!(!confirm_via_channel(&tx3, "Proceed?".to_string()).await);
     }
 }
