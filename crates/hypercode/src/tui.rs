@@ -119,9 +119,20 @@ pub struct MouseCaptureGuard {
 impl MouseCaptureGuard {
     pub fn enter() -> Self {
         let enabled =
-            crossterm::execute!(io::stdout(), crossterm::event::EnableMouseCapture).is_ok();
+            mouse_capture_enabled_for(std::env::var("HYPERCODE_NO_MOUSE").ok().as_deref())
+                && crossterm::execute!(io::stdout(), crossterm::event::EnableMouseCapture).is_ok();
         Self { enabled }
     }
+}
+
+/// Mouse capture trades plain click-drag text selection for wheel
+/// scrolling; `HYPERCODE_NO_MOUSE=1` opts out (restoring native
+/// selection behavior).
+fn mouse_capture_enabled_for(opt_out: Option<&str>) -> bool {
+    !matches!(
+        opt_out.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes")
+    )
 }
 
 impl Drop for MouseCaptureGuard {
@@ -487,7 +498,9 @@ fn parse_ansi_items(line: &str) -> Vec<AnsiItem> {
                 while let Some(&next) = chars.peek() {
                     seq.push(next);
                     chars.next();
-                    if next.is_ascii_alphabetic() {
+                    // ECMA-48 CSI final bytes are 0x40..=0x7E ('@'..='~'),
+                    // not just alphabetic (e.g. ESC[200~ bracketed paste).
+                    if ('@'..='~').contains(&next) {
                         break;
                     }
                 }
@@ -660,15 +673,33 @@ fn wrap_ansi_line(line: &str, width: usize) -> Vec<String> {
         lines.push(current);
     }
 
+    // Close/reopen active SGR sequences across wrapped lines so a style
+    // neither leaks onto following chrome nor vanishes at slice boundaries.
+    let mut active: Vec<String> = Vec::new();
     lines
         .into_iter()
         .enumerate()
         .map(|(i, items)| {
-            if i == 0 {
-                format!("{}{}", leading, ansi_items_to_string(&items))
+            let reopen = if i == 0 {
+                String::new()
             } else {
-                ansi_items_to_string(&items)
+                active.concat()
+            };
+            let body = ansi_items_to_string(&items);
+            for item in &items {
+                if let AnsiItem::Ansi(seq) = item {
+                    if seq == "\x1b[0m" || seq == "\x1b[m" {
+                        active.clear();
+                    } else if seq.ends_with('m') {
+                        active.push(seq.clone());
+                    }
+                }
             }
+            let mut line = format!("{}{}{}", if i == 0 { &leading } else { "" }, reopen, body);
+            if !active.is_empty() {
+                line.push_str("\x1b[0m");
+            }
+            line
         })
         .collect()
 }
@@ -917,6 +948,11 @@ pub struct TuiViewport {
     /// Pending interactive approval request, if any; while set, approval
     /// keys take precedence over the draft editor (spec §5).
     pub pending_approval: Option<PendingApproval>,
+    /// Bumped on every transcript mutation; keys the wrapped-lines cache.
+    transcript_version: u64,
+    /// Cached wrapped transcript keyed by (cols, transcript_version) so a
+    /// frame doesn't re-wrap the whole history several times over.
+    wrapped_cache: std::cell::RefCell<Option<(u16, u64, Vec<String>)>>,
 }
 
 impl TuiViewport {
@@ -953,7 +989,13 @@ impl TuiViewport {
             busy: false,
             queued_count: 0,
             pending_approval: None,
+            transcript_version: 0,
+            wrapped_cache: std::cell::RefCell::new(None),
         }
+    }
+
+    fn touch_transcript(&mut self) {
+        self.transcript_version = self.transcript_version.wrapping_add(1);
     }
 
     /// Set whether a turn is currently running.
@@ -1027,6 +1069,7 @@ impl TuiViewport {
     fn append_entry(&mut self, entry: TranscriptEntry) -> usize {
         let added = render_entry_lines(&entry, self.size.cols).len() as i64;
         self.transcript.push(entry);
+        self.touch_transcript();
         let idx = self.transcript.len() - 1;
         self.adjust_scroll_for_line_delta(added);
         idx
@@ -1068,6 +1111,7 @@ impl TuiViewport {
         };
         let before = render_entry_lines(entry, self.size.cols).len() as i64;
         self.transcript[idx].queued = false;
+        self.touch_transcript();
         let after = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
         self.adjust_scroll_for_line_delta(after - before);
     }
@@ -1094,6 +1138,7 @@ impl TuiViewport {
         let entry = &mut self.transcript[idx];
         entry.source.push_str(&text);
         entry.rendered = None;
+        self.touch_transcript();
         let after = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
         self.adjust_scroll_for_line_delta(after - before);
     }
@@ -1110,6 +1155,7 @@ impl TuiViewport {
         let before = render_entry_lines(entry, self.size.cols).len() as i64;
         let lines = render_assistant_final_lines(&entry.source, self.size.cols);
         self.transcript[idx].rendered = Some((self.size.cols, lines));
+        self.touch_transcript();
         let after = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
         self.adjust_scroll_for_line_delta(after - before);
     }
@@ -1151,6 +1197,7 @@ impl TuiViewport {
 
     pub fn clear_transcript(&mut self) {
         self.transcript.clear();
+        self.touch_transcript();
         self.scroll_offset = 0;
     }
 
@@ -1321,11 +1368,19 @@ impl TuiViewport {
     }
 
     fn wrapped_transcript(&self) -> Vec<String> {
+        if let Some((cols, version, lines)) = self.wrapped_cache.borrow().as_ref() {
+            if *cols == self.size.cols && *version == self.transcript_version {
+                return lines.clone();
+            }
+        }
         let cols = self.size.cols;
-        self.transcript
+        let lines: Vec<String> = self
+            .transcript
             .iter()
             .flat_map(|entry| render_entry_lines(entry, cols))
-            .collect()
+            .collect();
+        *self.wrapped_cache.borrow_mut() = Some((cols, self.transcript_version, lines.clone()));
+        lines
     }
 
     pub fn max_scroll_offset(&self) -> usize {
@@ -1557,13 +1612,16 @@ impl TuiViewport {
             };
         }
 
-        // Steer: Ctrl+Enter (kitty-enhanced: Enter+CONTROL) or legacy
-        // Ctrl+J (raw-mode byte 0x0A arrives as Char('j')+CONTROL; CSI-u
-        // codepoint 10 arrives as Char('\n')). Empty draft is a no-op.
+        // Steer: Ctrl+Enter (kitty-enhanced: Enter+CONTROL), Alt+Enter
+        // (ESC-prefixed, distinguishable in every legacy terminal), or
+        // legacy Ctrl+J (raw-mode byte 0x0A arrives as Char('j')+CONTROL;
+        // CSI-u codepoint 10 arrives as Char('\n')). Empty draft is a no-op.
         let is_steer_key = matches!(
             (key.code, key.modifiers.contains(KeyModifiers::CONTROL)),
-            (KeyCode::Enter, true) | (KeyCode::Char('j'), true) | (KeyCode::Char('\n'), _)
-        );
+            (KeyCode::Char('j'), true) | (KeyCode::Char('\n'), _)
+        ) || (key.code == KeyCode::Enter
+            && (key.modifiers.contains(KeyModifiers::CONTROL)
+                || key.modifiers.contains(KeyModifiers::ALT)));
         if is_steer_key {
             let draft = self.editor.buffer().to_string();
             if draft.is_empty() {
@@ -1858,6 +1916,11 @@ impl TuiViewport {
         let visible = &wrapped_transcript[start..end];
         for line in visible {
             out.push_str(line);
+            // Safety: never leak an open SGR (bold/underline/bg) onto the
+            // separator line below, even for lines sliced mid-span.
+            if line.contains('\x1b') {
+                out.push_str("\x1b[0m");
+            }
             out.push('\n');
         }
 
@@ -2162,6 +2225,11 @@ impl UiLoopState {
                 self.finalize_live(viewport, !self.turn_completed);
                 self.streamed_any = false;
                 self.turn_completed = false;
+                // A turn unwind always clears any pending approval display
+                // (e.g. Ctrl-C raced the agent's approval await), whatever
+                // follows (exit, queued prompt, or idle).
+                viewport.set_pending_approval(None);
+                self.pending_responder = None;
                 if should_exit {
                     // Queue behind /quit is discarded with the session.
                     viewport.queued_count = 0;
@@ -2171,8 +2239,6 @@ impl UiLoopState {
                     self.queued_count -= 1;
                     viewport.queued_count = self.queued_count;
                 } else {
-                    viewport.set_pending_approval(None);
-                    self.pending_responder = None;
                     viewport.set_turn_running(false);
                 }
                 should_exit
@@ -3427,6 +3493,60 @@ mod tests {
             "expected Steer, got {action:?}"
         );
         assert!(vp.input_buffer.is_empty());
+    }
+
+    #[test]
+    fn test_alt_enter_steers_with_draft() {
+        // Alt+Enter (ESC-prefixed) is distinguishable from plain Enter in
+        // every legacy terminal — the no-kitty steer path.
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.editor.set_buffer("steer via alt-enter");
+        vp.sync_from_editor();
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert!(
+            matches!(action, EditorAction::Steer(ref s) if s == "steer via alt-enter"),
+            "expected Steer, got {action:?}"
+        );
+        assert!(vp.input_buffer.is_empty());
+    }
+
+    #[test]
+    fn test_parse_ansi_items_tilde_terminated_csi() {
+        // CSI final bytes are 0x40..=0x7E (e.g. '~' in ESC[200~ bracketed
+        // paste), not just alphabetic.
+        let items = parse_ansi_items("\x1b[200~hello");
+        assert!(
+            matches!(&items[0], AnsiItem::Ansi(seq) if seq == "\x1b[200~"),
+            "{items:?}"
+        );
+        assert!(matches!(items[1], AnsiItem::Ch('h')), "{items:?}");
+    }
+
+    #[test]
+    fn test_wrap_ansi_line_reopens_and_closes_sgr() {
+        // A styled span split across wrapped lines must close at each line
+        // end and reopen at the next line start, so styles neither leak
+        // onto following chrome nor vanish at slice boundaries.
+        let lines = wrap_ansi_line("\x1b[1mhello world this is bold", 10);
+        assert!(lines.len() > 1, "{lines:?}");
+        assert!(
+            lines[0].ends_with("\x1b[0m"),
+            "first line must close SGR: {lines:?}"
+        );
+        assert!(
+            lines[1].starts_with("\x1b[1m"),
+            "second line must reopen SGR: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_mouse_capture_opt_out_env() {
+        assert!(!mouse_capture_enabled_for(Some("1")));
+        assert!(!mouse_capture_enabled_for(Some("true")));
+        assert!(!mouse_capture_enabled_for(Some("TRUE")));
+        assert!(mouse_capture_enabled_for(Some("0")));
+        assert!(mouse_capture_enabled_for(Some("false")));
+        assert!(mouse_capture_enabled_for(None));
     }
 
     #[test]
