@@ -10,6 +10,10 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 
 use crate::commands::filter_commands;
 
+pub use crate::tui_banner::{
+    animation_enabled, banner_height, play_startup_animation, render_banner_for_size,
+    render_banner_frame,
+};
 pub use crate::tui_markdown::{format_latex_for_terminal, render_markdown_for_terminal};
 
 /// Terminal dimensions.
@@ -160,27 +164,16 @@ impl Drop for MouseCaptureGuard {
 }
 
 /// Render a responsive Unicode box banner sized to the terminal width.
+///
+/// Delegates to the animated banner module's final frame for consistent
+/// sizing and theming.
 pub fn render_banner(title: &str, width: u16) -> String {
-    let w = width.clamp(24, 120);
-    let inner = w - 2;
-
-    let title_chars: Vec<char> = title.chars().collect();
-    let display_title = if title_chars.len() > inner as usize {
-        let truncated: String = title_chars[..inner as usize - 1].iter().collect();
-        format!("{}…", truncated)
-    } else {
-        title.to_string()
-    };
-
-    let display_title = format!("{:<width$}", display_title, width = inner as usize);
-    let top = format!("╭{}╮", "─".repeat(inner as usize));
-    let middle = format!("│{}│", display_title);
-    let bottom = format!("╰{}╯", "─".repeat(inner as usize));
-
-    // Default theme follows the HyperCode logo (purple + yellow).
-    format!(
-        "\x1b[1;35m{}\x1b[0m\n\x1b[1;35m{}\x1b[0m\n\x1b[1;35m{}\x1b[0m",
-        top, middle, bottom
+    render_banner_for_size(
+        title,
+        TerminalSize {
+            cols: width,
+            rows: 24,
+        },
     )
 }
 
@@ -1068,6 +1061,8 @@ pub struct TuiViewport {
     /// Cached wrapped transcript keyed by (cols, transcript_version) so a
     /// frame doesn't re-wrap the whole history several times over.
     wrapped_cache: std::cell::RefCell<Option<(u16, u64, Vec<String>)>>,
+    /// Current banner animation frame (0..=FINAL_BANNER_FRAME).
+    pub banner_anim_frame: usize,
 }
 
 impl TuiViewport {
@@ -1109,11 +1104,17 @@ impl TuiViewport {
             kitty_keyboard: false,
             transcript_version: 0,
             wrapped_cache: std::cell::RefCell::new(None),
+            banner_anim_frame: crate::tui_banner::FINAL_BANNER_FRAME,
         }
     }
 
     fn touch_transcript(&mut self) {
         self.transcript_version = self.transcript_version.wrapping_add(1);
+    }
+
+    /// Start the banner animation from frame 0.
+    pub fn start_banner_animation(&mut self) {
+        self.banner_anim_frame = 0;
     }
 
     /// Set whether a turn is currently running.
@@ -1425,8 +1426,9 @@ impl TuiViewport {
         if self.scroll_offset == 0 || self.transcript.is_empty() {
             return false;
         }
-        let available = (self.size.rows as usize)
-            .saturating_sub(3 + 2 + self.prompt_lines().len() + status_len + self.panel_height());
+        let available = (self.size.rows as usize).saturating_sub(
+            self.banner_height() + 2 + self.prompt_lines().len() + status_len + self.panel_height(),
+        );
         self.wrapped_transcript().len() > available
     }
 
@@ -1502,10 +1504,19 @@ impl TuiViewport {
         2 + count + 1
     }
 
+    /// Height of the banner for this viewport's terminal size.
+    pub fn banner_height(&self) -> usize {
+        banner_height(self.size)
+    }
+
     fn available_transcript_rows(&self) -> usize {
-        // 3 banner rows + 2 zone separators (history|input, input|status).
+        // banner rows + 2 zone separators (history|input, input|status).
         (self.size.rows as usize).saturating_sub(
-            3 + 2 + self.prompt_lines().len() + self.status_lines().len() + self.panel_height(),
+            self.banner_height()
+                + 2
+                + self.prompt_lines().len()
+                + self.status_lines().len()
+                + self.panel_height(),
         )
     }
 
@@ -1538,15 +1549,15 @@ impl TuiViewport {
 
     /// Map a screen (row, col) to content coordinates (wrapped line,
     /// body display col) when inside the transcript viewport. The banner
-    /// occupies rows 0..3.
+    /// occupies rows `0..self.banner_height()`.
     fn content_pos(&self, row: u16, col: u16) -> Option<(usize, u16)> {
-        const BANNER_ROWS: usize = 3;
+        let banner_rows = self.banner_height();
         let row = row as usize;
-        if row < BANNER_ROWS {
+        if row < banner_rows {
             return None;
         }
         let (start, end) = self.visible_range(self.wrapped_transcript().len());
-        let idx = start + (row - BANNER_ROWS);
+        let idx = start + (row - banner_rows);
         if idx >= end {
             return None;
         }
@@ -1815,7 +1826,7 @@ impl TuiViewport {
         let available = self.available_transcript_rows();
         let total = self.wrapped_transcript().len();
         let visible_transcript_count = total.min(available);
-        let base_row = 3 + 1 + visible_transcript_count;
+        let base_row = self.banner_height() + 1 + visible_transcript_count;
         let (prompt_row, prompt_col) = self.cursor_row_col();
         let row =
             (base_row + prompt_row as usize).min(self.size.rows.saturating_sub(1) as usize) as u16;
@@ -2155,7 +2166,11 @@ impl TuiViewport {
     pub fn render_frame(&self) -> String {
         let mut out = String::new();
 
-        out.push_str(&render_banner(&self.title, self.size.cols));
+        out.push_str(&render_banner_frame(
+            &self.title,
+            self.size,
+            self.banner_anim_frame,
+        ));
         out.push('\n');
 
         let wrapped_transcript = self.wrapped_transcript();
@@ -2741,13 +2756,23 @@ pub fn run_tui_loop(
             draw_viewport(viewport);
         }
 
-        if event::poll(Duration::from_millis(50))? {
+        let animating = viewport.banner_anim_frame < crate::tui_banner::FINAL_BANNER_FRAME;
+        let poll_dur = if animating {
+            crate::tui_banner::BANNER_FRAME_DURATION
+        } else {
+            Duration::from_millis(50)
+        };
+
+        if event::poll(poll_dur)? {
             match event::read()? {
                 Event::Resize(cols, rows) => {
                     viewport.on_resize(cols, rows);
                     draw_viewport(viewport);
                 }
                 Event::Key(key) => {
+                    if animating {
+                        viewport.banner_anim_frame = crate::tui_banner::FINAL_BANNER_FRAME;
+                    }
                     let action = viewport.handle_key_event(key);
                     let exit = state.handle_action(viewport, action, &cmd_tx);
                     draw_viewport(viewport);
@@ -2767,8 +2792,13 @@ pub fn run_tui_loop(
                 }
                 _ => {}
             }
-        } else if viewport.busy {
-            viewport.tick_activity();
+        } else if animating || viewport.busy {
+            if animating {
+                viewport.banner_anim_frame += 1;
+            }
+            if viewport.busy {
+                viewport.tick_activity();
+            }
             draw_viewport(viewport);
         }
     }
@@ -2953,12 +2983,18 @@ mod tests {
     #[test]
     fn test_render_banner_adapts_to_widths() {
         for width in [24, 40, 80, 120] {
+            let size = TerminalSize {
+                cols: width,
+                rows: 24,
+            };
             let banner = render_banner("Test Title", width);
             let lines: Vec<&str> = banner.lines().collect();
+            let expected_height = banner_height(size);
             assert_eq!(
                 lines.len(),
-                3,
-                "banner should have 3 lines at width {}",
+                expected_height,
+                "banner should have {} lines at width {}",
+                expected_height,
                 width
             );
 
@@ -3100,16 +3136,16 @@ mod tests {
     #[test]
     fn test_banner_uses_logo_theme() {
         // Default theme follows the HyperCode logo: purple + yellow.
+        // The animated banner uses 256-color RGB codes.
         let banner = render_banner("HyperCode", 80);
         assert!(
-            banner.contains("\x1b[1;35m"),
-            "banner must be purple (logo theme): {:?}",
-            banner
+            banner.contains("\x1b[38;2;107;54;176m"),
+            "banner must use purple border (logo theme)"
         );
+        // Yellow (248;208;44) appears in various combinations (fg, bg, with reset)
         assert!(
-            !banner.contains("\x1b[1;36m"),
-            "banner must not stay cyan: {:?}",
-            banner
+            banner.contains("248;208;44"),
+            "banner must use yellow accents (logo theme)"
         );
     }
 
@@ -3634,10 +3670,15 @@ mod tests {
         let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
         vp.push_entry(TranscriptKind::System, "hello world");
         vp.push_entry(TranscriptKind::System, "second line here");
-        // Transcript starts at row 3 (banner); col 2 = first content col.
-        assert!(vp.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 2, 3)));
-        assert!(vp.handle_mouse_event(mouse_at(MouseEventKind::Drag(MouseButton::Left), 8, 4)));
-        assert!(vp.handle_mouse_event(mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 4)));
+        // Transcript starts right below the banner; col 2 = first content col.
+        let r0 = vp.banner_height() as u16;
+        assert!(vp.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 2, r0)));
+        assert!(vp.handle_mouse_event(mouse_at(
+            MouseEventKind::Drag(MouseButton::Left),
+            8,
+            r0 + 1
+        )));
+        assert!(vp.handle_mouse_event(mouse_at(MouseEventKind::Up(MouseButton::Left), 8, r0 + 1)));
         assert_eq!(
             vp.take_pending_copy().as_deref(),
             Some("hello world\nsecond"),
@@ -3655,8 +3696,9 @@ mod tests {
         use crossterm::event::MouseEventKind;
         let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
         vp.push_entry(TranscriptKind::System, "hello world");
-        vp.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 3));
-        vp.handle_mouse_event(mouse_at(MouseEventKind::Up(MouseButton::Left), 3, 3));
+        let r0 = vp.banner_height() as u16;
+        vp.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 3, r0));
+        vp.handle_mouse_event(mouse_at(MouseEventKind::Up(MouseButton::Left), 3, r0));
         assert_eq!(vp.take_pending_copy(), None);
     }
 
@@ -3666,8 +3708,9 @@ mod tests {
         use crossterm::event::MouseEventKind;
         let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
         vp.push_entry(TranscriptKind::System, "hello world");
-        vp.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 3));
-        vp.handle_mouse_event(mouse_at(MouseEventKind::Drag(MouseButton::Left), 6, 3));
+        let r0 = vp.banner_height() as u16;
+        vp.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 3, r0));
+        vp.handle_mouse_event(mouse_at(MouseEventKind::Drag(MouseButton::Left), 6, r0));
         let frame = vp.render_frame();
         assert!(
             frame.contains("\x1b[7m"),
