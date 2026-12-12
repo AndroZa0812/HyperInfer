@@ -1837,15 +1837,18 @@ impl TuiViewport {
         }
 
         // Steer: Ctrl+Enter (kitty-enhanced: Enter+CONTROL), Alt+Enter
-        // (ESC-prefixed, distinguishable in every legacy terminal), or
-        // legacy Ctrl+J (raw-mode byte 0x0A arrives as Char('j')+CONTROL;
-        // CSI-u codepoint 10 arrives as Char('\n')). Empty draft is a no-op.
+        // (ESC-prefixed, distinguishable in every legacy terminal), legacy
+        // Ctrl+J (raw-mode byte 0x0A arrives as Char('j')+CONTROL; CSI-u
+        // codepoint 10 arrives as Char('\n')), or F2 (function keys pass
+        // through web terminals that swallow Ctrl/Alt+Enter chords).
+        // Empty draft is a no-op.
         let is_steer_key = matches!(
             (key.code, key.modifiers.contains(KeyModifiers::CONTROL)),
             (KeyCode::Char('j'), true) | (KeyCode::Char('\n'), _)
         ) || (key.code == KeyCode::Enter
             && (key.modifiers.contains(KeyModifiers::CONTROL)
-                || key.modifiers.contains(KeyModifiers::ALT)));
+                || key.modifiers.contains(KeyModifiers::ALT)))
+            || key.code == KeyCode::F(2);
         if is_steer_key {
             let draft = self.editor.buffer().to_string();
             if draft.is_empty() {
@@ -3841,6 +3844,21 @@ mod tests {
         let action = vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         assert!(
             matches!(action, EditorAction::Steer(ref s) if s == "steer via alt-enter"),
+            "expected Steer, got {action:?}"
+        );
+        assert!(vp.input_buffer.is_empty());
+    }
+
+    #[test]
+    fn test_f2_steers_with_draft() {
+        // F2 reaches the PTY untouched in virtually every terminal
+        // (including web terminals that swallow Ctrl/Alt+Enter chords).
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.editor.set_buffer("steer via f2");
+        vp.sync_from_editor();
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        assert!(
+            matches!(action, EditorAction::Steer(ref s) if s == "steer via f2"),
             "expected Steer, got {action:?}"
         );
         assert!(vp.input_buffer.is_empty());
