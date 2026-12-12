@@ -109,6 +109,22 @@ impl Drop for KeyboardEnhancementGuard {
     }
 }
 
+impl KeyboardEnhancementGuard {
+    /// Whether enhancement flags were actually pushed (terminal supports
+    /// kitty keyboard). Drives which steer key the UI advertises:
+    /// Ctrl+Enter when enhanced, Alt+Enter otherwise.
+    pub fn is_pushed(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.pushed
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
 /// Enables mouse reporting (wheel scrolling) for the loop's lifetime.
 /// Full-frame redraws leave terminal-native scrollback empty, so wheel
 /// history scrolling must be handled by the app; popped on drop.
@@ -948,6 +964,10 @@ pub struct TuiViewport {
     /// Pending interactive approval request, if any; while set, approval
     /// keys take precedence over the draft editor (spec §5).
     pub pending_approval: Option<PendingApproval>,
+    /// Whether the terminal accepted kitty keyboard enhancement (set from
+    /// `KeyboardEnhancementGuard` at loop start). Selects the advertised
+    /// steer key: Ctrl+Enter when enhanced, Alt+Enter otherwise.
+    pub kitty_keyboard: bool,
     /// Bumped on every transcript mutation; keys the wrapped-lines cache.
     transcript_version: u64,
     /// Cached wrapped transcript keyed by (cols, transcript_version) so a
@@ -989,6 +1009,7 @@ impl TuiViewport {
             busy: false,
             queued_count: 0,
             pending_approval: None,
+            kitty_keyboard: false,
             transcript_version: 0,
             wrapped_cache: std::cell::RefCell::new(None),
         }
@@ -1251,7 +1272,11 @@ impl TuiViewport {
                 if self.queued_count > 0 {
                     segments.push(format!("queued: {}", self.queued_count));
                 }
-                segments.push("Enter queue · Ctrl+Enter steer".to_string());
+                segments.push(if self.kitty_keyboard {
+                    "Enter queue · Ctrl+Enter steer".to_string()
+                } else {
+                    "Enter queue · Alt+Enter steer".to_string()
+                });
             }
             if !segments.is_empty() {
                 let colored = format!("\x1b[36m{}\x1b[0m", segments.join(" · "));
@@ -2427,6 +2452,7 @@ pub fn run_tui_loop(
 ) -> io::Result<()> {
     let _raw_guard = RawModeGuard::enter()?;
     let _enhancement_guard = KeyboardEnhancementGuard::enter();
+    viewport.kitty_keyboard = _enhancement_guard.is_pushed();
     let _mouse_guard = MouseCaptureGuard::enter();
     viewport.sync_to_editor();
     let mut state = UiLoopState::new();
@@ -3177,6 +3203,7 @@ mod tests {
                 rows: 24,
             },
         );
+        vp.kitty_keyboard = true;
         vp.set_turn_running(true);
         let mut state = UiLoopState::new();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
@@ -3224,8 +3251,33 @@ mod tests {
     }
 
     #[test]
+    fn test_busy_status_hint_without_kitty_uses_alt_enter() {
+        // Terminals without kitty enhancement (e.g. xterm.js embeds) cannot
+        // distinguish Ctrl+Enter from Enter — advertise Alt+Enter instead.
+        let mut vp = TuiViewport::new(
+            "Test",
+            TerminalSize {
+                cols: 120,
+                rows: 24,
+            },
+        );
+        assert!(!vp.kitty_keyboard);
+        vp.set_turn_running(true);
+        let status = vp.status_lines().join("\n");
+        assert!(
+            status.contains("Enter queue · Alt+Enter steer"),
+            "non-kitty hint must advertise Alt+Enter: {status:?}"
+        );
+        assert!(
+            !status.contains("Ctrl+Enter"),
+            "non-kitty hint must not advertise Ctrl+Enter: {status:?}"
+        );
+    }
+
+    #[test]
     fn test_busy_scrolled_status_shows_new_indicator_with_hints() {
         let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 12 });
+        vp.kitty_keyboard = true;
         for i in 0..30 {
             vp.push_transcript(format!("line {}", i));
         }
