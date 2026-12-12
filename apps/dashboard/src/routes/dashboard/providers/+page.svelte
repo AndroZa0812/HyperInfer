@@ -21,6 +21,7 @@
     let deleting = $state(false);
     let discoverOpen = $state(false);
     let discoverInstance = $state<ProviderInstance | null>(null);
+    let togglingIds = $state(new Set<string>());
     let error = $state('');
 
     let filtered = $derived(
@@ -57,11 +58,17 @@
     }
 
     async function toggleActive(instance: ProviderInstance) {
+        if (togglingIds.has(instance.id)) return;
+        togglingIds = new Set(togglingIds).add(instance.id);
         try {
             await api.updateProviderInstance(instance.id, { is_active: !instance.is_active });
             await loadAll();
         } catch (e) {
             error = e instanceof Error ? e.message : 'Failed to update provider';
+        } finally {
+            const next = new Set(togglingIds);
+            next.delete(instance.id);
+            togglingIds = next;
         }
     }
 
@@ -184,7 +191,7 @@
                                     {/if}
                                 </td>
                                 <td class="px-4 py-3">
-                                    <Button variant={instance.is_active ? 'primary' : 'secondary'} size="sm" onclick={() => toggleActive(instance)}>
+                                    <Button variant={instance.is_active ? 'primary' : 'secondary'} size="sm" disabled={togglingIds.has(instance.id)} onclick={() => toggleActive(instance)}>
                                         {instance.is_active ? 'Active' : 'Inactive'}
                                     </Button>
                                 </td>
@@ -230,7 +237,7 @@
                 <h2 class="text-lg font-semibold text-[var(--on-surface)] mb-2">Delete Provider</h2>
                 <p class="text-sm text-[var(--on-surface-variant)] mb-6">
                     Delete provider instance <strong>{deletingInstance.name}</strong>? Deployments referencing it
-                    will fail closed (empty key) until re-pointed.
+                    will fail closed until re-pointed.
                 </p>
                 <div class="flex justify-end gap-2">
                     <Button variant="ghost" onclick={() => { deletingInstance = null; }}>Cancel</Button>

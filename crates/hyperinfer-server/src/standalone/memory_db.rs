@@ -989,7 +989,16 @@ impl Database for InMemoryDb {
 
     async fn list_provider_instances(&self) -> Result<Vec<ProviderInstance>, DbError> {
         let store = self.store.read().unwrap();
-        Ok(store.providers.clone())
+        // Match SqlxDb's ORDER BY created_at DESC (newest first); equal
+        // timestamps fall back to reverse insertion order.
+        let mut indexed: Vec<(usize, ProviderInstance)> =
+            store.providers.iter().cloned().enumerate().collect();
+        indexed.sort_by(|a, b| {
+            b.1.created_at
+                .cmp(&a.1.created_at)
+                .then_with(|| b.0.cmp(&a.0))
+        });
+        Ok(indexed.into_iter().map(|(_, p)| p).collect())
     }
 
     async fn get_provider_instance(&self, id: &str) -> Result<Option<ProviderInstance>, DbError> {
@@ -1299,6 +1308,16 @@ mod tests {
 
         let list = db.list_provider_instances().await.unwrap();
         assert_eq!(list.len(), 1);
+
+        // Listing order matches SqlxDb: newest first (created_at DESC).
+        let second = db
+            .create_provider_instance(make_provider_req("ollama"))
+            .await
+            .unwrap();
+        let list = db.list_provider_instances().await.unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, second.id);
+        assert_eq!(list[1].id, created.id);
 
         // Case-insensitive duplicate name is rejected.
         let err = db

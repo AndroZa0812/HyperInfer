@@ -108,7 +108,10 @@ pub async fn discover_local_or_compatible(
         };
 
         let mut req = client.get(&models_url);
-        // Extras first so they can never clobber Authorization.
+        // Extra headers come from a saved instance and are already filtered
+        // of reserved names (see proxy::headers_json_to_vec), so they can
+        // never carry a competing Authorization. Order alone would not
+        // protect it: reqwest's RequestBuilder::header() appends.
         for (name, value) in extra_headers {
             req = req.header(name, value);
         }

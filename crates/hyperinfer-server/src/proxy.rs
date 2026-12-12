@@ -359,13 +359,77 @@ fn resolve_api_key_ref(raw: &str) -> String {
     }
 }
 
+/// Header names a provider instance may never set on outbound upstream
+/// requests: auth credentials the proxy itself owns, framing headers
+/// reqwest manages, and hop-by-hop headers. Compared case-insensitively.
+/// `RequestBuilder::header()` appends rather than replaces, so letting an
+/// instance carry e.g. `Authorization` would send a duplicate, competing
+/// credential alongside the resolved one.
+pub(crate) fn is_reserved_header_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "host"
+            | "content-length"
+            | "content-type"
+            | "content-encoding"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "cookie"
+            | "set-cookie"
+    )
+}
+
+/// Pre-resolve every candidate deployment's credentials, dropping the ones
+/// bound to a missing/inactive provider instance so routing can fail over
+/// to the remaining healthy deployments instead of failing the request
+/// after the engine already picked the dead one.
+pub(crate) async fn filter_unresolvable_deployments<D: Database>(
+    db: &D,
+    deployments: &[hyperinfer_core::Deployment],
+) -> (
+    Vec<hyperinfer_core::Deployment>,
+    std::collections::HashMap<String, (String, Vec<(String, String)>, Option<String>)>,
+) {
+    let mut candidates = Vec::with_capacity(deployments.len());
+    let mut resolved = std::collections::HashMap::new();
+    for deployment in deployments {
+        match resolve_deployment_credentials(db, &deployment.api_key_ref).await {
+            Ok(credentials) => {
+                resolved.insert(deployment.id.clone(), credentials);
+                candidates.push(deployment.clone());
+            }
+            Err(e) => {
+                tracing::warn!(
+                    deployment_id = %deployment.id,
+                    error = %e,
+                    "skipping deployment whose provider instance cannot be resolved"
+                );
+            }
+        }
+    }
+    (candidates, resolved)
+}
+
 /// Convert a provider instance's `headers` JSON object into header pairs
-/// (string values only; anything else is dropped).
+/// (string values only; reserved names dropped, anything else dropped).
 pub(crate) fn headers_json_to_vec(headers: &Option<serde_json::Value>) -> Vec<(String, String)> {
     match headers {
         Some(serde_json::Value::Object(map)) => map
             .iter()
-            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+            .filter_map(|(k, v)| {
+                if is_reserved_header_name(k) {
+                    None
+                } else {
+                    v.as_str().map(|s| (k.clone(), s.to_string()))
+                }
+            })
             .collect(),
         _ => Vec::new(),
     }
@@ -544,6 +608,16 @@ impl ProxyRouter {
             return Err(RoutingError::NoDeployments(request.model.clone()));
         }
 
+        // Exclude deployments bound to a missing/inactive provider
+        // instance up front so the engine fails over to healthy ones;
+        // if none remain, selection fails closed.
+        let (candidates, resolved_credentials) =
+            filter_unresolvable_deployments(db, deployments).await;
+        if candidates.is_empty() {
+            return Err(RoutingError::AllDeploymentsFailed(request.model.clone()));
+        }
+        let deployments = &candidates;
+
         // Build a per-request engine to avoid mutating the shared pool.
         let engine = RouterEngine::new(GlobalLimits::default());
         Self::register_all_strategies(&engine).await;
@@ -600,10 +674,10 @@ impl ProxyRouter {
             );
         }
 
-        let (api_key, headers, instance_base_url) =
-            resolve_deployment_credentials(db, &selected.api_key_ref)
-                .await
-                .map_err(RoutingError::AllDeploymentsFailed)?;
+        let (api_key, headers, instance_base_url) = resolved_credentials
+            .get(&selected.id)
+            .cloned()
+            .ok_or_else(|| RoutingError::AllDeploymentsFailed(request.model.clone()))?;
         let base_url = instance_base_url.unwrap_or(base_url);
         Ok(SelectedDeployment {
             deployment: selected.as_ref().clone(),
@@ -794,6 +868,15 @@ pub async fn select_deployment<D: Database>(
         return Err(RoutingError::NoDeployments(request.model.clone()));
     }
 
+    // Exclude deployments bound to a missing/inactive provider instance
+    // up front so the engine fails over to healthy ones; if none remain,
+    // selection fails closed.
+    let (candidates, resolved_credentials) = filter_unresolvable_deployments(db, deployments).await;
+    if candidates.is_empty() {
+        return Err(RoutingError::AllDeploymentsFailed(request.model.clone()));
+    }
+    let deployments = &candidates;
+
     let engine = RouterEngine::new(GlobalLimits::default());
     engine
         .register_strategy(Box::new(WeightedShuffle::new()))
@@ -868,10 +951,10 @@ pub async fn select_deployment<D: Database>(
         .map(|d| crate::mutators::DeploymentMutators::from_metadata(&d.metadata))
         .unwrap_or_default();
 
-    let (api_key, headers, instance_base_url) =
-        resolve_deployment_credentials(db, &selected.api_key_ref)
-            .await
-            .map_err(RoutingError::AllDeploymentsFailed)?;
+    let (api_key, headers, instance_base_url) = resolved_credentials
+        .get(&selected.id)
+        .cloned()
+        .ok_or_else(|| RoutingError::AllDeploymentsFailed(request.model.clone()))?;
     let base_url = instance_base_url.unwrap_or(base_url);
     Ok(SelectedDeployment {
         deployment: RouterDeployment::new(
@@ -1016,6 +1099,61 @@ mod tests {
         assert_eq!(key4, "literal-key");
         assert!(headers4.is_empty());
         assert_eq!(base4, None);
+    }
+
+    #[test]
+    fn test_headers_json_to_vec_filters_reserved_headers() {
+        let headers = Some(serde_json::json!({
+            "x-opencode-session": "ses_abc",
+            "Authorization": "Bearer stolen",
+            "host": "evil.example.com",
+            "content-type": "text/plain",
+            "Content-Length": "5",
+            "cookie": "a=b",
+        }));
+        let vec = headers_json_to_vec(&headers);
+        assert_eq!(
+            vec,
+            vec![("x-opencode-session".to_string(), "ses_abc".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_filter_unresolvable_deployments_skips_dead_instances() {
+        use crate::standalone::InMemoryDb;
+
+        let db = InMemoryDb::new();
+        let dead = hyperinfer_core::Deployment {
+            id: "dep-dead".to_string(),
+            name: "dead".to_string(),
+            provider: "openai".to_string(),
+            model: "m".to_string(),
+            api_key_ref: "provider-instance:does-not-exist".to_string(),
+            base_url: "https://dead.example.com".to_string(),
+            is_active: true,
+            weight: 1,
+            priority: 0,
+            max_tpm: None,
+            max_rpm: None,
+            cost_per_1k_input_tokens: None,
+            cost_per_1k_output_tokens: None,
+            metadata: serde_json::Value::Null,
+            sort_order: 0,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let mut healthy = dead.clone();
+        healthy.id = "dep-healthy".to_string();
+        healthy.api_key_ref = "literal-key".to_string();
+
+        let (candidates, resolved) = filter_unresolvable_deployments(&db, &[dead, healthy]).await;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, "dep-healthy");
+        assert_eq!(
+            resolved.get("dep-healthy").map(|(k, _, _)| k.as_str()),
+            Some("literal-key")
+        );
+        assert!(!resolved.contains_key("dep-dead"));
     }
 
     #[test]

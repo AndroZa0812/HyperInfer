@@ -185,8 +185,19 @@ fn validate_kind_value(kind: &str) -> Result<(), String> {
 }
 
 fn validate_url(base_url: &str) -> Result<String, String> {
-    crate::proxy::validate_base_url(base_url, crate::proxy::allow_localhost_upstreams())
-        .map_err(|code| format!("Invalid or blocked base_url (HTTP {code})"))?;
+    crate::proxy::validate_base_url(base_url, crate::proxy::allow_localhost_upstreams()).map_err(
+        |code| {
+            if crate::proxy::is_localhost_url(base_url) {
+                format!(
+                    "Invalid or blocked base_url (HTTP {code}): localhost upstreams are \
+                     blocked by default — set ALLOW_LOCALHOST_UPSTREAMS=true on the \
+                     server to allow them"
+                )
+            } else {
+                format!("Invalid or blocked base_url (HTTP {code})")
+            }
+        },
+    )?;
     Ok(base_url.trim().trim_end_matches('/').to_string())
 }
 
@@ -264,6 +275,11 @@ fn validate_headers(headers: &Option<serde_json::Value>) -> Result<(), String> {
     for (name, val) in obj {
         reqwest::header::HeaderName::from_str(name)
             .map_err(|_| format!("invalid header name '{name}'"))?;
+        if crate::proxy::is_reserved_header_name(name) {
+            return Err(format!(
+                "header '{name}' is reserved (auth/framing/hop-by-hop) and cannot be set"
+            ));
+        }
         let s = val
             .as_str()
             .ok_or_else(|| format!("header '{name}' value must be a string"))?;
@@ -291,10 +307,13 @@ fn validate_update_fields(
     }
     // Returns the preset kind when a preset is being set (for kind prefill).
     // Explicit null (Some(None)) clears the preset and prefills nothing.
-    match &req.preset_id {
+    match &req.preset_id.clone() {
         Some(Some(id)) => {
             let preset =
                 find_provider_preset(id).ok_or_else(|| format!("unknown preset_id '{id}'"))?;
+            // Write the canonical preset id back (aliases like "nvidia" or
+            // "Go" must not persist — POST does the same via resolve).
+            req.preset_id = Some(Some(preset.id.clone()));
             Ok(Some(kind_str(preset.kind).to_string()))
         }
         _ => Ok(None),
@@ -627,6 +646,39 @@ mod tests {
         let mut req = base.clone();
         req.headers = Some(serde_json::json!({"bad name": "v"}));
         assert!(resolve_create_fields(&req).is_err());
+        // Reserved / hop-by-hop headers are rejected at save (case-insensitive):
+        // reqwest's RequestBuilder::header() appends, so an `Authorization`
+        // extra would ride alongside the real credential.
+        for reserved in [
+            "authorization",
+            "Authorization",
+            "host",
+            "content-length",
+            "Content-Length",
+            "content-type",
+            "transfer-encoding",
+            "connection",
+            "proxy-authorization",
+            "cookie",
+        ] {
+            let mut req = base.clone();
+            req.headers = Some(serde_json::json!({reserved: "x"}));
+            assert!(
+                resolve_create_fields(&req).is_err(),
+                "reserved header {reserved} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_update_fields_canonicalizes_preset_alias() {
+        let mut req = hyperinfer_core::UpdateProviderInstanceRequest {
+            preset_id: Some(Some("nvidia".to_string())),
+            ..Default::default()
+        };
+        let kind = validate_update_fields(&mut req).unwrap();
+        assert_eq!(req.preset_id, Some(Some("nim".to_string())));
+        assert_eq!(kind.as_deref(), Some("custom"));
     }
 
     #[tokio::test]

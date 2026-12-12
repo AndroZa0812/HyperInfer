@@ -165,10 +165,11 @@ pub async fn run_providers_command_with_store(
                 {
                     Ok(client) => match client.fetch_providers().await {
                         Ok(providers) => {
-                            if providers.is_empty() {
+                            let active: Vec<_> = providers.iter().filter(|p| p.is_active).collect();
+                            if active.is_empty() {
                                 out.push_str("  (none configured on gateway)\n");
                             }
-                            for provider in providers.iter().filter(|p| p.is_active) {
+                            for provider in active {
                                 let key_marker = if provider.api_key_configured {
                                     "✔"
                                 } else {
@@ -874,6 +875,53 @@ mod tests {
             !out.contains("vk-gateway-test"),
             "gateway key must never print: {out}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_list_via_gateway_all_inactive_shows_none() {
+        let (_tmp, store) = temp_store();
+
+        // Mock gateway: only an inactive provider — the section must say
+        // "(none configured on gateway)", not a bare header.
+        let app = axum::Router::new().route(
+            "/v1/providers",
+            axum::routing::get(|| async move {
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!([
+                        {"name": "retired", "preset_id": "nim", "kind": "custom", "is_active": false, "api_key_configured": false}
+                    ])),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = store.load().unwrap();
+        crate::config::upsert_endpoint(
+            &mut cfg,
+            EndpointConfig {
+                name: "gateway".to_string(),
+                base_url: format!("http://{addr}"),
+                api_key: Some("vk-gateway-test".to_string()),
+                kind: Some("gateway".to_string()),
+                headers: None,
+            },
+        )
+        .unwrap();
+        store.save(&cfg).unwrap();
+
+        let out = run_providers_command_with_store(&store, ProvidersCommand::List)
+            .await
+            .unwrap();
+        assert!(
+            out.contains("(none configured on gateway)"),
+            "all-inactive gateway pool must render the none line: {out}"
+        );
+        assert!(!out.contains("retired"), "{out}");
     }
 
     #[tokio::test]

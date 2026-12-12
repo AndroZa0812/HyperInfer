@@ -21,6 +21,7 @@
     let kind = $state('custom');
     let baseUrl = $state('');
     let apiKey = $state('');
+    let clearKey = $state(false);
     let headersText = $state('');
     let saving = $state(false);
     let error = $state('');
@@ -43,6 +44,7 @@
             kind = editing?.kind ?? 'custom';
             baseUrl = editing?.base_url ?? '';
             apiKey = '';
+            clearKey = false;
             headersText = editing?.headers ? JSON.stringify(editing.headers, null, 2) : '';
             error = '';
         }
@@ -89,8 +91,9 @@
                     preset_id: presetId || null,
                     kind,
                     base_url: baseUrl.trim(),
-                    // Blank = keep the stored secret (server-side write-only).
-                    api_key_ref: apiKey.trim() ? apiKey.trim() : undefined,
+                    // Blank = keep the stored secret (server-side write-only);
+                    // explicit null (clearKey) clears it.
+                    api_key_ref: clearKey ? null : apiKey.trim() ? apiKey.trim() : undefined,
                     // Blank headers on edit = explicitly clear (null).
                     headers: headersText.trim() ? headers : null,
                     is_active: editing.is_active,
@@ -134,9 +137,16 @@
             <Input
                 label={editing ? 'API Key (leave blank to keep)' : 'API Key'}
                 type="password"
+                disabled={clearKey}
                 bind:value={apiKey}
                 placeholder={editing ? 'env:OPENAI_API_KEY, $VAR, or literal' : 'env:OPENAI_API_KEY, $VAR, or literal'}
             />
+            {#if editing?.api_key_configured}
+                <label class="flex items-center gap-2 text-sm text-[var(--on-surface)]">
+                    <input type="checkbox" bind:checked={clearKey} />
+                    Clear saved key
+                </label>
+            {/if}
             <Input label="Headers (JSON, optional)" bind:value={headersText} placeholder={'{"x-opencode-session": "ses_…"}'} />
         </div>
         <div class="flex justify-end gap-2 mt-6">

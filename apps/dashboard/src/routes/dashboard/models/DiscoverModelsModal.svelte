@@ -27,16 +27,23 @@
     let error = $state('');
     let success = $state('');
 
-    const providerOptions = $derived(
-        providers.length > 0
-            ? providers.map((p) => ({ value: p.id, label: p.label }))
-            : [
-                { value: 'openai', label: 'OpenAI' },
-                { value: 'anthropic', label: 'Anthropic' },
-                { value: 'gemini', label: 'Gemini' },
-                { value: 'ollama', label: 'Ollama (local)' },
-            ]
-    );
+    const providerOptions = $derived.by(() => {
+        const base =
+            providers.length > 0
+                ? providers.map((p) => ({ value: p.id, label: p.label }))
+                : [
+                      { value: 'openai', label: 'OpenAI' },
+                      { value: 'anthropic', label: 'Anthropic' },
+                      { value: 'gemini', label: 'Gemini' },
+                      { value: 'ollama', label: 'Ollama (local)' },
+                  ];
+        // A preset-less instance's name is not a preset option; surface it
+        // explicitly so the (disabled) Select does not render blank.
+        if (providerInstance && provider && !base.some((o) => o.value === provider)) {
+            return [{ value: provider, label: providerInstance.name }, ...base];
+        }
+        return base;
+    });
 
     const selectedPreset = $derived(providers.find((p) => p.id === provider) ?? null);
 
@@ -100,9 +107,13 @@
         try {
             for (const m of discovered) {
                 if (!selected.has(m.id)) continue;
-                const isLocal = m.is_local ?? selectedPreset?.is_local ?? false;
+                const isLocal = Boolean(
+                    m.is_local || providerInstance?.kind === 'local' || selectedPreset?.is_local
+                );
                 const dep = await api.createDeployment({
-                    name: `${provider}/${m.id}`,
+                    // Instance-scoped name: two instances of the same preset
+                    // (nim-prod / nim-dev) must not collide on "nim/<model>".
+                    name: `${providerInstance?.name ?? provider}/${m.id}`,
                     provider,
                     model: m.id,
                     base_url: providerInstance?.base_url ?? baseUrl,
@@ -174,7 +185,7 @@
                     placeholder="env:OPENAI_API_KEY"
                 />
             {/if}
-            {#if selectedPreset?.is_local && !allowLocalhostUpstreams}
+            {#if (selectedPreset?.is_local || providerInstance?.kind === 'local') && !allowLocalhostUpstreams}
                 <div class="p-3 bg-[var(--warning)]/10 border border-[var(--warning)] rounded-lg text-sm text-[var(--warning)]">
                     Local provider detected. Set <code class="font-mono">ALLOW_LOCALHOST_UPSTREAMS=true</code> on the gateway for localhost discovery.
                 </div>

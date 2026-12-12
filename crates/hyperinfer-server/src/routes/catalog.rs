@@ -619,10 +619,17 @@ pub async fn discover_provider_models(
         None => req.provider.trim().to_lowercase(),
     };
 
-    // Look up provider preset for defaults
+    // Look up provider preset for defaults. A saved instance without a
+    // preset (e.g. a custom local server) derives its defaults from its
+    // kind instead: local instances are keyless and zero-cost, and a
+    // preset-less instance generally must not be blocked upfront for a
+    // missing key — if the upstream needs one it will say so.
     let preset = super::provider_presets::find_provider_preset(&provider_name);
-    let is_local = preset.as_ref().map(|p| p.is_local).unwrap_or(false);
-    let api_key_required = preset.as_ref().map(|p| p.api_key_required).unwrap_or(true);
+    let (is_local, api_key_required) = match (&preset, &resolved_instance) {
+        (Some(p), _) => (p.is_local, p.api_key_required),
+        (None, Some(instance)) => (instance.kind == "local", false),
+        (None, None) => (false, true),
+    };
 
     // Resolve API key (optional for local providers)
     let api_key = match &resolved_instance {

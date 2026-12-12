@@ -60,6 +60,21 @@ pub async fn get_deployment<D: Database, C: ConfigStore>(
     }
 }
 
+fn provider_instance_load_error(e: DbError) -> (StatusCode, String) {
+    // SqlxDb returns InvalidUuid for non-UUID ids while InMemoryDb returns
+    // Ok(None); bad client input is a 400, not a 500.
+    match e {
+        DbError::InvalidUuid => (
+            StatusCode::BAD_REQUEST,
+            "Invalid provider instance id".to_string(),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to load provider instance".to_string(),
+        ),
+    }
+}
+
 /// When a deployment references a saved provider instance, the instance
 /// is the single source of truth for base_url + secret: the deployment
 /// stores only `provider-instance:<id>` and the proxy resolves it (with
@@ -74,12 +89,7 @@ async fn apply_provider_instance<D: Database>(
     let instance = db
         .get_provider_instance(&instance_id)
         .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to load provider instance".to_string(),
-            )
-        })?
+        .map_err(provider_instance_load_error)?
         .ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
@@ -268,5 +278,46 @@ mod tests {
         let mut req = deployment_req(Some(instance.id.clone()));
         let err = apply_provider_instance(&db, &mut req).await.unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn test_provider_instance_load_error_maps_invalid_uuid_to_400() {
+        // SqlxDb::get_provider_instance returns DbError::InvalidUuid for
+        // non-UUID ids (InMemoryDb returns Ok(None)); bad client input must
+        // not surface as a 500.
+        let (code, _) = provider_instance_load_error(DbError::InvalidUuid);
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let (code, _) = provider_instance_load_error(DbError::NotFound);
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn test_create_deployment_request_deserializes_without_provider_or_base_url() {
+        let db = InMemoryDb::new();
+        let instance = db
+            .create_provider_instance(CreateProviderInstanceRequest {
+                name: "go".to_string(),
+                preset_id: Some("opencode-go".to_string()),
+                kind: Some("gateway".to_string()),
+                base_url: Some("https://opencode.ai/inference/go/openai".to_string()),
+                api_key_ref: Some("oc_sk-secret".to_string()),
+                headers: None,
+                is_active: true,
+            })
+            .await
+            .unwrap();
+
+        // REST callers referencing a saved instance may omit provider and
+        // base_url entirely; apply_provider_instance fills both.
+        let mut req: hyperinfer_core::CreateDeploymentRequest =
+            serde_json::from_value(serde_json::json!({
+                "name": "dep",
+                "model": "glm-5.3",
+                "provider_instance_id": instance.id,
+            }))
+            .expect("provider/base_url must be optional when provider_instance_id is given");
+        apply_provider_instance(&db, &mut req).await.unwrap();
+        assert_eq!(req.base_url, "https://opencode.ai/inference/go/openai");
+        assert_eq!(req.provider, "opencode-go");
     }
 }

@@ -30,6 +30,8 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+DROP TRIGGER IF EXISTS update_providers_updated_at ON providers;
+
 CREATE TRIGGER update_providers_updated_at
     BEFORE UPDATE ON providers
     FOR EACH ROW
