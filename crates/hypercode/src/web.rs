@@ -2506,6 +2506,8 @@ impl EventSink for WebEventSink {
                     },
                 });
             }
+            AgentEvent::SteerApplied { .. } => {}
+            AgentEvent::SteerDiscarded { .. } => {}
         }
     }
 }

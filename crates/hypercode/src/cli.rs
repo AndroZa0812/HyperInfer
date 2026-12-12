@@ -914,6 +914,12 @@ impl EventSink for TerminalEventSink {
                     );
                 }
             }
+            AgentEvent::SteerApplied { text } => {
+                println!("\x1b[90m↪ steering: {}\x1b[0m", text);
+            }
+            AgentEvent::SteerDiscarded { count } => {
+                println!("\x1b[90m↪ {} steering message(s) discarded\x1b[0m", count);
+            }
         }
     }
 }
