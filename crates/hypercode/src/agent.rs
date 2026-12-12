@@ -1227,17 +1227,14 @@ impl Agent {
         }
     }
 
-    async fn run_loop_inner(
-        &mut self,
-        cancel: CancellationToken,
-    ) -> Result<TurnOutcome, AgentError> {
-        // Build tool context with the cancellation token for this turn
-        let turn_tool_ctx = self.tool_ctx.clone().with_cancel_token(cancel.clone());
-
-        let tool_defs = if self.approval_mode() == ApprovalMode::ChatOnly {
+    /// Tool definitions for the *current* approval mode (slot-aware).
+    /// Computed per step so mid-turn mode switches apply at the next step
+    /// boundary: ChatOnly exposes none, Plan only read-only tools, other
+    /// modes all registered tools.
+    fn tool_defs_for_current_mode(&self) -> Option<Vec<hyperinfer_core::ToolDefinition>> {
+        if self.approval_mode() == ApprovalMode::ChatOnly {
             None
         } else if self.approval_mode() == ApprovalMode::Plan {
-            // In Plan mode, only expose read-only tools
             let defs: Vec<_> = self
                 .registry
                 .definitions()
@@ -1261,7 +1258,19 @@ impl Agent {
             } else {
                 Some(defs)
             }
-        };
+        }
+    }
+
+    async fn run_loop_inner(
+        &mut self,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, AgentError> {
+        // Build tool context with the cancellation token for this turn
+        let turn_tool_ctx = self.tool_ctx.clone().with_cancel_token(cancel.clone());
+
+        // tool_defs are computed per step inside the loop (see
+        // tool_defs_for_current_mode) so mid-turn approval-mode switches
+        // take effect at the next step boundary.
 
         let mut total_usage = Usage::default();
         let mut tool_calls_executed = 0usize;
@@ -1309,6 +1318,7 @@ impl Agent {
                 detail: Some(step_model.clone()),
             });
 
+            let tool_defs = self.tool_defs_for_current_mode();
             let request = ChatRequest {
                 model: step_model.clone(),
                 messages: self.history.clone(),
@@ -2343,6 +2353,41 @@ mod tests {
         agent.set_approval_mode(ApprovalMode::AutoApprove);
         assert_eq!(agent.approval_mode(), ApprovalMode::AutoApprove);
         assert_eq!(*slot.lock().unwrap(), ApprovalMode::AutoApprove);
+    }
+
+    #[test]
+    fn test_tool_defs_follow_current_approval_mode() {
+        let slot = Arc::new(Mutex::new(ApprovalMode::ChatOnly));
+        let backend = Arc::new(SteerMockBackend::new(vec!["done"], None, None));
+        let agent = Agent::new(
+            AgentConfig::default(),
+            backend,
+            ToolRegistry::with_default_coding_tools(),
+            ToolContext::new(std::env::temp_dir()),
+        )
+        .with_approval_mode_slot(slot.clone());
+        // ChatOnly: no tools exposed.
+        assert!(
+            agent.tool_defs_for_current_mode().is_none(),
+            "ChatOnly must expose no tools"
+        );
+        // Build: all tools exposed.
+        *slot.lock().unwrap() = ApprovalMode::AutoApprove;
+        let defs = agent
+            .tool_defs_for_current_mode()
+            .expect("Build must expose tools");
+        assert!(!defs.is_empty());
+        // Plan: only tools that don't require approval.
+        *slot.lock().unwrap() = ApprovalMode::Plan;
+        let plan_defs = agent
+            .tool_defs_for_current_mode()
+            .expect("Plan must expose read-only tools");
+        assert!(plan_defs.len() < defs.len(), "Plan must subset Build tools");
+        assert!(plan_defs.iter().all(|d| !agent
+            .registry
+            .get(&d.name)
+            .map(|t| t.requires_approval())
+            .unwrap_or(false)));
     }
 
     #[tokio::test]
