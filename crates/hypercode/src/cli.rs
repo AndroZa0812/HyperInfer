@@ -971,6 +971,30 @@ pub async fn confirm_via_channel(
     rx.await.unwrap_or(false)
 }
 
+/// Decide the `/update` proceed gate. With a UI channel present the
+/// question goes through the approval bridge and `stdin_confirm` is
+/// **never** called (both outcomes); without a channel, non-interactive
+/// refuses and interactive falls back to `stdin_confirm` (which prints
+/// its own prompt lines, ignoring `prompt`).
+async fn confirm_update(
+    ui_tx: Option<&tokio::sync::mpsc::UnboundedSender<crate::tui::UiUpdate>>,
+    prompt: &str,
+    version: &str,
+    interactive_tty: bool,
+    stdin_confirm: &mut (dyn FnMut(&str) -> Result<bool, String> + Send),
+) -> Result<bool, String> {
+    if let Some(tx) = ui_tx {
+        return Ok(confirm_via_channel(tx, prompt.to_string()).await);
+    }
+    if !interactive_tty {
+        return Err(format!(
+            "hypercode update: refusing to update non-interactively without --yes (would install {}). Re-run with --yes.",
+            version
+        ));
+    }
+    stdin_confirm(prompt)
+}
+
 /// `EventSink` bridge for the unified TUI loop: forwards `AgentEvent`
 /// clones to the UI loop over the update channel (`AgentEvent: Clone`
 /// verified, so no `TranscriptOp` translation layer is needed). Tracks
@@ -1188,39 +1212,40 @@ pub async fn run_update_command_with_output(
 
     // Confirmation gate: `--yes` skips; non-interactive without `--yes`
     // refuses rather than silently replacing the binary. In TUI mode the
-    // same question goes through the approval bridge (confirm kind).
+    // same question goes through the approval bridge (confirm kind) and
+    // stdin is never consulted (the UI loop owns it).
     if !cmd.yes {
-        if let Some(tx) = ui_tx {
-            let prompt = format!(
-                "Update hypercode {} → {} ({})? Proceed?",
-                crate::updater::current_version(),
-                resolved.version,
-                resolved.target
-            );
-            if !confirm_via_channel(tx, prompt).await {
-                return Ok("Update cancelled.".to_string());
-            }
-        } else if !crate::tui::is_interactive_tty() {
-            return Err(format!(
-                "hypercode update: refusing to update non-interactively without --yes (would install {}). Re-run with --yes.",
-                resolved.version
-            ));
-        }
-        eprintln!(
-            "Update hypercode {} → {} ({})?",
+        let prompt = format!(
+            "Update hypercode {} → {} ({})? Proceed?",
             crate::updater::current_version(),
             resolved.version,
             resolved.target
         );
-        eprint!("Proceed? [y/N] ");
-        use std::io::Write;
-        std::io::stderr().flush().ok();
-        let mut line = String::new();
-        std::io::stdin()
-            .read_line(&mut line)
-            .map_err(|e| format!("failed to read confirmation: {e}"))?;
-        let answer = line.trim().to_ascii_lowercase();
-        if answer != "y" && answer != "yes" {
+        let mut stdin_confirm = |_prompt: &str| -> Result<bool, String> {
+            eprintln!(
+                "Update hypercode {} → {} ({})?",
+                crate::updater::current_version(),
+                resolved.version,
+                resolved.target
+            );
+            eprint!("Proceed? [y/N] ");
+            std::io::stderr().flush().ok();
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| format!("failed to read confirmation: {e}"))?;
+            let answer = line.trim().to_ascii_lowercase();
+            Ok(answer == "y" || answer == "yes")
+        };
+        let proceed = confirm_update(
+            ui_tx,
+            &prompt,
+            &resolved.version,
+            crate::tui::is_interactive_tty(),
+            &mut stdin_confirm,
+        )
+        .await?;
+        if !proceed {
             return Ok("Update cancelled.".to_string());
         }
     }
@@ -2536,6 +2561,87 @@ mod tests {
         assert!(!confirm_via_channel(&tx3, "Proceed?".to_string()).await);
     }
 
+    #[tokio::test]
+    async fn test_confirm_update_channel_branch_never_reads_stdin() {
+        use crate::tui::UiUpdate;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn counting_stdin(counter: Arc<AtomicUsize>) -> impl FnMut(&str) -> Result<bool, String> {
+            move |_prompt| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }
+        }
+
+        // Channel present + UI approves: stdin closure must not run.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        let mut stdin_confirm = counting_stdin(reads.clone());
+        let approve_task = tokio::spawn(async move {
+            confirm_update(
+                Some(&tx),
+                "Update hypercode 1 → 2 (x)? Proceed?",
+                "2",
+                true,
+                &mut stdin_confirm,
+            )
+            .await
+        });
+        match rx.recv().await.expect("confirm request sent") {
+            UiUpdate::ApprovalRequest(req) => {
+                req.respond_to.send(true).expect("awaiting answer");
+            }
+            other => panic!("expected ApprovalRequest, got {other:?}"),
+        }
+        assert!(approve_task.await.unwrap().unwrap());
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "stdin consulted despite ui_tx"
+        );
+
+        // Channel present + UI denies: still no stdin.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
+        let mut stdin_confirm = counting_stdin(reads.clone());
+        let deny_task = tokio::spawn(async move {
+            confirm_update(
+                Some(&tx),
+                "Update hypercode 1 → 2 (x)? Proceed?",
+                "2",
+                true,
+                &mut stdin_confirm,
+            )
+            .await
+        });
+        match rx.recv().await.expect("confirm request sent") {
+            UiUpdate::ApprovalRequest(req) => {
+                req.respond_to.send(false).expect("awaiting answer");
+            }
+            other => panic!("expected ApprovalRequest, got {other:?}"),
+        }
+        assert!(!deny_task.await.unwrap().unwrap());
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "stdin consulted despite ui_tx"
+        );
+
+        // No channel + non-interactive: refusal, still no stdin read.
+        let mut stdin_confirm = counting_stdin(reads.clone());
+        let refused = confirm_update(None, "prompt", "2", false, &mut stdin_confirm).await;
+        assert!(
+            refused.is_err(),
+            "non-interactive without --yes must refuse"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+        // No channel + interactive: stdin consulted exactly once.
+        let mut stdin_confirm = counting_stdin(reads.clone());
+        let proceeded = confirm_update(None, "prompt", "2", true, &mut stdin_confirm).await;
+        assert!(proceeded.unwrap());
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "stdin path reads once");
+    }
+
     #[test]
     fn test_repl_output_channel_routes_updates() {
         use crate::tui::UiUpdate;
@@ -2608,6 +2714,20 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<crate::tui::UiUpdate>,
         tokio::task::JoinHandle<()>,
     ) {
+        let (tx, rx, handle, _queue) = spawn_test_agent_task_with_backend(Arc::new(DoneBackend));
+        (tx, rx, handle)
+    }
+
+    type AgentTaskTestHandles = (
+        tokio::sync::mpsc::UnboundedSender<crate::tui::UiCmd>,
+        tokio::sync::mpsc::UnboundedReceiver<crate::tui::UiUpdate>,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    );
+
+    fn spawn_test_agent_task_with_backend(
+        backend: Arc<dyn crate::agent::ChatBackend>,
+    ) -> AgentTaskTestHandles {
         use crate::tui::{UiCmd, UiUpdate};
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
         let (upd_tx, upd_rx) = tokio::sync::mpsc::unbounded_channel::<UiUpdate>();
@@ -2617,7 +2737,7 @@ mod tests {
         let cancel_slot = Arc::new(std::sync::Mutex::new(None));
         let agent = Agent::new(
             AgentConfig::default(),
-            Arc::new(DoneBackend),
+            backend,
             ToolRegistry::new(),
             ToolContext::new(std::env::temp_dir()),
         )
@@ -2634,11 +2754,11 @@ mod tests {
             eff: crate::config::EffectiveRuntimeConfig::default(),
             model_cache: crate::models::ModelDiscoveryCache::default(),
             last_discovered: Vec::new(),
-            steer_queue,
+            steer_queue: steer_queue.clone(),
             mode_slot,
             cancel_slot,
         }));
-        (cmd_tx, upd_rx, handle)
+        (cmd_tx, upd_rx, handle, steer_queue)
     }
 
     async fn collect_until_turn_finished(
@@ -2714,5 +2834,221 @@ mod tests {
             .await
             .expect("agent task exits on shutdown")
             .expect("agent task panicked");
+    }
+
+    // --- agent task mid-turn command servicing (gated backend) ---
+
+    /// Backend whose `chat_stream` blocks on a semaphore gate until the
+    /// test releases it, so the agent task's mid-turn `select!` arms
+    /// (steer/cancel/shutdown/prompt-stash) are genuinely polled with the
+    /// turn future pending. `entered` gains a permit per call.
+    struct GatedBackend {
+        entered: Arc<tokio::sync::Semaphore>,
+        gate: Arc<tokio::sync::Semaphore>,
+        requests: Arc<std::sync::Mutex<Vec<Vec<hyperinfer_core::ChatMessage>>>>,
+    }
+
+    impl GatedBackend {
+        fn new() -> Self {
+            Self {
+                entered: Arc::new(tokio::sync::Semaphore::new(0)),
+                gate: Arc::new(tokio::sync::Semaphore::new(0)),
+                requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl crate::agent::ChatBackend for GatedBackend {
+        async fn chat(
+            &self,
+            _key: &str,
+            _request: hyperinfer_core::ChatRequest,
+        ) -> Result<hyperinfer_core::ChatResponse, hyperinfer_core::HyperInferError> {
+            Err(hyperinfer_core::HyperInferError::Config(
+                std::io::Error::other("chat() not implemented in GatedBackend"),
+            ))
+        }
+
+        async fn chat_stream(
+            &self,
+            _key: &str,
+            request: hyperinfer_core::ChatRequest,
+        ) -> Result<crate::agent::ChatStream, hyperinfer_core::HyperInferError> {
+            self.requests.lock().unwrap().push(request.messages.clone());
+            self.entered.add_permits(1);
+            // Owned permit + forget: dropping a plain SemaphorePermit
+            // would return the permit and ungate the next call.
+            if let Ok(permit) = self.gate.clone().acquire_owned().await {
+                permit.forget();
+            }
+            let chunk = hyperinfer_core::ChatChunk {
+                id: "gated-1".to_string(),
+                model: "mock".to_string(),
+                delta: "done".to_string(),
+                tool_calls: None,
+                finish_reason: Some("stop".to_string()),
+                usage: None,
+            };
+            Ok(Box::pin(futures::stream::once(async move { Ok(chunk) })))
+        }
+    }
+
+    async fn wait_entered(entered: &Arc<tokio::sync::Semaphore>) {
+        // forget() so the consumed permit is not returned on drop.
+        let permit = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            entered.clone().acquire_owned(),
+        )
+        .await
+        .expect("backend entered within timeout")
+        .expect("entered semaphore closed");
+        permit.forget();
+    }
+
+    async fn collect_prompts_and_finishes(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::tui::UiUpdate>,
+        want_finishes: usize,
+    ) -> (Vec<String>, Vec<bool>) {
+        use crate::tui::UiUpdate;
+        let mut prompts = Vec::new();
+        let mut finishes = Vec::new();
+        while finishes.len() < want_finishes {
+            let update = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("update within timeout")
+                .expect("update channel open");
+            match update {
+                UiUpdate::PromptStarted(p) => prompts.push(p),
+                UiUpdate::TurnFinished { should_exit } => finishes.push(should_exit),
+                _ => {}
+            }
+        }
+        (prompts, finishes)
+    }
+
+    type GatedAgentTaskHandles = (
+        tokio::sync::mpsc::UnboundedSender<crate::tui::UiCmd>,
+        tokio::sync::mpsc::UnboundedReceiver<crate::tui::UiUpdate>,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+        Arc<GatedBackend>,
+    );
+
+    fn spawn_gated_agent_task() -> GatedAgentTaskHandles {
+        let backend = Arc::new(GatedBackend::new());
+        let (tx, rx, handle, queue) = spawn_test_agent_task_with_backend(
+            backend.clone() as Arc<dyn crate::agent::ChatBackend>
+        );
+        (tx, rx, handle, queue, backend)
+    }
+
+    #[tokio::test]
+    async fn test_agent_task_queued_prompt_and_steer_during_blocked_turn() {
+        use crate::tui::UiCmd;
+        let (cmd_tx, mut upd_rx, handle, steer_queue, backend) = spawn_gated_agent_task();
+        cmd_tx.send(UiCmd::Prompt("first".to_string())).unwrap();
+        wait_entered(&backend.entered).await; // turn 1 in flight, gated
+
+        // Mid-turn commands: steer must land in the queue, prompt stashes.
+        cmd_tx
+            .send(UiCmd::Steer("focus tests".to_string()))
+            .unwrap();
+        cmd_tx.send(UiCmd::Prompt("second".to_string())).unwrap();
+        // Wait until the select! arm has consumed the steer (deterministic
+        // sync point instead of a sleep-and-hope).
+        for _ in 0..200 {
+            if !steer_queue.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            steer_queue.lock().unwrap().front().map(|s| s.as_str()),
+            Some("focus tests"),
+            "steer serviced mid-turn into the steer queue"
+        );
+
+        backend.gate.add_permits(1); // release call 1 -> steer extends the turn
+        wait_entered(&backend.entered).await; // call 2 (extended turn)
+        {
+            let requests = backend.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(
+                requests[1].iter().any(|m| {
+                    m.role == hyperinfer_core::MessageRole::User && m.content == "focus tests"
+                }),
+                "extended turn's request history contains the steer"
+            );
+        }
+        backend.gate.add_permits(1); // release call 2 -> turn 1 finishes
+        wait_entered(&backend.entered).await; // call 3 = queued prompt auto-starts
+        backend.gate.add_permits(1); // release call 3
+
+        let (prompts, finishes) = collect_prompts_and_finishes(&mut upd_rx, 2).await;
+        assert_eq!(prompts, vec!["first".to_string(), "second".to_string()]);
+        assert_eq!(finishes, vec![false, false]);
+        cmd_tx.send(UiCmd::Shutdown).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("agent task exits on shutdown")
+            .expect("agent task panicked");
+    }
+
+    #[tokio::test]
+    async fn test_agent_task_cancel_during_blocked_turn_keeps_queue() {
+        use crate::tui::UiCmd;
+        let (cmd_tx, mut upd_rx, handle, _queue, backend) = spawn_gated_agent_task();
+        cmd_tx.send(UiCmd::Prompt("first".to_string())).unwrap();
+        wait_entered(&backend.entered).await;
+        cmd_tx.send(UiCmd::Prompt("second".to_string())).unwrap();
+
+        // Cancel the blocked turn WITHOUT releasing the gate: the agent
+        // races the token against chat_stream, so the turn unwinds and
+        // the queued prompt auto-starts (enters the gated backend again).
+        cmd_tx.send(UiCmd::CancelTurn).unwrap();
+        wait_entered(&backend.entered).await; // call 2 = queued prompt started
+        assert_eq!(
+            backend.requests.lock().unwrap().len(),
+            2,
+            "queued prompt ran after cancel"
+        );
+
+        backend.gate.add_permits(1); // release call 2
+        let (prompts, finishes) = collect_prompts_and_finishes(&mut upd_rx, 2).await;
+        assert_eq!(prompts, vec!["first".to_string(), "second".to_string()]);
+        assert_eq!(finishes, vec![false, false], "cancel keeps queue, no exit");
+        cmd_tx.send(UiCmd::Shutdown).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("agent task exits on shutdown")
+            .expect("agent task panicked");
+    }
+
+    #[tokio::test]
+    async fn test_agent_task_shutdown_during_blocked_turn_exits_without_queued() {
+        use crate::tui::UiCmd;
+        let (cmd_tx, mut upd_rx, handle, _queue, backend) = spawn_gated_agent_task();
+        cmd_tx.send(UiCmd::Prompt("first".to_string())).unwrap();
+        wait_entered(&backend.entered).await;
+        cmd_tx.send(UiCmd::Prompt("second".to_string())).unwrap();
+        cmd_tx.send(UiCmd::Shutdown).unwrap();
+
+        let (prompts, finishes) = collect_prompts_and_finishes(&mut upd_rx, 1).await;
+        assert_eq!(
+            prompts,
+            vec!["first".to_string()],
+            "queued prompt never started"
+        );
+        assert_eq!(finishes, vec![true], "shutdown finishes with should_exit");
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("agent task exits on shutdown")
+            .expect("agent task panicked");
+        assert_eq!(
+            backend.requests.lock().unwrap().len(),
+            1,
+            "backend never called for the discarded queued prompt"
+        );
     }
 }
