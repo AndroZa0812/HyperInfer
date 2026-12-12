@@ -3051,4 +3051,43 @@ mod tests {
             "backend never called for the discarded queued prompt"
         );
     }
+
+    #[tokio::test]
+    async fn test_agent_task_queued_quit_during_blocked_turn_exits_and_discards_behind() {
+        use crate::tui::UiCmd;
+        let (cmd_tx, mut upd_rx, handle, _queue, backend) = spawn_gated_agent_task();
+        cmd_tx.send(UiCmd::Prompt("first".to_string())).unwrap();
+        wait_entered(&backend.entered).await; // turn 1 in flight, gated
+
+        // Queue /quit behind the blocked turn, plus a prompt behind /quit.
+        cmd_tx.send(UiCmd::Prompt("/quit".to_string())).unwrap();
+        cmd_tx
+            .send(UiCmd::Prompt("behind quit".to_string()))
+            .unwrap();
+        backend.gate.add_permits(1); // release the in-flight turn only
+
+        // /quit executes after turn 1 (FIFO): PromptStarted("/quit") then
+        // TurnFinished{should_exit:true}; the prompt behind /quit is
+        // discarded without ever starting.
+        let (prompts, finishes) = collect_prompts_and_finishes(&mut upd_rx, 2).await;
+        assert_eq!(
+            prompts,
+            vec!["first".to_string(), "/quit".to_string()],
+            "prompt behind /quit never started"
+        );
+        assert_eq!(
+            finishes,
+            vec![false, true],
+            "/quit finishes with should_exit"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("agent task exits after queued /quit")
+            .expect("agent task panicked");
+        assert_eq!(
+            backend.requests.lock().unwrap().len(),
+            1,
+            "backend never called for /quit or the prompt behind it"
+        );
+    }
 }
