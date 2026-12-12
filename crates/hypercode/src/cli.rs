@@ -1493,8 +1493,44 @@ async fn run_agent_task(mut args: AgentTaskArgs) {
             // Idle steer is a normal submission (spec §7; the UI loop
             // also converts, this is the defensive half).
             UiCmd::Prompt(text) | UiCmd::Steer(text) => {
-                if !run_one_prompt(&mut args, text, &mut pending).await {
-                    break;
+                if text.starts_with('/') {
+                    // Slash commands always run solo (parsing/routing).
+                    if !run_one_prompt(&mut args, vec![text], &mut pending).await {
+                        break;
+                    }
+                } else {
+                    // Batch consecutive plain prompts that are already
+                    // queued: introduced together as one turn, not one
+                    // by one. Stops at the first slash command or any
+                    // non-prompt command (left buffered for next round).
+                    let mut batch = vec![text];
+                    loop {
+                        match pending.pop_front() {
+                            Some(UiCmd::Prompt(next)) if !next.starts_with('/') => {
+                                batch.push(next);
+                            }
+                            Some(other) => {
+                                pending.push_front(other);
+                                break;
+                            }
+                            None => match args.cmd_rx.try_recv() {
+                                Ok(UiCmd::Prompt(next)) if !next.starts_with('/') => {
+                                    batch.push(next);
+                                }
+                                Ok(other) => {
+                                    pending.push_front(other);
+                                    break;
+                                }
+                                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                    if !run_one_prompt(&mut args, batch, &mut pending).await {
+                        break;
+                    }
                 }
             }
             UiCmd::CancelTurn => {
@@ -1514,12 +1550,18 @@ async fn run_agent_task(mut args: AgentTaskArgs) {
 /// (`/quit` executed, shutdown, or the UI channel closed).
 async fn run_one_prompt(
     args: &mut AgentTaskArgs,
-    text: String,
+    prompts: Vec<String>,
     pending: &mut std::collections::VecDeque<crate::tui::UiCmd>,
 ) -> bool {
     use crate::tui::{UiCmd, UiUpdate};
 
-    let _ = args.update_tx.send(UiUpdate::PromptStarted(text.clone()));
+    // One PromptStarted per batched prompt (flips each queued entry and
+    // decrements the queued count); the turn itself sees one combined
+    // user message joining them in order.
+    for prompt in &prompts {
+        let _ = args.update_tx.send(UiUpdate::PromptStarted(prompt.clone()));
+    }
+    let text = prompts.join("\n\n");
     let mut shutdown = false;
     // The turn future borrows `args.agent` mutably; keep it (and the
     // output handle borrowing other fields) inside this scope so the
@@ -1747,22 +1789,10 @@ async fn process_repl_input(
                     version,
                     yes,
                 };
-                let msg =
-                    match crate::cli::run_update_command_with_output(&cmd, output.channel_tx())
-                        .await
-                    {
-                        Ok(out) => out,
-                        // Terminal mode keeps the historic red-wrapped error
-                        // text; channel mode sends the plain message.
-                        Err(err) => {
-                            if output.channel_tx().is_some() {
-                                err
-                            } else {
-                                format!("\x1b[31m{}\x1b[0m", err)
-                            }
-                        }
-                    };
-                output.system(&msg);
+                match crate::cli::run_update_command_with_output(&cmd, output.channel_tx()).await {
+                    Ok(out) => output.system(&out),
+                    Err(err) => output.error(&err),
+                }
             }
             Ok(cmd) => {
                 let (msg, should_exit) = execute_repl_command(agent, cmd, sandbox_label).await;
@@ -3045,6 +3075,86 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), handle)
             .await
             .expect("agent task exits on shutdown")
+            .expect("agent task panicked");
+    }
+
+    #[tokio::test]
+    async fn test_agent_task_batches_queued_plain_prompts_into_one_turn() {
+        use crate::tui::UiCmd;
+        let (cmd_tx, mut upd_rx, handle, _queue, backend) = spawn_gated_agent_task();
+        cmd_tx.send(UiCmd::Prompt("first".to_string())).unwrap();
+        wait_entered(&backend.entered).await;
+        cmd_tx.send(UiCmd::Prompt("alpha".to_string())).unwrap();
+        cmd_tx.send(UiCmd::Prompt("beta".to_string())).unwrap();
+
+        backend.gate.add_permits(1); // release call 1 -> turn 1 finishes
+        wait_entered(&backend.entered).await; // call 2 = batched turn
+        {
+            let requests = backend.requests.lock().unwrap();
+            assert_eq!(
+                requests.len(),
+                2,
+                "queued plain prompts must be introduced together as ONE turn"
+            );
+            assert!(
+                requests[1].iter().any(|m| {
+                    m.role == hyperinfer_core::MessageRole::User
+                        && m.content.contains("alpha")
+                        && m.content.contains("beta")
+                }),
+                "batched turn's user message must contain both queued prompts"
+            );
+        }
+        backend.gate.add_permits(1); // release call 2
+        let (prompts, finishes) = collect_prompts_and_finishes(&mut upd_rx, 2).await;
+        assert_eq!(
+            prompts,
+            vec!["first".to_string(), "alpha".to_string(), "beta".to_string()],
+            "each batched prompt still gets its own PromptStarted"
+        );
+        assert_eq!(finishes, vec![false, false]);
+        cmd_tx.send(UiCmd::Shutdown).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("agent task exits on shutdown")
+            .expect("agent task panicked");
+    }
+
+    #[tokio::test]
+    async fn test_agent_task_batch_stops_before_slash_command() {
+        use crate::tui::UiCmd;
+        let (cmd_tx, mut upd_rx, handle, _queue, backend) = spawn_gated_agent_task();
+        cmd_tx.send(UiCmd::Prompt("first".to_string())).unwrap();
+        wait_entered(&backend.entered).await;
+        cmd_tx.send(UiCmd::Prompt("alpha".to_string())).unwrap();
+        cmd_tx.send(UiCmd::Prompt("/quit".to_string())).unwrap();
+        cmd_tx.send(UiCmd::Prompt("beta".to_string())).unwrap();
+
+        backend.gate.add_permits(1); // release call 1
+        wait_entered(&backend.entered).await; // call 2 = alpha batch (solo: slash stops batch)
+        backend.gate.add_permits(1); // release call 2 -> alpha turn ends, /quit executes
+        let (prompts, finishes) = collect_prompts_and_finishes(&mut upd_rx, 3).await;
+        assert_eq!(
+            prompts,
+            vec![
+                "first".to_string(),
+                "alpha".to_string(),
+                "/quit".to_string()
+            ]
+        );
+        assert_eq!(
+            finishes,
+            vec![false, false, true],
+            "/quit exits after batch"
+        );
+        assert_eq!(
+            backend.requests.lock().unwrap().len(),
+            2,
+            "beta queued behind /quit must never reach the backend"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("agent task exits on /quit")
             .expect("agent task panicked");
     }
 
