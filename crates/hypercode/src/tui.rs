@@ -374,11 +374,391 @@ pub fn format_diff_preview_for_width(diff: &str, width: u16) -> String {
     result
 }
 
+/// Role/kind of a structured transcript entry (spec §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptKind {
+    User,
+    Assistant,
+    ToolCall,
+    ToolResult,
+    Step,
+    System,
+    Error,
+    Steer,
+}
+
+/// One structured transcript entry. `source` is the raw text (for
+/// assistant entries: the final markdown source, retained so entries can
+/// be re-rendered at a new width). `rendered` is a cols-keyed cache of
+/// fully rendered display lines; `Some` on an assistant entry marks it
+/// finalized (markdown-rendered), `None` means still streaming raw.
+#[derive(Debug, Clone)]
+pub struct TranscriptEntry {
+    pub kind: TranscriptKind,
+    pub source: String,
+    pub queued: bool,
+    rendered: Option<(u16, Vec<String>)>,
+}
+
+impl TranscriptEntry {
+    pub fn new(kind: TranscriptKind, source: impl Into<String>) -> Self {
+        Self {
+            kind,
+            source: source.into(),
+            queued: false,
+            rendered: None,
+        }
+    }
+}
+
+/// Strip ANSI escape sequences, returning the plain text.
+fn strip_ansi_codes(s: &str) -> String {
+    parse_ansi_items(s)
+        .into_iter()
+        .filter_map(|item| match item {
+            AnsiItem::Ch(c) => Some(c),
+            AnsiItem::Ansi(_) => None,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+enum AnsiItem {
+    Ansi(String),
+    Ch(char),
+}
+
+fn parse_ansi_items(line: &str) -> Vec<AnsiItem> {
+    let mut items = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            let mut seq = String::from(c);
+            if chars.peek() == Some(&'[') {
+                seq.push(chars.next().unwrap());
+                while let Some(&next) = chars.peek() {
+                    seq.push(next);
+                    chars.next();
+                    if next.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            items.push(AnsiItem::Ansi(seq));
+        } else {
+            items.push(AnsiItem::Ch(c));
+        }
+    }
+    items
+}
+
+fn ansi_items_width(items: &[AnsiItem]) -> usize {
+    items
+        .iter()
+        .map(|item| match item {
+            AnsiItem::Ansi(_) => 0,
+            AnsiItem::Ch(c) => char_display_width(*c),
+        })
+        .sum()
+}
+
+fn ansi_items_to_string(items: &[AnsiItem]) -> String {
+    let mut out = String::new();
+    for item in items {
+        match item {
+            AnsiItem::Ansi(seq) => out.push_str(seq),
+            AnsiItem::Ch(c) => out.push(*c),
+        }
+    }
+    out
+}
+
+/// Clip a line to `width` display columns (ANSI-aware), appending `…`
+/// and a reset when characters were cut.
+fn clip_ansi_to_width(line: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let items = parse_ansi_items(line);
+    if ansi_items_width(&items) <= width {
+        return line.to_string();
+    }
+    let limit = width.saturating_sub(1);
+    let mut kept: Vec<AnsiItem> = Vec::new();
+    let mut used = 0usize;
+    let mut has_ansi = false;
+    for item in items {
+        match item {
+            AnsiItem::Ansi(seq) => {
+                has_ansi = true;
+                kept.push(AnsiItem::Ansi(seq));
+            }
+            AnsiItem::Ch(c) => {
+                let w = char_display_width(c);
+                if used + w > limit {
+                    break;
+                }
+                used += w;
+                kept.push(AnsiItem::Ch(c));
+            }
+        }
+    }
+    let mut out = ansi_items_to_string(&kept);
+    out.push('…');
+    if has_ansi {
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
+/// Word-wrap a possibly ANSI-colored line to `width` display columns.
+/// ANSI sequences are zero-width and never split; long words hard-break.
+fn wrap_ansi_line(line: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let items = parse_ansi_items(line);
+
+    // Preserve a pure leading-space indent (e.g. markdown list indentation).
+    let mut leading = String::new();
+    let mut leading_items = 0usize;
+    for item in &items {
+        if matches!(item, AnsiItem::Ch(' ')) {
+            leading.push(' ');
+            leading_items += 1;
+        } else {
+            break;
+        }
+    }
+    let rest = &items[leading_items..];
+
+    // Split into words on space characters (ANSI items ride along).
+    let mut words: Vec<Vec<AnsiItem>> = Vec::new();
+    let mut current_word: Vec<AnsiItem> = Vec::new();
+    for item in rest {
+        match item {
+            AnsiItem::Ch(' ') => {
+                if !current_word.is_empty() {
+                    words.push(std::mem::take(&mut current_word));
+                }
+            }
+            other => current_word.push(other.clone()),
+        }
+    }
+    if !current_word.is_empty() {
+        words.push(current_word);
+    }
+    if words.is_empty() {
+        return vec![leading];
+    }
+
+    let effective = width.saturating_sub(leading.chars().count()).max(1);
+    let hard_chunks = |word: &[AnsiItem]| -> Vec<Vec<AnsiItem>> {
+        let mut chunks: Vec<Vec<AnsiItem>> = Vec::new();
+        let mut chunk: Vec<AnsiItem> = Vec::new();
+        let mut used = 0usize;
+        for item in word {
+            match item {
+                AnsiItem::Ansi(seq) => chunk.push(AnsiItem::Ansi(seq.clone())),
+                AnsiItem::Ch(c) => {
+                    let w = char_display_width(*c);
+                    if used > 0 && used + w > effective {
+                        chunks.push(std::mem::take(&mut chunk));
+                        used = 0;
+                    }
+                    chunk.push(AnsiItem::Ch(*c));
+                    used += w;
+                }
+            }
+        }
+        if !chunk.is_empty() {
+            chunks.push(chunk);
+        }
+        chunks
+    };
+
+    let mut lines: Vec<Vec<AnsiItem>> = Vec::new();
+    let mut current: Vec<AnsiItem> = Vec::new();
+    let mut current_width = 0usize;
+    for word in words {
+        let word_width = ansi_items_width(&word);
+        if word_width > effective {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                current_width = 0;
+            }
+            let chunks = hard_chunks(&word);
+            let last_idx = chunks.len().saturating_sub(1);
+            for (ci, chunk) in chunks.into_iter().enumerate() {
+                if ci == last_idx {
+                    current_width = ansi_items_width(&chunk);
+                    current = chunk;
+                } else {
+                    lines.push(chunk);
+                }
+            }
+        } else if current.is_empty() {
+            current_width = word_width;
+            current = word;
+        } else if current_width + 1 + word_width <= effective {
+            current.push(AnsiItem::Ch(' '));
+            current.extend(word);
+            current_width += 1 + word_width;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current_width = word_width;
+            current = word;
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, items)| {
+            if i == 0 {
+                format!("{}{}", leading, ansi_items_to_string(&items))
+            } else {
+                ansi_items_to_string(&items)
+            }
+        })
+        .collect()
+}
+
+fn entry_body_width(cols: u16) -> usize {
+    (cols as usize).saturating_sub(2).max(1)
+}
+
+/// Prefix wrapped body lines with a first-line gutter and hanging indent,
+/// optionally styling every body line.
+fn prefix_lines(wrapped: Vec<String>, first: &str, rest: &str, style: Option<&str>) -> Vec<String> {
+    wrapped
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let prefix = if i == 0 { first } else { rest };
+            match style {
+                Some(code) => format!("{}{}{}{}", prefix, code, line, "\x1b[0m"),
+                None => format!("{}{}", prefix, line),
+            }
+        })
+        .collect()
+}
+
+fn push_gutter_line(out: &mut Vec<String>, first: &mut bool, body: String) {
+    let prefix = if *first { "\x1b[36m▎\x1b[0m " } else { "  " };
+    *first = false;
+    out.push(format!("{}{}", prefix, body));
+}
+
+/// Render a finalized assistant entry: markdown-rendered body, cyan `▎`
+/// gutter on the first line, hanging indent after. Preformatted lines
+/// (code/mermaid/table boxes, display math) are never rewrapped — only
+/// clipped to the body width.
+fn render_assistant_final_lines(source: &str, cols: u16) -> Vec<String> {
+    let body_width = entry_body_width(cols);
+    let rendered = render_markdown_for_terminal(source, body_width as u16);
+    let mut out: Vec<String> = Vec::new();
+    let mut first = true;
+    for line in rendered.lines() {
+        let stripped = strip_ansi_codes(line);
+        let preformatted = stripped.starts_with(|c: char| {
+            matches!(c, '┌' | '└' | '│' | '├' | '╭' | '╰' | '┐' | '┘' | '┤')
+        }) || line.starts_with("\x1b[36m  ");
+        if preformatted {
+            push_gutter_line(&mut out, &mut first, clip_ansi_to_width(line, body_width));
+        } else {
+            for wrapped in wrap_ansi_line(line, body_width) {
+                push_gutter_line(&mut out, &mut first, wrapped);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push("\x1b[36m▎\x1b[0m ".to_string());
+    }
+    out
+}
+
+/// Render a still-streaming assistant entry: raw source, prose-wrapped
+/// under the cyan gutter (finalization replaces this with markdown).
+fn render_assistant_streaming_lines(source: &str, cols: u16) -> Vec<String> {
+    let body_width = entry_body_width(cols);
+    prefix_lines(
+        wrap_text(source, body_width),
+        "\x1b[36m▎\x1b[0m ",
+        "  ",
+        None,
+    )
+}
+
+/// Render one entry to display lines at `cols` (gutter + wrapped/clipped
+/// body). Uses the cols-keyed cache when present and current.
+fn render_entry_lines(entry: &TranscriptEntry, cols: u16) -> Vec<String> {
+    let body_width = entry_body_width(cols);
+    match entry.kind {
+        TranscriptKind::User => {
+            let source = if entry.queued {
+                format!("{} …queued", entry.source)
+            } else {
+                entry.source.clone()
+            };
+            let style = if entry.queued { Some("\x1b[90m") } else { None };
+            prefix_lines(
+                wrap_text(&source, body_width),
+                "\x1b[1;33m❯\x1b[0m ",
+                "  ",
+                style,
+            )
+        }
+        TranscriptKind::Assistant => match &entry.rendered {
+            Some((cached_cols, lines)) if *cached_cols == cols => lines.clone(),
+            // Stale cache (finalized, different cols): re-render from source.
+            Some(_) => render_assistant_final_lines(&entry.source, cols),
+            None => render_assistant_streaming_lines(&entry.source, cols),
+        },
+        TranscriptKind::ToolCall => {
+            let flat = entry
+                .source
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let line = truncate_to_width(&flat, body_width);
+            vec![format!("\x1b[2;33m⚙\x1b[0m {}", line)]
+        }
+        TranscriptKind::ToolResult => {
+            let trimmed = entry.source.trim_start();
+            let (prefix, body) = match trimmed.strip_prefix('✗') {
+                Some(rest) => ("\x1b[1;31m✗\x1b[0m ", rest.trim_start().to_string()),
+                None => ("\x1b[32m✓\x1b[0m ", entry.source.clone()),
+            };
+            prefix_lines(wrap_text(&body, body_width), prefix, "  ", None)
+        }
+        TranscriptKind::Step | TranscriptKind::System => prefix_lines(
+            wrap_text(&entry.source, body_width),
+            "  ",
+            "  ",
+            Some("\x1b[90m"),
+        ),
+        TranscriptKind::Error => prefix_lines(
+            wrap_text(&entry.source, body_width),
+            "\x1b[1;31m✗\x1b[0m ",
+            "  ",
+            Some("\x1b[31m"),
+        ),
+        TranscriptKind::Steer => prefix_lines(
+            wrap_text(&entry.source, body_width),
+            "\x1b[90m↪\x1b[0m ",
+            "  ",
+            Some("\x1b[90m"),
+        ),
+    }
+}
+
 /// Viewport state for the interactive TUI.
 pub struct TuiViewport {
     pub size: TerminalSize,
     pub title: String,
-    pub transcript: Vec<String>,
+    pub transcript: Vec<TranscriptEntry>,
     pub status_bar: String,
     pub prompt_label: String,
     pub input_buffer: String,
@@ -408,6 +788,9 @@ pub struct TuiViewport {
     /// One-line update notice (set once per session by the background
     /// update check), appended dimmed to the status line.
     pub update_notice: Option<String>,
+    /// Busy spinner/phase/elapsed state while a turn runs; rendered in
+    /// the status strip and advanced by `tick_activity`.
+    pub busy_activity: Option<LiveActivityState>,
 }
 
 impl TuiViewport {
@@ -440,6 +823,7 @@ impl TuiViewport {
             approval_mode: ApprovalMode::default(),
             build_approval_mode: ApprovalMode::default(),
             update_notice: None,
+            busy_activity: None,
         }
     }
 
@@ -470,12 +854,143 @@ impl TuiViewport {
             cols: cols.max(20),
             rows: rows.max(6),
         };
+        // Re-render finalized (cached) entries from source at the new
+        // width; other kinds simply rewrap at render time.
+        let new_cols = self.size.cols;
+        for entry in &mut self.transcript {
+            if entry.rendered.is_some() {
+                let lines = render_entry_lines(entry, new_cols);
+                entry.rendered = Some((new_cols, lines));
+            }
+        }
         self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset());
     }
 
+    /// Append an entry, preserving absolute scroll position when the
+    /// user has scrolled up (spec §9). Returns the new entry's index.
+    fn append_entry(&mut self, entry: TranscriptEntry) -> usize {
+        let added = render_entry_lines(&entry, self.size.cols).len() as i64;
+        self.transcript.push(entry);
+        let idx = self.transcript.len() - 1;
+        self.adjust_scroll_for_line_delta(added);
+        idx
+    }
+
+    /// Grow/shrink `scroll_offset` by a line-count delta below the
+    /// viewport so the visible window keeps its absolute position.
+    /// No-op (stays pinned to the bottom) when not scrolled up.
+    fn adjust_scroll_for_line_delta(&mut self, delta: i64) {
+        if self.scroll_offset > 0 {
+            let next = (self.scroll_offset as i64 + delta).max(0) as usize;
+            self.scroll_offset = next.min(self.max_scroll_offset());
+        }
+    }
+
+    /// Push a structured entry. Assistant entries are finalized
+    /// (markdown-rendered) immediately. Returns the entry index.
+    pub fn push_entry(&mut self, kind: TranscriptKind, source: impl Into<String>) -> usize {
+        let mut entry = TranscriptEntry::new(kind, source);
+        if matches!(kind, TranscriptKind::Assistant) {
+            let lines = render_assistant_final_lines(&entry.source, self.size.cols);
+            entry.rendered = Some((self.size.cols, lines));
+        }
+        self.append_entry(entry)
+    }
+
+    /// Push a user entry, marked queued (dimmed, `…queued`) until
+    /// `mark_user_started` is called. Returns the entry index.
+    pub fn push_user(&mut self, text: impl Into<String>) -> usize {
+        let mut entry = TranscriptEntry::new(TranscriptKind::User, text);
+        entry.queued = true;
+        self.append_entry(entry)
+    }
+
+    /// Clear the queued flag on a user entry (its turn has started).
+    pub fn mark_user_started(&mut self, idx: usize) {
+        let Some(entry) = self.transcript.get(idx) else {
+            return;
+        };
+        let before = render_entry_lines(entry, self.size.cols).len() as i64;
+        self.transcript[idx].queued = false;
+        let after = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
+        self.adjust_scroll_for_line_delta(after - before);
+    }
+
+    /// Begin a streaming assistant entry (raw while deltas append).
+    /// Returns the entry index.
+    pub fn begin_assistant(&mut self) -> usize {
+        self.append_entry(TranscriptEntry::new(
+            TranscriptKind::Assistant,
+            String::new(),
+        ))
+    }
+
+    /// Append a streamed delta to an assistant entry.
+    pub fn append_assistant_delta(&mut self, idx: usize, text: impl Into<String>) {
+        let text = text.into();
+        let Some(entry) = self.transcript.get(idx) else {
+            return;
+        };
+        if !matches!(entry.kind, TranscriptKind::Assistant) {
+            return;
+        }
+        let before = render_entry_lines(entry, self.size.cols).len() as i64;
+        let entry = &mut self.transcript[idx];
+        entry.source.push_str(&text);
+        entry.rendered = None;
+        let after = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
+        self.adjust_scroll_for_line_delta(after - before);
+    }
+
+    /// Finalize an assistant entry: render its markdown source now and
+    /// cache the rendered lines at the current width.
+    pub fn finalize_assistant(&mut self, idx: usize) {
+        let Some(entry) = self.transcript.get(idx) else {
+            return;
+        };
+        if !matches!(entry.kind, TranscriptKind::Assistant) {
+            return;
+        }
+        let before = render_entry_lines(entry, self.size.cols).len() as i64;
+        let lines = render_assistant_final_lines(&entry.source, self.size.cols);
+        self.transcript[idx].rendered = Some((self.size.cols, lines));
+        let after = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
+        self.adjust_scroll_for_line_delta(after - before);
+    }
+
+    /// Compat shim for existing callers: plain line as a `System` entry,
+    /// following the same scroll-preservation policy as other appends.
     pub fn push_transcript(&mut self, line: impl Into<String>) {
-        self.transcript.push(line.into());
-        self.scroll_offset = 0;
+        self.push_entry(TranscriptKind::System, line);
+    }
+
+    /// Set/replace the busy activity shown in the status strip.
+    /// Passing `AgentPhase::Idle` clears it.
+    pub fn set_busy_activity(&mut self, phase: AgentPhase, detail: Option<String>) {
+        if matches!(phase, AgentPhase::Idle) {
+            self.busy_activity = None;
+            return;
+        }
+        match &mut self.busy_activity {
+            Some(activity) => activity.set_phase(phase, detail),
+            None => {
+                let mut activity = LiveActivityState::new();
+                activity.set_phase(phase, detail);
+                self.busy_activity = Some(activity);
+            }
+        }
+    }
+
+    /// Clear the busy activity from the status strip.
+    pub fn clear_busy_activity(&mut self) {
+        self.busy_activity = None;
+    }
+
+    /// Advance the busy spinner one frame (called on poll ticks).
+    pub fn tick_activity(&mut self) {
+        if let Some(activity) = &mut self.busy_activity {
+            activity.tick();
+        }
     }
 
     pub fn clear_transcript(&mut self) {
@@ -515,7 +1030,45 @@ impl TuiViewport {
             Some(notice) => format!("{} \x1b[90m│ ↻ {}\x1b[0m", full_status, notice),
             None => full_status,
         };
-        wrap_text(&full_status, self.size.cols as usize)
+        let mut lines = wrap_text(&full_status, self.size.cols as usize);
+
+        // Busy spinner/phase/elapsed line (elapsed computed fresh at
+        // render time, so poll ticks visibly advance both).
+        if let Some(busy) = &self.busy_activity {
+            let busy_line = busy.format_status_line();
+            if !busy_line.is_empty() {
+                let colored = format!("\x1b[36m{}\x1b[0m", busy_line);
+                lines.extend(wrap_ansi_line(&colored, self.size.cols as usize));
+            }
+        }
+
+        if self.has_unseen_below(lines.len()) {
+            // Append onto the last status line when it fits so the row
+            // count (and thus `available_transcript_rows`) stays stable
+            // while scrolled; only very narrow terminals get a new row.
+            let cols = self.size.cols as usize;
+            let marker_width = str_display_width("↓ new");
+            let last_idx = lines.len() - 1;
+            let last_width = str_display_width(&strip_ansi_codes(&lines[last_idx]));
+            if last_width + 1 + marker_width <= cols {
+                lines[last_idx].push_str(" \x1b[33m↓ new\x1b[0m");
+            } else {
+                lines.push("\x1b[33m↓ new\x1b[0m".to_string());
+            }
+        }
+        lines
+    }
+
+    /// Whether lines exist below the visible window while scrolled up.
+    /// `status_len` is the status-line count before the `↓ new` row is
+    /// appended, keeping the row accounting free of recursion.
+    fn has_unseen_below(&self, status_len: usize) -> bool {
+        if self.scroll_offset == 0 || self.transcript.is_empty() {
+            return false;
+        }
+        let available = (self.size.rows as usize)
+            .saturating_sub(3 + 2 + self.prompt_lines().len() + status_len + self.panel_height());
+        self.wrapped_transcript().len() > available
     }
 
     fn prompt_lines(&self) -> Vec<String> {
@@ -598,9 +1151,10 @@ impl TuiViewport {
     }
 
     fn wrapped_transcript(&self) -> Vec<String> {
+        let cols = self.size.cols;
         self.transcript
             .iter()
-            .flat_map(|line| wrap_text(line, self.size.cols as usize))
+            .flat_map(|entry| render_entry_lines(entry, cols))
             .collect()
     }
 
@@ -1224,6 +1778,11 @@ impl LiveActivityState {
         self.frame = (self.frame + 1) % Self::SPINNER_FRAMES.len();
     }
 
+    /// Advance the spinner one frame without touching the phase timer.
+    pub fn tick(&mut self) {
+        self.frame = (self.frame + 1) % Self::SPINNER_FRAMES.len();
+    }
+
     pub fn elapsed(&self) -> Duration {
         self.started_at.elapsed()
     }
@@ -1748,10 +2307,11 @@ mod tests {
         let frame = vp.render_frame();
         assert!(frame.contains("line 10"));
 
-        // push_transcript resets scroll
+        // Appends preserve absolute position while scrolled up (spec §9):
+        // the offset grows by the one line added below the viewport.
         vp.scroll_offset = 5;
         vp.push_transcript("new line");
-        assert_eq!(vp.scroll_offset, 0);
+        assert_eq!(vp.scroll_offset, 6);
 
         // on_resize clamps scroll_offset
         vp.scroll_offset = 100;
@@ -2340,5 +2900,299 @@ mod tests {
         vp.approval_mode = ApprovalMode::ChatOnly;
         let lines = vp.status_lines();
         assert!(lines[0].contains("[CHAT]"));
+    }
+
+    #[test]
+    fn test_transcript_kinds_render_distinct_gutters() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_entry(TranscriptKind::User, "hello user");
+        let assistant = vp.begin_assistant();
+        vp.append_assistant_delta(assistant, "hello assistant");
+        vp.finalize_assistant(assistant);
+        vp.push_entry(TranscriptKind::ToolCall, "read_file src/main.rs");
+        vp.push_entry(TranscriptKind::ToolResult, "tool result text");
+        vp.push_entry(TranscriptKind::Step, "── Step 1 ──");
+        vp.push_entry(TranscriptKind::System, "system note");
+        vp.push_entry(TranscriptKind::Error, "something broke");
+        vp.push_entry(TranscriptKind::Steer, "steer text");
+
+        assert_eq!(vp.transcript.len(), 8);
+        assert!(matches!(vp.transcript[0].kind, TranscriptKind::User));
+        assert_eq!(vp.transcript[0].source, "hello user");
+        assert!(!vp.transcript[0].queued);
+        assert!(matches!(vp.transcript[1].kind, TranscriptKind::Assistant));
+        assert!(matches!(vp.transcript[2].kind, TranscriptKind::ToolCall));
+        assert!(matches!(vp.transcript[3].kind, TranscriptKind::ToolResult));
+        assert!(matches!(vp.transcript[4].kind, TranscriptKind::Step));
+        assert!(matches!(vp.transcript[5].kind, TranscriptKind::System));
+        assert!(matches!(vp.transcript[6].kind, TranscriptKind::Error));
+        assert!(matches!(vp.transcript[7].kind, TranscriptKind::Steer));
+
+        let frame = vp.render_frame();
+        // Yellow bold ❯ for user, cyan ▎ for assistant.
+        assert!(
+            frame.contains("\x1b[1;33m❯\x1b[0m"),
+            "user gutter missing/yellow-wrong:\n{}",
+            frame
+        );
+        assert!(
+            frame.contains("\x1b[36m▎\x1b[0m"),
+            "assistant gutter missing/cyan-wrong:\n{}",
+            frame
+        );
+        // Dim yellow ⚙ for tool calls, green ✓ for results, dim ↪ for steers.
+        assert!(
+            frame.contains("\x1b[2;33m⚙\x1b[0m"),
+            "tool-call gutter missing:\n{}",
+            frame
+        );
+        assert!(
+            frame.contains("\x1b[32m✓\x1b[0m"),
+            "tool-result gutter missing:\n{}",
+            frame
+        );
+        assert!(
+            frame.contains("\x1b[90m↪\x1b[0m"),
+            "steer gutter missing:\n{}",
+            frame
+        );
+        for text in [
+            "hello user",
+            "hello assistant",
+            "read_file src/main.rs",
+            "tool result text",
+            "── Step 1 ──",
+            "system note",
+            "something broke",
+            "steer text",
+        ] {
+            assert!(
+                frame.contains(text),
+                "missing entry text {:?}:\n{}",
+                text,
+                frame
+            );
+        }
+    }
+
+    #[test]
+    fn test_assistant_entry_renders_markdown() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        let idx = vp.begin_assistant();
+        vp.append_assistant_delta(idx, "# Title\n\n```rust\ncode\n```");
+        vp.finalize_assistant(idx);
+
+        // Raw source is retained (for resize re-render) and a cols-keyed
+        // rendered cache was populated by finalization.
+        assert!(vp.transcript[idx].source.contains("# Title"));
+        assert!(
+            matches!(&vp.transcript[idx].rendered, Some((80, _))),
+            "finalize must cache rendered lines at cols=80"
+        );
+
+        let frame = vp.render_frame();
+        // Renderer emits "\x1b[1;34m# Title\x1b[0m" for `#` headings and
+        // "\x1b[1;36m┌─ rust ──\x1b[0m" for fenced code (tui_markdown.rs).
+        assert!(
+            frame.contains("\x1b[1;34m# Title\x1b[0m"),
+            "rendered heading ANSI missing:\n{}",
+            frame
+        );
+        assert!(
+            frame.contains("┌─ rust"),
+            "code box header missing:\n{}",
+            frame
+        );
+        assert!(frame.contains("│ code"), "code body missing:\n{}", frame);
+        // Not raw: no bare "# Title" line (rendered line carries the gutter).
+        assert!(
+            !frame.contains("\n# Title\n"),
+            "raw markdown heading leaked into frame:\n{}",
+            frame
+        );
+        assert!(
+            frame.lines().all(|l| strip_ansi(l) != "# Title"),
+            "heading rendered as a bare raw line:\n{}",
+            frame
+        );
+    }
+
+    #[test]
+    fn test_preformatted_lines_not_rewrapped() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 40, rows: 24 });
+        let long_code = "x".repeat(80);
+        let source = format!("Intro\n\n```rust\n{}\nshort\n```", long_code);
+        let idx = vp.begin_assistant();
+        vp.append_assistant_delta(idx, source);
+        vp.finalize_assistant(idx);
+
+        let lines = vp.wrapped_transcript();
+        let stripped: Vec<String> = lines.iter().map(|l| strip_ansi(l)).collect();
+        // The 80-char code line stays on ONE line (clipped), never rewrapped:
+        // code `│` lines == source code lines (2), and box-related lines
+        // (header ┌ + code lines + footer └) == code lines + 2 borders.
+        let code_lines = stripped.iter().filter(|l| l.contains('│')).count();
+        assert_eq!(code_lines, 2, "code lines rewrapped:\n{:?}", stripped);
+        let box_lines = stripped
+            .iter()
+            .filter(|l| l.contains('│') || l.contains('┌') || l.contains('└'))
+            .count();
+        assert_eq!(
+            box_lines, 4,
+            "expected 2 code lines + 2 borders:\n{:?}",
+            stripped
+        );
+        let long_line_count = stripped
+            .iter()
+            .filter(|l| l.contains(&"x".repeat(20)))
+            .count();
+        assert_eq!(
+            long_line_count, 1,
+            "long code line split across lines:\n{:?}",
+            stripped
+        );
+        assert!(stripped.iter().any(|l| l.contains("┌─ rust")));
+        assert!(stripped.iter().any(|l| l.contains('└')));
+        for line in &stripped {
+            assert!(
+                str_display_width(line) <= 40,
+                "line overflows 40 cols: {:?}",
+                line
+            );
+        }
+    }
+
+    #[test]
+    fn test_scroll_position_preserved_on_append() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 40, rows: 12 });
+        for i in 0..25 {
+            vp.push_transcript(format!("line {}", i));
+        }
+        vp.scroll_up(5);
+        assert_eq!(vp.scroll_offset, 5);
+
+        let first_visible = |vp: &TuiViewport| -> String {
+            let frame = vp.render_frame();
+            let lines: Vec<String> = frame.lines().map(strip_ansi).collect();
+            // 3 banner rows precede the transcript region.
+            lines[3].clone()
+        };
+        let before_first = first_visible(&vp);
+        assert!(
+            before_first.contains("line"),
+            "unexpected first line: {:?}",
+            before_first
+        );
+
+        for i in 25..30 {
+            vp.push_transcript(format!("line {}", i));
+        }
+
+        // Offset grew by the lines appended below the viewport, and the
+        // absolute reading position (first visible line) is unchanged.
+        assert_eq!(vp.scroll_offset, 10);
+        assert_eq!(first_visible(&vp), before_first);
+        // Unseen-lines indicator surfaces in the status strip.
+        assert!(
+            vp.status_lines().iter().any(|l| l.contains("↓ new")),
+            "missing ↓ new indicator: {:?}",
+            vp.status_lines()
+        );
+        assert!(vp.render_frame().contains("↓ new"));
+    }
+
+    #[test]
+    fn test_busy_status_ticks() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_busy_activity(AgentPhase::WaitingForModel, Some("qwen".to_string()));
+        assert!(vp.busy_activity.is_some());
+        assert!(vp.render_frame().contains("waiting_for_model"));
+
+        // Inject a start instant in the past so elapsed is deterministic
+        // (not timing-flaky): format_status_line uses started_at.elapsed().
+        if let Some(busy) = vp.busy_activity.as_mut() {
+            busy.started_at = Instant::now() - Duration::from_millis(2500);
+        }
+        let frame0 = vp.render_frame();
+        assert!(frame0.contains("(2.5s)"), "elapsed missing:\n{}", frame0);
+        assert!(
+            !frame0.contains("(0.0s)"),
+            "frozen 0.0s elapsed:\n{}",
+            frame0
+        );
+        let glyph0 = LiveActivityState::SPINNER_FRAMES[vp.busy_activity.as_ref().unwrap().frame];
+        let status0: Vec<String> = vp.status_lines().clone();
+
+        vp.tick_activity();
+        vp.tick_activity();
+
+        let glyph1 = LiveActivityState::SPINNER_FRAMES[vp.busy_activity.as_ref().unwrap().frame];
+        assert_ne!(glyph0, glyph1, "spinner frame must advance on tick");
+        let status1 = vp.status_lines();
+        assert_ne!(status0, status1, "status line must change after ticks");
+        assert!(
+            status1.iter().any(|l| l.contains(glyph1)),
+            "ticked glyph {:?} missing from status: {:?}",
+            glyph1,
+            status1
+        );
+
+        // Elapsed also advances deterministically via the injected instant.
+        if let Some(busy) = vp.busy_activity.as_mut() {
+            busy.started_at = Instant::now() - Duration::from_millis(65_250);
+        }
+        let frame1 = vp.render_frame();
+        assert!(
+            frame1.contains("(1m 05s)"),
+            "elapsed 1m05s missing:\n{}",
+            frame1
+        );
+        assert!(!frame1.contains("(0.0s)"));
+
+        vp.clear_busy_activity();
+        assert!(vp.busy_activity.is_none());
+        assert!(!vp.render_frame().contains("waiting_for_model"));
+    }
+
+    #[test]
+    fn test_queued_user_entry_flips_to_started() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        let idx = vp.push_user("do the thing");
+        assert!(vp.transcript[idx].queued);
+        let frame = vp.render_frame();
+        assert!(
+            frame.contains("…queued"),
+            "queued suffix missing:\n{}",
+            frame
+        );
+        assert!(frame.contains("\x1b[1;33m❯\x1b[0m"));
+
+        vp.mark_user_started(idx);
+        assert!(!vp.transcript[idx].queued);
+        let frame = vp.render_frame();
+        assert!(
+            !frame.contains("…queued"),
+            "queued suffix must clear:\n{}",
+            frame
+        );
+        assert!(frame.contains("do the thing"));
+    }
+
+    #[test]
+    fn test_resize_rerenders_assistant_from_source() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        let idx = vp.begin_assistant();
+        vp.append_assistant_delta(idx, "# Title\n\n```rust\ncode\n```");
+        vp.finalize_assistant(idx);
+        assert!(matches!(&vp.transcript[idx].rendered, Some((80, _))));
+
+        vp.on_resize(40, 24);
+        assert!(
+            matches!(&vp.transcript[idx].rendered, Some((40, _))),
+            "resize must re-render assistant cache at new cols"
+        );
+        let frame = vp.render_frame();
+        assert!(frame.contains("\x1b[1;34m# Title\x1b[0m"));
+        assert!(frame.contains("┌─ rust"));
     }
 }
