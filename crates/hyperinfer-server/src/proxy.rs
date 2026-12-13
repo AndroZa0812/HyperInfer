@@ -753,20 +753,20 @@ fn resolve_provider(
     }
 
     match provider {
-        Provider::Anthropic => AnthropicProvider::with_base_url(normalized)
-            .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
-            .map_err(|_| 500u16),
-        Provider::Gemini => GeminiProvider::with_base_url(normalized)
-            .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
-            .map_err(|_| 500u16),
+        Provider::Anthropic => {
+            AnthropicProvider::with_base_url_and_headers(normalized, extra_headers.to_vec())
+                .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+                .map_err(|_| 500u16)
+        }
+        Provider::Gemini => {
+            GeminiProvider::with_base_url_and_headers(normalized, extra_headers.to_vec())
+                .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+                .map_err(|_| 500u16)
+        }
         Provider::Antigravity => GeminiProvider::antigravity_with_base_url(normalized)
             .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
             .map_err(|_| 500u16),
         Provider::OpenAI | Provider::Other | Provider::Custom(_) => {
-            // Extra headers (e.g. an instance's x-opencode-session) apply on
-            // the OpenAI-compatible path via the headers-aware constructor.
-            // Anthropic/Gemini branches above intentionally ignore them:
-            // those provider types have no extra-headers constructor.
             OpenAiProvider::with_name_base_url_and_headers(
                 provider.to_string(),
                 normalized,
@@ -1225,6 +1225,26 @@ mod tests {
         )
         .expect("custom anthropic");
         assert_eq!(custom.name(), "anthropic");
+
+        // Extra headers should be passed through to Anthropic and Gemini providers.
+        let headers = vec![("x-gateway-session".to_string(), "ses_test".to_string())];
+        let anthropic_with_headers = resolve_provider(
+            &registry,
+            &Provider::Anthropic,
+            "https://api.anthropic.com/v1",
+            &headers,
+        )
+        .expect("anthropic with headers");
+        assert_eq!(anthropic_with_headers.name(), "anthropic");
+
+        let gemini_with_headers = resolve_provider(
+            &registry,
+            &Provider::Gemini,
+            "https://generativelanguage.googleapis.com",
+            &headers,
+        )
+        .expect("gemini with headers");
+        assert_eq!(gemini_with_headers.name(), "gemini");
     }
 
     #[test]

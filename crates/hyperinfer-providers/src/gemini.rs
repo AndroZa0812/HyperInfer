@@ -16,6 +16,34 @@ pub struct GeminiProvider {
     /// When true, uses the Cloud Code / Antigravity `/v1internal:generateContent`
     /// envelope and Bearer OAuth header conventions.
     antigravity_mode: bool,
+    extra_headers: Vec<(String, String)>,
+}
+
+fn is_reserved_extra_header(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "content-type"
+            | "content-length"
+            | "host"
+            | "connection"
+            | "transfer-encoding"
+            | "user-agent"
+            | "accept"
+            | "x-goog-api-key"
+    )
+}
+
+fn apply_extra_headers(
+    req: reqwest::RequestBuilder,
+    extra_headers: &[(String, String)],
+) -> reqwest::RequestBuilder {
+    let mut req = req;
+    for (name, value) in extra_headers {
+        req = req.header(name, value);
+    }
+    req
 }
 
 impl GeminiProvider {
@@ -31,6 +59,26 @@ impl GeminiProvider {
             name: "gemini".to_string(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             antigravity_mode: false,
+            extra_headers: Vec::new(),
+        })
+    }
+
+    pub fn with_base_url_and_headers(
+        base_url: impl Into<String>,
+        extra_headers: Vec<(String, String)>,
+    ) -> Result<Self, reqwest::Error> {
+        let filtered: Vec<(String, String)> = extra_headers
+            .into_iter()
+            .filter(|(name, _)| !is_reserved_extra_header(name))
+            .collect();
+        Ok(Self {
+            http_client: Client::builder()
+                .timeout(std::time::Duration::from_secs(60))
+                .build()?,
+            name: "gemini".to_string(),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            antigravity_mode: false,
+            extra_headers: filtered,
         })
     }
 
@@ -47,7 +95,12 @@ impl GeminiProvider {
             name: "antigravity".to_string(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             antigravity_mode: true,
+            extra_headers: Vec::new(),
         })
+    }
+
+    pub fn extra_headers(&self) -> &[(String, String)] {
+        &self.extra_headers
     }
 }
 
@@ -58,6 +111,7 @@ impl Clone for GeminiProvider {
             name: self.name.clone(),
             base_url: self.base_url.clone(),
             antigravity_mode: self.antigravity_mode,
+            extra_headers: self.extra_headers.clone(),
         }
     }
 }
@@ -442,12 +496,8 @@ impl LlmProvider for GeminiProvider {
             return Ok(Vec::new());
         }
         let url = format!("{}/v1beta/models", self.base_url.trim_end_matches('/'));
-        let resp = self
-            .http_client
-            .get(&url)
-            .header("x-goog-api-key", api_key)
-            .send()
-            .await?;
+        let req = self.http_client.get(&url).header("x-goog-api-key", api_key);
+        let resp = apply_extra_headers(req, &self.extra_headers).send().await?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -523,6 +573,7 @@ impl LlmProvider for GeminiProvider {
             req_builder = req_builder.header("x-goog-api-key", api_key);
         }
 
+        req_builder = apply_extra_headers(req_builder, &self.extra_headers);
         let response = req_builder.json(&body).send().await?;
 
         if !response.status().is_success() {
@@ -557,6 +608,7 @@ impl LlmProvider for GeminiProvider {
         let api_key = api_key.to_string();
         let model = request.model.clone();
         let antigravity_mode = self.antigravity_mode;
+        let extra_headers = self.extra_headers.clone();
 
         let stream = async_stream::try_stream! {
             let mut req_builder = client
@@ -569,6 +621,7 @@ impl LlmProvider for GeminiProvider {
                 req_builder = req_builder.header("x-goog-api-key", api_key);
             }
 
+            req_builder = apply_extra_headers(req_builder, &extra_headers);
             let response = req_builder.json(&body).send().await?;
 
             if !response.status().is_success() {
@@ -663,6 +716,52 @@ mod tests {
         assert_eq!(agy.name(), "antigravity");
         assert_eq!(agy.base_url(), "https://cloudcode-pa.googleapis.com");
         assert!(agy.supports_streaming());
+    }
+
+    #[test]
+    fn test_gemini_provider_with_extra_headers() {
+        let provider = GeminiProvider::with_base_url_and_headers(
+            "https://gateway.example.com/gemini",
+            vec![("x-gateway-session".to_string(), "ses_test123".to_string())],
+        )
+        .unwrap();
+
+        assert_eq!(provider.name(), "gemini");
+        assert_eq!(provider.base_url(), "https://gateway.example.com/gemini");
+        let headers = provider.extra_headers();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "x-gateway-session");
+        assert_eq!(headers[0].1, "ses_test123");
+    }
+
+    #[test]
+    fn test_gemini_provider_drops_reserved_extra_headers() {
+        let provider = GeminiProvider::with_base_url_and_headers(
+            "https://example.com",
+            vec![
+                ("Authorization".to_string(), "Bearer stolen".to_string()),
+                ("host".to_string(), "evil.example.com".to_string()),
+                ("x-goog-api-key".to_string(), "key123".to_string()),
+                ("x-gateway-session".to_string(), "ses_ok".to_string()),
+            ],
+        )
+        .unwrap();
+        let headers = provider.extra_headers();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "x-gateway-session");
+    }
+
+    #[test]
+    fn test_gemini_provider_default_constructors_have_no_extra_headers() {
+        let plain =
+            GeminiProvider::with_base_url("https://generativelanguage.googleapis.com").unwrap();
+        assert!(plain.extra_headers().is_empty());
+
+        let new = GeminiProvider::new().unwrap();
+        assert!(new.extra_headers().is_empty());
+
+        let agy = GeminiProvider::new_antigravity().unwrap();
+        assert!(agy.extra_headers().is_empty());
     }
 
     #[test]

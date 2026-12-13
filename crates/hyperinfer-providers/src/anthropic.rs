@@ -11,6 +11,7 @@ use std::pin::Pin;
 pub struct AnthropicProvider {
     http_client: Client,
     base_url: String,
+    extra_headers: Vec<(String, String)>,
 }
 
 pub(crate) fn build_anthropic_request_body(
@@ -278,6 +279,34 @@ pub(crate) fn build_anthropic_request_body(
     (system, messages, body)
 }
 
+fn is_reserved_extra_header(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "content-type"
+            | "content-length"
+            | "host"
+            | "connection"
+            | "transfer-encoding"
+            | "user-agent"
+            | "accept"
+            | "anthropic-version"
+            | "anthropic-beta"
+    )
+}
+
+fn apply_extra_headers(
+    req: reqwest::RequestBuilder,
+    extra_headers: &[(String, String)],
+) -> reqwest::RequestBuilder {
+    let mut req = req;
+    for (name, value) in extra_headers {
+        req = req.header(name, value);
+    }
+    req
+}
+
 impl AnthropicProvider {
     pub fn new() -> Result<Self, reqwest::Error> {
         Self::with_base_url("https://api.anthropic.com")
@@ -289,7 +318,29 @@ impl AnthropicProvider {
                 .timeout(std::time::Duration::from_secs(60))
                 .build()?,
             base_url: base_url.into().trim_end_matches('/').to_string(),
+            extra_headers: Vec::new(),
         })
+    }
+
+    pub fn with_base_url_and_headers(
+        base_url: impl Into<String>,
+        extra_headers: Vec<(String, String)>,
+    ) -> Result<Self, reqwest::Error> {
+        let filtered: Vec<(String, String)> = extra_headers
+            .into_iter()
+            .filter(|(name, _)| !is_reserved_extra_header(name))
+            .collect();
+        Ok(Self {
+            http_client: Client::builder()
+                .timeout(std::time::Duration::from_secs(60))
+                .build()?,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            extra_headers: filtered,
+        })
+    }
+
+    pub fn extra_headers(&self) -> &[(String, String)] {
+        &self.extra_headers
     }
 }
 
@@ -299,6 +350,7 @@ impl Clone for AnthropicProvider {
         Self {
             http_client: self.http_client.clone(),
             base_url: self.base_url.clone(),
+            extra_headers: self.extra_headers.clone(),
         }
     }
 }
@@ -318,13 +370,12 @@ impl LlmProvider for AnthropicProvider {
         api_key: &str,
     ) -> Result<Vec<hyperinfer_core::DiscoveredModel>, HyperInferError> {
         let url = format!("{}/v1/models", self.base_url.trim_end_matches('/'));
-        let resp = self
+        let req = self
             .http_client
             .get(&url)
             .header("x-api-key", api_key)
-            .header("anthropic-version", "2023-06-01")
-            .send()
-            .await?;
+            .header("anthropic-version", "2023-06-01");
+        let resp = apply_extra_headers(req, &self.extra_headers).send().await?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -366,15 +417,14 @@ impl LlmProvider for AnthropicProvider {
         let (_system, _messages, body) = build_anthropic_request_body(request, false);
         let body = serde_json::Value::Object(body);
 
-        let response = self
+        let req = self
             .http_client
             .post(&url)
             .header("x-api-key", api_key)
             .header("anthropic-version", "2023-06-01")
             .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await?;
+            .json(&body);
+        let response = apply_extra_headers(req, &self.extra_headers).send().await?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -474,20 +524,20 @@ impl LlmProvider for AnthropicProvider {
         let client = self.http_client.clone();
         let model = request.model.clone();
         let api_key = api_key.to_string();
+        let extra_headers = self.extra_headers.clone();
 
         let (_system, _messages, mut body) = build_anthropic_request_body(request, true);
         body.insert("stream".to_string(), serde_json::json!(true));
         let body = serde_json::Value::Object(body);
 
         let stream = async_stream::try_stream! {
-            let response = client
+            let req = client
                 .post(&url)
                 .header("x-api-key", api_key)
                 .header("anthropic-version", "2023-06-01")
                 .header("Content-Type", "application/json")
-                .json(&body)
-                .send()
-                .await?;
+                .json(&body);
+            let response = apply_extra_headers(req, &extra_headers).send().await?;
 
             if !response.status().is_success() {
                 let status = response.status();
@@ -657,6 +707,48 @@ mod tests {
     fn test_anthropic_provider_supports_streaming() {
         let provider = AnthropicProvider::new().unwrap();
         assert!(provider.supports_streaming());
+    }
+
+    #[test]
+    fn test_anthropic_provider_with_extra_headers() {
+        let provider = AnthropicProvider::with_base_url_and_headers(
+            "https://gateway.example.com/anthropic",
+            vec![("x-gateway-session".to_string(), "ses_test123".to_string())],
+        )
+        .unwrap();
+
+        assert_eq!(provider.name(), "anthropic");
+        assert_eq!(provider.base_url(), "https://gateway.example.com/anthropic");
+        let headers = provider.extra_headers();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "x-gateway-session");
+        assert_eq!(headers[0].1, "ses_test123");
+    }
+
+    #[test]
+    fn test_anthropic_provider_drops_reserved_extra_headers() {
+        let provider = AnthropicProvider::with_base_url_and_headers(
+            "https://example.com",
+            vec![
+                ("Authorization".to_string(), "Bearer stolen".to_string()),
+                ("host".to_string(), "evil.example.com".to_string()),
+                ("anthropic-version".to_string(), "2020-01-01".to_string()),
+                ("x-gateway-session".to_string(), "ses_ok".to_string()),
+            ],
+        )
+        .unwrap();
+        let headers = provider.extra_headers();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "x-gateway-session");
+    }
+
+    #[test]
+    fn test_anthropic_provider_default_constructors_have_no_extra_headers() {
+        let plain = AnthropicProvider::with_base_url("https://api.anthropic.com").unwrap();
+        assert!(plain.extra_headers().is_empty());
+
+        let new = AnthropicProvider::new().unwrap();
+        assert!(new.extra_headers().is_empty());
     }
 
     #[test]
