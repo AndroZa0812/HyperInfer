@@ -379,7 +379,7 @@ where
         let db_for_resolver = state.db.clone();
         catalog_state.provider_resolver = Some(std::sync::Arc::new(move |id| {
             let db = db_for_resolver.clone();
-            Box::pin(async move { db.get_provider_instance(&id).await.ok().flatten() })
+            Box::pin(async move { db.get_provider_instance(&id).await })
         }));
     }
     catalog_state.spawn_background_load();

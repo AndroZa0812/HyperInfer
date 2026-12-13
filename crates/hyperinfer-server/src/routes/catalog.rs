@@ -21,8 +21,8 @@ use axum::{
     Json,
 };
 use hyperinfer_core::{
-    default_cache_path, Database, DiscoveredModel, ModelAccessGrant, ModelCatalog, ModelPricing,
-    ModelSpec, ProviderInstance, DEFAULT_CACHE_TTL_SECS, DEFAULT_CATALOG_URL,
+    default_cache_path, Database, DbError, DiscoveredModel, ModelAccessGrant, ModelCatalog,
+    ModelPricing, ModelSpec, ProviderInstance, DEFAULT_CACHE_TTL_SECS, DEFAULT_CATALOG_URL,
 };
 
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,12 @@ use crate::proxy::validate_api_key;
 /// Resolves a saved provider instance by id (wired from `AppState.db` in
 /// `build_router` so discovery can use the saved credential server-side).
 pub type ProviderInstanceResolver = Arc<
-    dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<ProviderInstance>> + Send>> + Send + Sync,
+    dyn Fn(
+            String,
+        )
+            -> Pin<Box<dyn Future<Output = Result<Option<ProviderInstance>, DbError>> + Send>>
+        + Send
+        + Sync,
 >;
 
 #[derive(Clone, Default)]
@@ -594,15 +599,26 @@ pub async fn discover_provider_models(
                 }
             };
             match resolver(id.clone()).await {
-                Some(instance) => {
+                Ok(Some(instance)) => {
                     if !instance.is_active {
                         return (StatusCode::BAD_REQUEST, "provider instance is inactive")
                             .into_response();
                     }
                     Some(instance)
                 }
-                None => {
+                Ok(None) => {
                     return (StatusCode::NOT_FOUND, "provider instance not found").into_response()
+                }
+                Err(DbError::InvalidUuid) => {
+                    return (StatusCode::BAD_REQUEST, "invalid provider instance id")
+                        .into_response()
+                }
+                Err(_) => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "provider instance lookup failed",
+                    )
+                        .into_response()
                 }
             }
         }
