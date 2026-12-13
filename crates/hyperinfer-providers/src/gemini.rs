@@ -1,4 +1,5 @@
 use super::provider_trait::LlmProvider;
+use super::reserved_headers::{filter_universally_reserved, is_universally_reserved_header};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use hyperinfer_core::{
@@ -20,19 +21,13 @@ pub struct GeminiProvider {
 }
 
 fn is_reserved_extra_header(name: &str) -> bool {
+    // Universal reserved headers (shared across all providers)
+    if is_universally_reserved_header(name) {
+        return true;
+    }
+    // Gemini-specific: we set these ourselves
     let lower = name.to_lowercase();
-    matches!(
-        lower.as_str(),
-        "authorization"
-            | "content-type"
-            | "content-length"
-            | "host"
-            | "connection"
-            | "transfer-encoding"
-            | "user-agent"
-            | "accept"
-            | "x-goog-api-key"
-    )
+    matches!(lower.as_str(), "x-goog-api-key")
 }
 
 fn apply_extra_headers(
@@ -67,7 +62,9 @@ impl GeminiProvider {
         base_url: impl Into<String>,
         extra_headers: Vec<(String, String)>,
     ) -> Result<Self, reqwest::Error> {
-        let filtered: Vec<(String, String)> = extra_headers
+        // First filter universal reserved headers, then Gemini-specific ones
+        let universal_filtered = filter_universally_reserved(&extra_headers);
+        let filtered: Vec<(String, String)> = universal_filtered
             .into_iter()
             .filter(|(name, _)| !is_reserved_extra_header(name))
             .collect();

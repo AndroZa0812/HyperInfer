@@ -1,4 +1,5 @@
 use super::provider_trait::LlmProvider;
+use super::reserved_headers::{filter_universally_reserved, is_universally_reserved_header};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use hyperinfer_core::{
@@ -280,20 +281,13 @@ pub(crate) fn build_anthropic_request_body(
 }
 
 fn is_reserved_extra_header(name: &str) -> bool {
+    // Universal reserved headers (shared across all providers)
+    if is_universally_reserved_header(name) {
+        return true;
+    }
+    // Anthropic-specific: we set these ourselves
     let lower = name.to_lowercase();
-    matches!(
-        lower.as_str(),
-        "authorization"
-            | "content-type"
-            | "content-length"
-            | "host"
-            | "connection"
-            | "transfer-encoding"
-            | "user-agent"
-            | "accept"
-            | "anthropic-version"
-            | "anthropic-beta"
-    )
+    matches!(lower.as_str(), "anthropic-version" | "x-api-key")
 }
 
 fn apply_extra_headers(
@@ -326,7 +320,9 @@ impl AnthropicProvider {
         base_url: impl Into<String>,
         extra_headers: Vec<(String, String)>,
     ) -> Result<Self, reqwest::Error> {
-        let filtered: Vec<(String, String)> = extra_headers
+        // First filter universal reserved headers, then Anthropic-specific ones
+        let universal_filtered = filter_universally_reserved(&extra_headers);
+        let filtered: Vec<(String, String)> = universal_filtered
             .into_iter()
             .filter(|(name, _)| !is_reserved_extra_header(name))
             .collect();
@@ -733,13 +729,24 @@ mod tests {
                 ("Authorization".to_string(), "Bearer stolen".to_string()),
                 ("host".to_string(), "evil.example.com".to_string()),
                 ("anthropic-version".to_string(), "2020-01-01".to_string()),
+                ("x-api-key".to_string(), "sk-stolen".to_string()),
+                ("X-API-KEY".to_string(), "sk-stolen-2".to_string()),
+                (
+                    "anthropic-beta".to_string(),
+                    "prompt-caching-2024".to_string(),
+                ),
                 ("x-gateway-session".to_string(), "ses_ok".to_string()),
             ],
         )
         .unwrap();
         let headers = provider.extra_headers();
-        assert_eq!(headers.len(), 1);
-        assert_eq!(headers[0].0, "x-gateway-session");
+        // x-api-key (both cases) and anthropic-version dropped; anthropic-beta passes through
+        assert_eq!(headers.len(), 2);
+        let names: Vec<&str> = headers.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"x-gateway-session"));
+        assert!(names.contains(&"anthropic-beta"));
+        assert!(!names.contains(&"x-api-key"));
+        assert!(!names.contains(&"X-API-KEY"));
     }
 
     #[test]

@@ -337,6 +337,7 @@ fn map_db_error(e: DbError, not_found: &'static str) -> axum::response::Response
 }
 
 /// `GET /v1/admin/provider-instances` — list configured provider instances.
+/// `GET /v1/admin/provider-instances` — list all instances (masked).
 #[utoipa::path(
     get,
     path = "/v1/admin/provider-instances",
@@ -938,26 +939,23 @@ mod tests {
         );
 
         // Admin list endpoint must reference ProviderInstanceView in its response
-        let list_path = "/v1/admin/provider-instances";
-        let list_section = json
-            .find(list_path)
-            .expect("list endpoint path not found in OpenAPI doc");
-        // The list response should reference the schema
-        let after_list = &json[list_section..];
+        let doc: serde_json::Value =
+            serde_json::from_str(&json).expect("OpenAPI doc must be valid JSON");
+        let list_response =
+            &doc["paths"]["/v1/admin/provider-instances"]["get"]["responses"]["200"];
+        let list_response_str = list_response.to_string();
         assert!(
-            after_list.contains("ProviderInstanceView"),
-            "list_provider_instances response does not reference ProviderInstanceView"
+            list_response_str.contains("ProviderInstanceView"),
+            "list_provider_instances response does not reference ProviderInstanceView: {list_response_str}"
         );
 
         // Admin get endpoint must reference ProviderInstanceView in its response
-        let get_path = "/v1/admin/provider-instances/{id}";
-        let get_section = json
-            .find(get_path)
-            .expect("get endpoint path not found in OpenAPI doc");
-        let after_get = &json[get_section..];
+        let get_response =
+            &doc["paths"]["/v1/admin/provider-instances/{id}"]["get"]["responses"]["200"];
+        let get_response_str = get_response.to_string();
         assert!(
-            after_get.contains("ProviderInstanceView"),
-            "get_provider_instance response does not reference ProviderInstanceView"
+            get_response_str.contains("ProviderInstanceView"),
+            "get_provider_instance response does not reference ProviderInstanceView: {get_response_str}"
         );
     }
 }
