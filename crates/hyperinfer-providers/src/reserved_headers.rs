@@ -39,15 +39,6 @@ pub fn is_universally_reserved_header(name: &str) -> bool {
     )
 }
 
-/// Filter out universally reserved headers from a list of extra headers.
-pub fn filter_universally_reserved(headers: &[(String, String)]) -> Vec<(String, String)> {
-    headers
-        .iter()
-        .filter(|(name, _)| !is_universally_reserved_header(name))
-        .cloned()
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,19 +66,5 @@ mod tests {
         assert!(!is_universally_reserved_header("X-Request-Id"));
         assert!(!is_universally_reserved_header("anthropic-beta"));
         assert!(!is_universally_reserved_header("x-goog-api-version"));
-    }
-
-    #[test]
-    fn test_filter_universally_reserved() {
-        let headers = vec![
-            ("Authorization".to_string(), "Bearer x".to_string()),
-            ("x-custom".to_string(), "value".to_string()),
-            ("host".to_string(), "example.com".to_string()),
-            ("X-Request-Id".to_string(), "req-123".to_string()),
-        ];
-        let filtered = filter_universally_reserved(&headers);
-        assert_eq!(filtered.len(), 2);
-        assert_eq!(filtered[0].0, "x-custom");
-        assert_eq!(filtered[1].0, "X-Request-Id");
     }
 }

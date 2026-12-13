@@ -1,5 +1,5 @@
 use super::provider_trait::LlmProvider;
-use super::reserved_headers::{filter_universally_reserved, is_universally_reserved_header};
+use super::reserved_headers::is_universally_reserved_header;
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use hyperinfer_core::{
@@ -43,9 +43,8 @@ impl OpenAiProvider {
         extra_headers: Vec<(String, String)>,
     ) -> Result<Self, reqwest::Error> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
-        // First filter universal reserved headers, then OpenAI-specific ones
-        let universal_filtered = filter_universally_reserved(&extra_headers);
-        let extra_headers = universal_filtered
+        // Filter both universal and OpenAI-specific reserved headers in one pass
+        let extra_headers = extra_headers
             .into_iter()
             .filter(|(name, _)| !is_reserved_extra_header(name))
             .collect();

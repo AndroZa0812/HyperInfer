@@ -1,5 +1,5 @@
 use super::provider_trait::LlmProvider;
-use super::reserved_headers::{filter_universally_reserved, is_universally_reserved_header};
+use super::reserved_headers::is_universally_reserved_header;
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use hyperinfer_core::{
@@ -62,9 +62,8 @@ impl GeminiProvider {
         base_url: impl Into<String>,
         extra_headers: Vec<(String, String)>,
     ) -> Result<Self, reqwest::Error> {
-        // First filter universal reserved headers, then Gemini-specific ones
-        let universal_filtered = filter_universally_reserved(&extra_headers);
-        let filtered: Vec<(String, String)> = universal_filtered
+        // Filter both universal and Gemini-specific reserved headers in one pass
+        let filtered: Vec<(String, String)> = extra_headers
             .into_iter()
             .filter(|(name, _)| !is_reserved_extra_header(name))
             .collect();

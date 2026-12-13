@@ -336,7 +336,6 @@ fn map_db_error(e: DbError, not_found: &'static str) -> axum::response::Response
     }
 }
 
-/// `GET /v1/admin/provider-instances` — list configured provider instances.
 /// `GET /v1/admin/provider-instances` — list all instances (masked).
 #[utoipa::path(
     get,
