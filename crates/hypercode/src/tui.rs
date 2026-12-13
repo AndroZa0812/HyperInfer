@@ -657,6 +657,69 @@ fn clip_ansi_to_width(line: &str, width: usize) -> String {
     out
 }
 
+/// Overlay an ANSI badge (e.g. a tooltip) onto a display-column range of a
+/// line, replacing the characters in that range while preserving ANSI codes
+/// outside the range.
+fn overlay_ansi_badge(
+    base_line: &str,
+    badge_ansi: &str,
+    start_col: usize,
+    end_col: usize,
+) -> String {
+    let items = parse_ansi_items(base_line);
+    let mut out = String::new();
+    let mut col = 0usize;
+    let mut in_range = false;
+    let mut badge_emitted = false;
+
+    for item in items {
+        match item {
+            AnsiItem::Ansi(seq) => {
+                if !in_range {
+                    out.push_str(&seq);
+                }
+            }
+            AnsiItem::Ch(c) => {
+                let w = char_display_width(c);
+                if !in_range && col + w > start_col {
+                    // Pad to start_col if needed
+                    if col < start_col {
+                        out.push_str(&" ".repeat(start_col - col));
+                    }
+                    out.push_str("\x1b[0m");
+                    out.push_str(badge_ansi);
+                    out.push_str("\x1b[0m");
+                    in_range = true;
+                    badge_emitted = true;
+                    col = start_col;
+                }
+                if in_range && col < end_col {
+                    // Skip characters within the badge range
+                    col += w;
+                    continue;
+                }
+                if in_range && col >= end_col {
+                    in_range = false;
+                }
+                out.push(c);
+                col += w;
+            }
+        }
+    }
+
+    if !badge_emitted {
+        // Badge range is beyond the line content; pad and append
+        if col < start_col {
+            out.push_str(&" ".repeat(start_col - col));
+        }
+        out.push_str("\x1b[0m");
+        out.push_str(badge_ansi);
+        out.push_str("\x1b[0m");
+    }
+
+    out
+}
+
 /// Word-wrap a possibly ANSI-colored line to `width` display columns.
 /// ANSI sequences are zero-width and never split; long words hard-break.
 fn wrap_ansi_line(line: &str, width: usize) -> Vec<String> {
@@ -1440,9 +1503,10 @@ impl TuiViewport {
         lines
     }
 
-    /// Render the separator line right after the prompt input area, with
-    /// an optional centered scroll-to-bottom button.
-    fn render_bottom_separator_with_scroll_button(
+    /// Render the separator line with an optional centered scroll-to-bottom
+    /// button. The tooltip is NOT rendered on this line; it is overlaid on
+    /// the row above when hovered.
+    fn render_separator_with_scroll_button(
         &self,
         show_button: bool,
     ) -> (String, Option<(u16, u16)>) {
@@ -1459,20 +1523,7 @@ impl TuiViewport {
         let col_end = (col_start + 3).min(cols);
         let left = format!("\x1b[90m{}\x1b[0m", "─".repeat(col_start));
         let right_space = cols.saturating_sub(col_end);
-        let right = if self.hover_scroll_bottom {
-            let tip = " scroll to bottom (Ctrl+End) ";
-            let tip_width = str_display_width(tip);
-            if tip_width <= right_space {
-                format!("\x1b[90m{}\x1b[0m", tip)
-            } else {
-                let fit = right_space.saturating_sub(1);
-                let tip_slice = truncate_to_width(tip, fit);
-                let remaining = right_space - str_display_width(&tip_slice);
-                format!("\x1b[90m{}{}\x1b[0m", tip_slice, "─".repeat(remaining))
-            }
-        } else {
-            format!("\x1b[90m{}\x1b[0m", "─".repeat(right_space))
-        };
+        let right = format!("\x1b[90m{}\x1b[0m", "─".repeat(right_space));
         let line = format!("{}{}{}", left, btn, right);
         (line, Some((col_start as u16, col_end as u16)))
     }
@@ -1771,11 +1822,11 @@ impl TuiViewport {
         }
         let (start, end) =
             self.visible_range(self.banner_height() + self.wrapped_transcript().len());
-        let sep2_row = ((end - start) + 1 + self.prompt_lines().len()) as u16;
+        let sep1_row = (end - start) as u16;
         let cols = self.size.cols as usize;
         let col_start = (cols.saturating_sub(3) / 2) as u16;
         let col_end = ((col_start as usize + 3).min(cols)) as u16;
-        Some((sep2_row, col_start, col_end))
+        Some((sep1_row, col_start, col_end))
     }
 
     /// Enter command palette mode with the given prefix.
@@ -2303,9 +2354,13 @@ impl TuiViewport {
         let wrapped_transcript = self.wrapped_transcript();
         let (start, end) = self.visible_range(banner_rows + wrapped_transcript.len());
         let selection = self.selection.map(|s| s.normalized());
+
+        // Collect visible content lines first so we can overlay the tooltip
+        // on the row above the scroll button.
+        let mut visible_lines: Vec<String> = Vec::new();
         for c_idx in start..end {
             if let Some(banner_line) = banner_lines.get(c_idx) {
-                out.push_str(banner_line);
+                visible_lines.push(banner_line.to_string());
             } else {
                 let idx = c_idx - banner_rows;
                 let line = &wrapped_transcript[idx];
@@ -2321,19 +2376,51 @@ impl TuiViewport {
                     }
                     _ => line.clone(),
                 };
-                out.push_str(&rendered);
                 // Safety: never leak an open SGR (bold/underline/bg) onto the
                 // separator line below, even for lines sliced mid-span.
                 if rendered.contains('\x1b') {
-                    out.push_str("\x1b[0m");
+                    visible_lines.push(format!("{}\x1b[0m", rendered));
+                } else {
+                    visible_lines.push(rendered);
                 }
             }
+        }
+
+        // Compute scroll button state before rendering separators.
+        let status_lines = self.status_lines();
+        let show_scroll_btn = self.has_unseen_below(status_lines.len());
+
+        // Overlay tooltip on the row above the scroll button when hovered.
+        if show_scroll_btn && self.hover_scroll_bottom {
+            if let Some(last_row) = visible_lines.last_mut() {
+                let cols = self.size.cols as usize;
+                let tip = " scroll to bottom (Ctrl+End) ";
+                let tip_str = if str_display_width(tip) > cols {
+                    truncate_to_width(tip, cols)
+                } else {
+                    tip.to_string()
+                };
+                let tip_w = str_display_width(&tip_str);
+                let tip_start = cols.saturating_sub(tip_w) / 2;
+                let tip_end = (tip_start + tip_w).min(cols);
+                let badge = format!("\x1b[38;2;226;232;240;48;2;45;36;72m{}\x1b[0m", tip_str);
+                *last_row = overlay_ansi_badge(last_row, &badge, tip_start, tip_end);
+            }
+        }
+
+        // Emit visible content lines.
+        for line in &visible_lines {
+            out.push_str(line);
             out.push('\n');
         }
 
-        // Separator: history above, command input below.
-        out.push_str(&separator_line(self.size.cols as usize));
+        // Separator 1: history above, command input below (scroll button here).
+        let (sep1, btn_cols) = self.render_separator_with_scroll_button(show_scroll_btn);
+        out.push_str(&sep1);
         out.push('\n');
+
+        let sep1_row = visible_lines.len() as u16;
+        *self.scroll_bottom_button_rect.borrow_mut() = btn_cols.map(|(c0, c1)| (sep1_row, c0, c1));
 
         // Prompt input line, with the `>` marker in theme yellow.
         let prompt_lines = self.prompt_lines();
@@ -2353,16 +2440,10 @@ impl TuiViewport {
             out.push_str(line);
         }
 
-        // Separator: command input above, status strip below.
+        // Separator 2: command input above, status strip below (plain).
         out.push('\n');
-        let status_lines = self.status_lines();
-        let show_scroll_btn = self.has_unseen_below(status_lines.len());
-        let (sep2, btn_cols) = self.render_bottom_separator_with_scroll_button(show_scroll_btn);
-        out.push_str(&sep2);
+        out.push_str(&separator_line(self.size.cols as usize));
         out.push('\n');
-
-        let sep2_row = ((end - start) + 1 + prompt_lines.len()) as u16;
-        *self.scroll_bottom_button_rect.borrow_mut() = btn_cols.map(|(c0, c1)| (sep2_row, c0, c1));
 
         for (i, line) in status_lines.iter().enumerate() {
             if i > 0 {
@@ -5339,6 +5420,14 @@ mod tests {
         assert_eq!(c0, expected_start as u16, "button should be centered");
         assert_eq!(c1, (expected_start + 3) as u16, "button width should be 3");
 
+        // Button should be on Separator 1 (above the prompt), not Separator 2
+        let (start, end) = vp.visible_range(vp.banner_height() + vp.wrapped_transcript().len());
+        let sep1_row = (end - start) as u16;
+        assert_eq!(
+            r, sep1_row,
+            "button should be on Separator 1 (above prompt)"
+        );
+
         // Render should show the button without "new" text
         let rendered = vp.render_frame();
         assert!(rendered.contains(" ▼ "), "button should render ▼");
@@ -5357,9 +5446,29 @@ mod tests {
         assert!(moved);
         assert!(vp.hover_scroll_bottom);
 
-        // Render should show tooltip on hover
+        // Render should show tooltip on hover, on the row ABOVE the button
         let rendered_hover = vp.render_frame();
-        assert!(rendered_hover.contains("scroll to bottom (Ctrl+End)"));
+        let frame_lines: Vec<&str> = rendered_hover.lines().collect();
+        assert!(r > 0, "button row must be > 0 for tooltip to appear above");
+        let row_above = frame_lines[(r - 1) as usize];
+        assert!(
+            row_above.contains("scroll to bottom (Ctrl+End)"),
+            "tooltip should appear on the row above the button when hovered"
+        );
+        // Separator 1 line should still contain the button and dashes, not the tooltip
+        let sep1_line = frame_lines[r as usize];
+        assert!(
+            sep1_line.contains(" ▼ "),
+            "Separator 1 should still contain the button when hovered"
+        );
+        assert!(
+            sep1_line.contains("─"),
+            "Separator 1 should still contain dashes when hovered"
+        );
+        assert!(
+            !sep1_line.contains("scroll to bottom"),
+            "tooltip should NOT replace the separator line itself"
+        );
 
         // Move away
         let moved_away = vp.handle_mouse_event(MouseEvent {
