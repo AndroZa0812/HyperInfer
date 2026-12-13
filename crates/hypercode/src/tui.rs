@@ -10,6 +10,10 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 
 use crate::commands::filter_commands;
 
+pub use crate::tui_banner::{
+    animation_enabled, banner_height, play_startup_animation, render_banner_for_size,
+    render_banner_frame,
+};
 pub use crate::tui_markdown::{format_latex_for_terminal, render_markdown_for_terminal};
 
 /// Terminal dimensions.
@@ -38,6 +42,27 @@ pub fn current_terminal_size() -> TerminalSize {
             rows: rows.max(6),
         })
         .unwrap_or_default()
+}
+
+/// RAII guard that enables bracketed paste on construction and disables it on drop.
+pub struct BracketedPasteGuard {
+    enabled: bool,
+}
+
+impl BracketedPasteGuard {
+    pub fn enter() -> Self {
+        let enabled =
+            crossterm::execute!(io::stdout(), crossterm::event::EnableBracketedPaste).is_ok();
+        Self { enabled }
+    }
+}
+
+impl Drop for BracketedPasteGuard {
+    fn drop(&mut self) {
+        if self.enabled {
+            let _ = crossterm::execute!(io::stdout(), crossterm::event::DisableBracketedPaste);
+        }
+    }
 }
 
 /// RAII guard that enables raw mode on construction and disables it on drop.
@@ -160,27 +185,16 @@ impl Drop for MouseCaptureGuard {
 }
 
 /// Render a responsive Unicode box banner sized to the terminal width.
+///
+/// Delegates to the animated banner module's final frame for consistent
+/// sizing and theming.
 pub fn render_banner(title: &str, width: u16) -> String {
-    let w = width.clamp(24, 120);
-    let inner = w - 2;
-
-    let title_chars: Vec<char> = title.chars().collect();
-    let display_title = if title_chars.len() > inner as usize {
-        let truncated: String = title_chars[..inner as usize - 1].iter().collect();
-        format!("{}…", truncated)
-    } else {
-        title.to_string()
-    };
-
-    let display_title = format!("{:<width$}", display_title, width = inner as usize);
-    let top = format!("╭{}╮", "─".repeat(inner as usize));
-    let middle = format!("│{}│", display_title);
-    let bottom = format!("╰{}╯", "─".repeat(inner as usize));
-
-    // Default theme follows the HyperCode logo (purple + yellow).
-    format!(
-        "\x1b[1;35m{}\x1b[0m\n\x1b[1;35m{}\x1b[0m\n\x1b[1;35m{}\x1b[0m",
-        top, middle, bottom
+    render_banner_for_size(
+        title,
+        TerminalSize {
+            cols: width,
+            rows: 24,
+        },
     )
 }
 
@@ -643,6 +657,69 @@ fn clip_ansi_to_width(line: &str, width: usize) -> String {
     out
 }
 
+/// Overlay an ANSI badge (e.g. a tooltip) onto a display-column range of a
+/// line, replacing the characters in that range while preserving ANSI codes
+/// outside the range.
+fn overlay_ansi_badge(
+    base_line: &str,
+    badge_ansi: &str,
+    start_col: usize,
+    end_col: usize,
+) -> String {
+    let items = parse_ansi_items(base_line);
+    let mut out = String::new();
+    let mut col = 0usize;
+    let mut in_range = false;
+    let mut badge_emitted = false;
+
+    for item in items {
+        match item {
+            AnsiItem::Ansi(seq) => {
+                if !in_range {
+                    out.push_str(&seq);
+                }
+            }
+            AnsiItem::Ch(c) => {
+                let w = char_display_width(c);
+                if !in_range && col + w > start_col {
+                    // Pad to start_col if needed
+                    if col < start_col {
+                        out.push_str(&" ".repeat(start_col - col));
+                    }
+                    out.push_str("\x1b[0m");
+                    out.push_str(badge_ansi);
+                    out.push_str("\x1b[0m");
+                    in_range = true;
+                    badge_emitted = true;
+                    col = start_col;
+                }
+                if in_range && col < end_col {
+                    // Skip characters within the badge range
+                    col += w;
+                    continue;
+                }
+                if in_range && col >= end_col {
+                    in_range = false;
+                }
+                out.push(c);
+                col += w;
+            }
+        }
+    }
+
+    if !badge_emitted {
+        // Badge range is beyond the line content; pad and append
+        if col < start_col {
+            out.push_str(&" ".repeat(start_col - col));
+        }
+        out.push_str("\x1b[0m");
+        out.push_str(badge_ansi);
+        out.push_str("\x1b[0m");
+    }
+
+    out
+}
+
 /// Word-wrap a possibly ANSI-colored line to `width` display columns.
 /// ANSI sequences are zero-width and never split; long words hard-break.
 fn wrap_ansi_line(line: &str, width: usize) -> Vec<String> {
@@ -843,6 +920,14 @@ fn render_assistant_streaming_lines(source: &str, cols: u16) -> Vec<String> {
 
 /// Render one entry to display lines at `cols` (gutter + wrapped/clipped
 /// body). Uses the cols-keyed cache when present and current.
+fn render_entry_lines_at(entry: &TranscriptEntry, cols: u16, idx: usize) -> Vec<String> {
+    let mut lines = render_entry_lines(entry, cols);
+    if matches!(entry.kind, TranscriptKind::User | TranscriptKind::Steer) && idx > 0 {
+        lines.insert(0, separator_line(cols as usize));
+    }
+    lines
+}
+
 fn render_entry_lines(entry: &TranscriptEntry, cols: u16) -> Vec<String> {
     let body_width = entry_body_width(cols);
     match entry.kind {
@@ -1056,6 +1141,10 @@ pub struct TuiViewport {
     /// in the busy status segment). Mirrored from `UiLoopState`, which
     /// owns the queue transitions.
     pub queued_count: usize,
+    /// Whether the scroll-to-bottom button is currently hovered.
+    pub hover_scroll_bottom: bool,
+    /// Screen rect of the scroll-to-bottom button: (row, col_start, col_end_exclusive).
+    scroll_bottom_button_rect: std::cell::RefCell<Option<(u16, u16, u16)>>,
     /// Pending interactive approval request, if any; while set, approval
     /// keys take precedence over the draft editor (spec §5).
     pub pending_approval: Option<PendingApproval>,
@@ -1068,6 +1157,8 @@ pub struct TuiViewport {
     /// Cached wrapped transcript keyed by (cols, transcript_version) so a
     /// frame doesn't re-wrap the whole history several times over.
     wrapped_cache: std::cell::RefCell<Option<(u16, u64, Vec<String>)>>,
+    /// Current banner animation frame (0..=FINAL_BANNER_FRAME).
+    pub banner_anim_frame: usize,
 }
 
 impl TuiViewport {
@@ -1103,17 +1194,25 @@ impl TuiViewport {
             busy_activity: None,
             busy: false,
             queued_count: 0,
+            hover_scroll_bottom: false,
+            scroll_bottom_button_rect: std::cell::RefCell::new(None),
             pending_approval: None,
             selection: None,
             pending_copy: None,
             kitty_keyboard: false,
             transcript_version: 0,
             wrapped_cache: std::cell::RefCell::new(None),
+            banner_anim_frame: crate::tui_banner::FINAL_BANNER_FRAME,
         }
     }
 
     fn touch_transcript(&mut self) {
         self.transcript_version = self.transcript_version.wrapping_add(1);
+    }
+
+    /// Start the banner animation from frame 0.
+    pub fn start_banner_animation(&mut self) {
+        self.banner_anim_frame = 0;
     }
 
     /// Set whether a turn is currently running.
@@ -1185,10 +1284,10 @@ impl TuiViewport {
     /// Append an entry, preserving absolute scroll position when the
     /// user has scrolled up (spec §9). Returns the new entry's index.
     fn append_entry(&mut self, entry: TranscriptEntry) -> usize {
-        let added = render_entry_lines(&entry, self.size.cols).len() as i64;
+        let idx = self.transcript.len();
+        let added = render_entry_lines_at(&entry, self.size.cols, idx).len() as i64;
         self.transcript.push(entry);
         self.touch_transcript();
-        let idx = self.transcript.len() - 1;
         self.adjust_scroll_for_line_delta(added);
         idx
     }
@@ -1227,10 +1326,10 @@ impl TuiViewport {
         let Some(entry) = self.transcript.get(idx) else {
             return;
         };
-        let before = render_entry_lines(entry, self.size.cols).len() as i64;
+        let before = render_entry_lines_at(entry, self.size.cols, idx).len() as i64;
         self.transcript[idx].queued = false;
         self.touch_transcript();
-        let after = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
+        let after = render_entry_lines_at(&self.transcript[idx], self.size.cols, idx).len() as i64;
         self.adjust_scroll_for_line_delta(after - before);
     }
 
@@ -1244,12 +1343,12 @@ impl TuiViewport {
         let Some(idx) = idx else {
             return false;
         };
-        let before = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
+        let before = render_entry_lines_at(&self.transcript[idx], self.size.cols, idx).len() as i64;
         self.transcript[idx].kind = TranscriptKind::Steer;
         self.transcript[idx].queued = false;
         self.transcript[idx].rendered = None;
         self.touch_transcript();
-        let after = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
+        let after = render_entry_lines_at(&self.transcript[idx], self.size.cols, idx).len() as i64;
         self.adjust_scroll_for_line_delta(after - before);
         true
     }
@@ -1353,7 +1452,7 @@ impl TuiViewport {
         self.popup_selected = None;
     }
 
-    fn status_lines(&self) -> Vec<String> {
+    pub fn status_lines(&self) -> Vec<String> {
         let mode_badge = match self.approval_mode {
             ApprovalMode::AutoApprove
             | ApprovalMode::SmartSandbox
@@ -1401,21 +1500,32 @@ impl TuiViewport {
             }
         }
 
-        if self.has_unseen_below(lines.len()) {
-            // Append onto the last status line when it fits so the row
-            // count (and thus `available_transcript_rows`) stays stable
-            // while scrolled; only very narrow terminals get a new row.
-            let cols = self.size.cols as usize;
-            let marker_width = str_display_width("↓ new");
-            let last_idx = lines.len() - 1;
-            let last_width = str_display_width(&strip_ansi_codes(&lines[last_idx]));
-            if last_width + 1 + marker_width <= cols {
-                lines[last_idx].push_str(" \x1b[33m↓ new\x1b[0m");
-            } else {
-                lines.push("\x1b[33m↓ new\x1b[0m".to_string());
-            }
-        }
         lines
+    }
+
+    /// Render the separator line with an optional centered scroll-to-bottom
+    /// button. The tooltip is NOT rendered on this line; it is overlaid on
+    /// the row above when hovered.
+    fn render_separator_with_scroll_button(
+        &self,
+        show_button: bool,
+    ) -> (String, Option<(u16, u16)>) {
+        let cols = self.size.cols as usize;
+        if !show_button {
+            return (separator_line(cols), None);
+        }
+        let btn = if self.hover_scroll_bottom {
+            "\x1b[1;38;2;24;16;40;48;2;248;208;44m ▼ \x1b[0m"
+        } else {
+            "\x1b[1;38;2;248;208;44;48;2;73;37;123m ▼ \x1b[0m"
+        };
+        let col_start = cols.saturating_sub(3) / 2;
+        let col_end = (col_start + 3).min(cols);
+        let left = format!("\x1b[90m{}\x1b[0m", "─".repeat(col_start));
+        let right_space = cols.saturating_sub(col_end);
+        let right = format!("\x1b[90m{}\x1b[0m", "─".repeat(right_space));
+        let line = format!("{}{}{}", left, btn, right);
+        (line, Some((col_start as u16, col_end as u16)))
     }
 
     /// Whether lines exist below the visible window while scrolled up.
@@ -1426,15 +1536,25 @@ impl TuiViewport {
             return false;
         }
         let available = (self.size.rows as usize)
-            .saturating_sub(3 + 2 + self.prompt_lines().len() + status_len + self.panel_height());
-        self.wrapped_transcript().len() > available
+            .saturating_sub(2 + self.prompt_lines().len() + status_len + self.panel_height());
+        self.banner_height() + self.wrapped_transcript().len() > available
     }
 
     fn prompt_lines(&self) -> Vec<String> {
-        wrap_chars(
-            &format!("{}{}", self.prompt_label, self.input_buffer),
-            self.size.cols as usize,
-        )
+        let cols = (self.size.cols as usize).max(1);
+        let indent = " ".repeat(str_display_width(&self.prompt_label));
+        let mut lines = Vec::new();
+        for (i, segment) in self.input_buffer.split('\n').enumerate() {
+            if i == 0 {
+                lines.extend(wrap_chars(
+                    &format!("{}{}", self.prompt_label, segment),
+                    cols,
+                ));
+            } else {
+                lines.extend(wrap_chars(&format!("{}{}", indent, segment), cols));
+            }
+        }
+        lines
     }
 
     /// Which selection panel is currently active, if any.
@@ -1502,10 +1622,16 @@ impl TuiViewport {
         2 + count + 1
     }
 
+    /// Height of the banner for this viewport's terminal size.
+    pub fn banner_height(&self) -> usize {
+        banner_height(self.size)
+    }
+
     fn available_transcript_rows(&self) -> usize {
-        // 3 banner rows + 2 zone separators (history|input, input|status).
+        // 2 zone separators (history|input, input|status). Banner scrolls
+        // with the transcript, so it's not subtracted from available rows.
         (self.size.rows as usize).saturating_sub(
-            3 + 2 + self.prompt_lines().len() + self.status_lines().len() + self.panel_height(),
+            2 + self.prompt_lines().len() + self.status_lines().len() + self.panel_height(),
         )
     }
 
@@ -1519,7 +1645,8 @@ impl TuiViewport {
         let lines: Vec<String> = self
             .transcript
             .iter()
-            .flat_map(|entry| render_entry_lines(entry, cols))
+            .enumerate()
+            .flat_map(|(idx, entry)| render_entry_lines_at(entry, cols, idx))
             .collect();
         *self.wrapped_cache.borrow_mut() = Some((cols, self.transcript_version, lines.clone()));
         lines
@@ -1538,19 +1665,15 @@ impl TuiViewport {
 
     /// Map a screen (row, col) to content coordinates (wrapped line,
     /// body display col) when inside the transcript viewport. The banner
-    /// occupies rows 0..3.
+    /// is part of the content stream and scrolls with the transcript.
     fn content_pos(&self, row: u16, col: u16) -> Option<(usize, u16)> {
-        const BANNER_ROWS: usize = 3;
-        let row = row as usize;
-        if row < BANNER_ROWS {
+        let banner_rows = self.banner_height();
+        let (start, end) = self.visible_range(banner_rows + self.wrapped_transcript().len());
+        let c_idx = start + row as usize;
+        if c_idx >= end || c_idx < banner_rows {
             return None;
         }
-        let (start, end) = self.visible_range(self.wrapped_transcript().len());
-        let idx = start + (row - BANNER_ROWS);
-        if idx >= end {
-            return None;
-        }
-        Some((idx, col.saturating_sub(2)))
+        Some((c_idx - banner_rows, col.saturating_sub(2)))
     }
 
     /// Plain-text content of the current selection (gutter excluded,
@@ -1588,8 +1711,7 @@ impl TuiViewport {
     }
 
     pub fn max_scroll_offset(&self) -> usize {
-        self.wrapped_transcript()
-            .len()
+        (self.banner_height() + self.wrapped_transcript().len())
             .saturating_sub(self.available_transcript_rows())
     }
 
@@ -1617,7 +1739,26 @@ impl TuiViewport {
                 self.scroll_down(3);
                 true
             }
+            MouseEventKind::Moved => {
+                let hovered = self.scroll_bottom_button_rect().is_some_and(|(r, c0, c1)| {
+                    event.row == r && event.column >= c0 && event.column < c1
+                });
+                if hovered != self.hover_scroll_bottom {
+                    self.hover_scroll_bottom = hovered;
+                    true
+                } else {
+                    false
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
+                // Check scroll-to-bottom button first
+                if self.scroll_bottom_button_rect().is_some_and(|(r, c0, c1)| {
+                    event.row == r && event.column >= c0 && event.column < c1
+                }) {
+                    self.scroll_to_bottom();
+                    self.selection = None;
+                    return true;
+                }
                 match self.content_pos(event.row, event.column) {
                     Some((line, col)) => {
                         self.selection = Some(SelectionRange {
@@ -1658,6 +1799,34 @@ impl TuiViewport {
 
     pub fn scroll_down(&mut self, lines: usize) {
         self.scroll_offset = self.scroll_offset.saturating_sub(lines);
+        if self.scroll_offset == 0 {
+            self.hover_scroll_bottom = false;
+        }
+    }
+
+    /// Scroll to the bottom of the transcript.
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_offset = 0;
+        self.hover_scroll_bottom = false;
+    }
+
+    /// Compute the screen rect of the scroll-to-bottom button for hit-testing.
+    /// Returns None if the button is not currently visible.
+    pub fn scroll_bottom_button_rect(&self) -> Option<(u16, u16, u16)> {
+        if self.scroll_offset == 0 {
+            return None;
+        }
+        let status_lines = self.status_lines();
+        if !self.has_unseen_below(status_lines.len()) {
+            return None;
+        }
+        let (start, end) =
+            self.visible_range(self.banner_height() + self.wrapped_transcript().len());
+        let sep1_row = (end - start) as u16;
+        let cols = self.size.cols as usize;
+        let col_start = (cols.saturating_sub(3) / 2) as u16;
+        let col_end = ((col_start as usize + 3).min(cols)) as u16;
+        Some((sep1_row, col_start, col_end))
     }
 
     /// Enter command palette mode with the given prefix.
@@ -1785,6 +1954,7 @@ impl TuiViewport {
     /// Compute the wrapped (row, col) position of the cursor within the prompt line.
     pub fn cursor_row_col(&self) -> (u16, u16) {
         let width = (self.size.cols as usize).max(1);
+        let indent_width = str_display_width(&self.prompt_label).min(width.saturating_sub(1));
         let mut row = 0usize;
         let mut col = 0usize;
         for ch in self
@@ -1792,6 +1962,11 @@ impl TuiViewport {
             .chars()
             .chain(self.input_buffer.chars().take(self.cursor_chars))
         {
+            if ch == '\n' {
+                row += 1;
+                col = indent_width;
+                continue;
+            }
             let w = char_display_width(ch);
             if col > 0 && col + w > width {
                 row += 1;
@@ -1813,14 +1988,27 @@ impl TuiViewport {
     /// so only the first separator is counted here.
     pub fn terminal_cursor_position(&self) -> (u16, u16) {
         let available = self.available_transcript_rows();
-        let total = self.wrapped_transcript().len();
-        let visible_transcript_count = total.min(available);
-        let base_row = 3 + 1 + visible_transcript_count;
+        let total = self.banner_height() + self.wrapped_transcript().len();
+        let visible_count = total.min(available);
+        let base_row = visible_count + 1;
         let (prompt_row, prompt_col) = self.cursor_row_col();
         let row =
             (base_row + prompt_row as usize).min(self.size.rows.saturating_sub(1) as usize) as u16;
         let col = prompt_col.min(self.size.cols.saturating_sub(1));
         (row, col)
+    }
+
+    /// Handle a bracketed-paste event: insert the pasted text as a single
+    /// prompt (multi-line pastes become multi-line input, not multiple prompts).
+    pub fn handle_paste(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.sync_to_editor();
+        self.editor.insert_str(&normalized);
+        self.sync_from_editor();
+        self.selection = None;
+        self.exit_command_palette();
+        self.clear_popup();
+        self.clear_completions();
     }
 
     /// Handle a key event, delegating to the line editor and managing popup/scroll state.
@@ -1921,6 +2109,18 @@ impl TuiViewport {
             }
             KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.scroll_down(1);
+                return EditorAction::Redraw;
+            }
+            KeyCode::End
+                if key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
+                ) || (self.scroll_offset > 0 && self.editor.buffer().is_empty()) =>
+            {
+                self.scroll_to_bottom();
+                return EditorAction::Redraw;
+            }
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll_to_bottom();
                 return EditorAction::Redraw;
             }
             _ => {}
@@ -2155,39 +2355,80 @@ impl TuiViewport {
     pub fn render_frame(&self) -> String {
         let mut out = String::new();
 
-        out.push_str(&render_banner(&self.title, self.size.cols));
-        out.push('\n');
+        let banner_str = render_banner_frame(&self.title, self.size, self.banner_anim_frame);
+        let banner_lines: Vec<&str> = banner_str.lines().collect();
+        let banner_rows = banner_lines.len();
 
         let wrapped_transcript = self.wrapped_transcript();
-        let (start, end) = self.visible_range(wrapped_transcript.len());
-        let visible = &wrapped_transcript[start..end];
+        let (start, end) = self.visible_range(banner_rows + wrapped_transcript.len());
         let selection = self.selection.map(|s| s.normalized());
-        for (i, line) in visible.iter().enumerate() {
-            let idx = start + i;
-            let rendered = match selection {
-                Some((sl, sc, el, ec)) if idx >= sl && idx <= el && !(sl == el && sc == ec) => {
-                    let from = if idx == sl { sc as usize + 2 } else { 2 };
-                    let to = if idx == el {
-                        ec as usize + 2
-                    } else {
-                        usize::MAX
-                    };
-                    highlight_segment(line, from, to)
+
+        // Collect visible content lines first so we can overlay the tooltip
+        // on the row above the scroll button.
+        let mut visible_lines: Vec<String> = Vec::new();
+        for c_idx in start..end {
+            if let Some(banner_line) = banner_lines.get(c_idx) {
+                visible_lines.push(banner_line.to_string());
+            } else {
+                let idx = c_idx - banner_rows;
+                let line = &wrapped_transcript[idx];
+                let rendered = match selection {
+                    Some((sl, sc, el, ec)) if idx >= sl && idx <= el && !(sl == el && sc == ec) => {
+                        let from = if idx == sl { sc as usize + 2 } else { 2 };
+                        let to = if idx == el {
+                            ec as usize + 2
+                        } else {
+                            usize::MAX
+                        };
+                        highlight_segment(line, from, to)
+                    }
+                    _ => line.clone(),
+                };
+                // Safety: never leak an open SGR (bold/underline/bg) onto the
+                // separator line below, even for lines sliced mid-span.
+                if rendered.contains('\x1b') {
+                    visible_lines.push(format!("{}\x1b[0m", rendered));
+                } else {
+                    visible_lines.push(rendered);
                 }
-                _ => line.clone(),
-            };
-            out.push_str(&rendered);
-            // Safety: never leak an open SGR (bold/underline/bg) onto the
-            // separator line below, even for lines sliced mid-span.
-            if rendered.contains('\x1b') {
-                out.push_str("\x1b[0m");
             }
+        }
+
+        // Compute scroll button state before rendering separators.
+        let status_lines = self.status_lines();
+        let show_scroll_btn = self.has_unseen_below(status_lines.len());
+
+        // Overlay tooltip on the row above the scroll button when hovered.
+        if show_scroll_btn && self.hover_scroll_bottom {
+            if let Some(last_row) = visible_lines.last_mut() {
+                let cols = self.size.cols as usize;
+                let tip = " scroll to bottom (Ctrl+End) ";
+                let tip_str = if str_display_width(tip) > cols {
+                    truncate_to_width(tip, cols)
+                } else {
+                    tip.to_string()
+                };
+                let tip_w = str_display_width(&tip_str);
+                let tip_start = cols.saturating_sub(tip_w) / 2;
+                let tip_end = (tip_start + tip_w).min(cols);
+                let badge = format!("\x1b[38;2;226;232;240;48;2;45;36;72m{}\x1b[0m", tip_str);
+                *last_row = overlay_ansi_badge(last_row, &badge, tip_start, tip_end);
+            }
+        }
+
+        // Emit visible content lines.
+        for line in &visible_lines {
+            out.push_str(line);
             out.push('\n');
         }
 
-        // Separator: history above, command input below.
-        out.push_str(&separator_line(self.size.cols as usize));
+        // Separator 1: history above, command input below (scroll button here).
+        let (sep1, btn_cols) = self.render_separator_with_scroll_button(show_scroll_btn);
+        out.push_str(&sep1);
         out.push('\n');
+
+        let sep1_row = visible_lines.len() as u16;
+        *self.scroll_bottom_button_rect.borrow_mut() = btn_cols.map(|(c0, c1)| (sep1_row, c0, c1));
 
         // Prompt input line, with the `>` marker in theme yellow.
         let prompt_lines = self.prompt_lines();
@@ -2207,12 +2448,12 @@ impl TuiViewport {
             out.push_str(line);
         }
 
-        // Separator: command input above, status strip below.
+        // Separator 2: command input above, status strip below (plain).
         out.push('\n');
         out.push_str(&separator_line(self.size.cols as usize));
         out.push('\n');
 
-        for (i, line) in self.status_lines().iter().enumerate() {
+        for (i, line) in status_lines.iter().enumerate() {
             if i > 0 {
                 out.push('\n');
             }
@@ -2717,6 +2958,7 @@ pub fn run_tui_loop(
     let _enhancement_guard = KeyboardEnhancementGuard::enter();
     viewport.kitty_keyboard = _enhancement_guard.is_pushed();
     let _mouse_guard = MouseCaptureGuard::enter();
+    let _paste_guard = BracketedPasteGuard::enter();
     viewport.sync_to_editor();
     let mut state = UiLoopState::new();
     draw_viewport(viewport);
@@ -2741,13 +2983,23 @@ pub fn run_tui_loop(
             draw_viewport(viewport);
         }
 
-        if event::poll(Duration::from_millis(50))? {
+        let animating = viewport.banner_anim_frame < crate::tui_banner::FINAL_BANNER_FRAME;
+        let poll_dur = if animating {
+            crate::tui_banner::BANNER_FRAME_DURATION
+        } else {
+            Duration::from_millis(50)
+        };
+
+        if event::poll(poll_dur)? {
             match event::read()? {
                 Event::Resize(cols, rows) => {
                     viewport.on_resize(cols, rows);
                     draw_viewport(viewport);
                 }
                 Event::Key(key) => {
+                    if animating {
+                        viewport.banner_anim_frame = crate::tui_banner::FINAL_BANNER_FRAME;
+                    }
                     let action = viewport.handle_key_event(key);
                     let exit = state.handle_action(viewport, action, &cmd_tx);
                     draw_viewport(viewport);
@@ -2765,10 +3017,22 @@ pub fn run_tui_loop(
                         let _ = io::stdout().flush();
                     }
                 }
+                Event::Paste(text) => {
+                    if animating {
+                        viewport.banner_anim_frame = crate::tui_banner::FINAL_BANNER_FRAME;
+                    }
+                    viewport.handle_paste(&text);
+                    draw_viewport(viewport);
+                }
                 _ => {}
             }
-        } else if viewport.busy {
-            viewport.tick_activity();
+        } else if animating || viewport.busy {
+            if animating {
+                viewport.banner_anim_frame += 1;
+            }
+            if viewport.busy {
+                viewport.tick_activity();
+            }
             draw_viewport(viewport);
         }
     }
@@ -2850,6 +3114,7 @@ impl Default for LiveActivityState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyEventState, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
     fn strip_ansi(s: &str) -> String {
         let mut result = String::new();
@@ -2953,12 +3218,18 @@ mod tests {
     #[test]
     fn test_render_banner_adapts_to_widths() {
         for width in [24, 40, 80, 120] {
+            let size = TerminalSize {
+                cols: width,
+                rows: 24,
+            };
             let banner = render_banner("Test Title", width);
             let lines: Vec<&str> = banner.lines().collect();
+            let expected_height = banner_height(size);
             assert_eq!(
                 lines.len(),
-                3,
-                "banner should have 3 lines at width {}",
+                expected_height,
+                "banner should have {} lines at width {}",
+                expected_height,
                 width
             );
 
@@ -3100,16 +3371,16 @@ mod tests {
     #[test]
     fn test_banner_uses_logo_theme() {
         // Default theme follows the HyperCode logo: purple + yellow.
+        // The animated banner uses 256-color RGB codes.
         let banner = render_banner("HyperCode", 80);
         assert!(
-            banner.contains("\x1b[1;35m"),
-            "banner must be purple (logo theme): {:?}",
-            banner
+            banner.contains("\x1b[38;2;107;54;176m"),
+            "banner must use purple border (logo theme)"
         );
+        // Yellow (248;208;44) appears in various combinations (fg, bg, with reset)
         assert!(
-            !banner.contains("\x1b[1;36m"),
-            "banner must not stay cyan: {:?}",
-            banner
+            banner.contains("248;208;44"),
+            "banner must use yellow accents (logo theme)"
         );
     }
 
@@ -3277,13 +3548,17 @@ mod tests {
         }
         vp.enter_command_palette("");
 
-        let used = 3
-            + 2 // zone separators (history|input, input|status)
+        let used = 2 // zone separators (history|input, input|status); banner scrolls with content
             + vp.available_transcript_rows()
             + vp.status_lines().len()
             + vp.prompt_lines().len()
             + vp.panel_height();
         assert!(used <= 24, "layout exceeds terminal rows: {}", used);
+        assert!(
+            vp.render_frame().lines().count() <= 24,
+            "rendered frame exceeds terminal rows: {}",
+            vp.render_frame().lines().count()
+        );
 
         // Panel height stays bounded regardless of match count.
         assert!(
@@ -3311,6 +3586,71 @@ mod tests {
             .expect("panel bottom");
         assert_eq!(lines[top + 1..bottom].len(), PICKER_MAX_VISIBLE);
         assert!(lines[top].contains(&counter));
+    }
+
+    #[test]
+    fn test_shift_enter_and_bracketed_paste_keep_single_multiline_input() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+
+        // Type "hello"
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        assert_eq!(vp.input_buffer, "hello");
+
+        // Shift+Enter inserts newline, does not submit
+        let shift_enter = KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: KeyModifiers::SHIFT,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        let action = vp.handle_key_event(shift_enter);
+        assert_eq!(action, EditorAction::Redraw);
+        assert_eq!(vp.input_buffer, "hello\n");
+
+        // Type "world" on second line
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(vp.input_buffer, "hello\nworld");
+
+        // prompt_lines() should have 2 lines
+        let lines = vp.prompt_lines();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("hello"));
+        assert!(lines[1].contains("world"));
+
+        // Cursor should be on row 1 (second line) after "world"
+        let (row, col) = vp.cursor_row_col();
+        assert_eq!(row, 1);
+        assert_eq!(col, 7); // indent (2) + "world" (5)
+
+        // Bracketed paste with mixed line endings normalizes to \n
+        vp.input_buffer = String::new();
+        vp.cursor_chars = 0;
+        vp.handle_paste("a\r\nb\rc");
+        assert_eq!(vp.input_buffer, "a\nb\nc");
+
+        // prompt_lines() should have 3 lines
+        let lines = vp.prompt_lines();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("a"));
+        assert!(lines[1].contains("b"));
+        assert!(lines[2].contains("c"));
+
+        // Plain Enter submits the entire multi-line text as one prompt
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match action {
+            EditorAction::Submit(text) => {
+                assert_eq!(text, "a\nb\nc");
+            }
+            other => panic!("expected Submit, got {:?}", other),
+        }
     }
 
     #[test]
@@ -3572,8 +3912,8 @@ mod tests {
 
         let status = vp.status_lines().join("\n");
         assert!(
-            status.contains("↓ new"),
-            "scrolled busy status must show ↓ new: {status:?}"
+            vp.render_frame().contains(" ▼ "),
+            "scrolled busy frame must show scroll-to-bottom button"
         );
         assert!(
             status.contains("queued: 2"),
@@ -3634,10 +3974,15 @@ mod tests {
         let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
         vp.push_entry(TranscriptKind::System, "hello world");
         vp.push_entry(TranscriptKind::System, "second line here");
-        // Transcript starts at row 3 (banner); col 2 = first content col.
-        assert!(vp.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 2, 3)));
-        assert!(vp.handle_mouse_event(mouse_at(MouseEventKind::Drag(MouseButton::Left), 8, 4)));
-        assert!(vp.handle_mouse_event(mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 4)));
+        // Transcript starts right below the banner; col 2 = first content col.
+        let r0 = vp.banner_height() as u16;
+        assert!(vp.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 2, r0)));
+        assert!(vp.handle_mouse_event(mouse_at(
+            MouseEventKind::Drag(MouseButton::Left),
+            8,
+            r0 + 1
+        )));
+        assert!(vp.handle_mouse_event(mouse_at(MouseEventKind::Up(MouseButton::Left), 8, r0 + 1)));
         assert_eq!(
             vp.take_pending_copy().as_deref(),
             Some("hello world\nsecond"),
@@ -3655,8 +4000,9 @@ mod tests {
         use crossterm::event::MouseEventKind;
         let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
         vp.push_entry(TranscriptKind::System, "hello world");
-        vp.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 3));
-        vp.handle_mouse_event(mouse_at(MouseEventKind::Up(MouseButton::Left), 3, 3));
+        let r0 = vp.banner_height() as u16;
+        vp.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 3, r0));
+        vp.handle_mouse_event(mouse_at(MouseEventKind::Up(MouseButton::Left), 3, r0));
         assert_eq!(vp.take_pending_copy(), None);
     }
 
@@ -3666,8 +4012,9 @@ mod tests {
         use crossterm::event::MouseEventKind;
         let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
         vp.push_entry(TranscriptKind::System, "hello world");
-        vp.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 3));
-        vp.handle_mouse_event(mouse_at(MouseEventKind::Drag(MouseButton::Left), 6, 3));
+        let r0 = vp.banner_height() as u16;
+        vp.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 3, r0));
+        vp.handle_mouse_event(mouse_at(MouseEventKind::Drag(MouseButton::Left), 6, r0));
         let frame = vp.render_frame();
         assert!(
             frame.contains("\x1b[7m"),
@@ -4790,13 +5137,12 @@ mod tests {
         // absolute reading position (first visible line) is unchanged.
         assert_eq!(vp.scroll_offset, 10);
         assert_eq!(first_visible(&vp), before_first);
-        // Unseen-lines indicator surfaces in the status strip.
+        // Unseen-lines indicator surfaces as the scroll-to-bottom button.
         assert!(
-            vp.status_lines().iter().any(|l| l.contains("↓ new")),
-            "missing ↓ new indicator: {:?}",
-            vp.status_lines()
+            vp.render_frame().contains(" ▼ "),
+            "missing scroll-to-bottom button: {:?}",
+            vp.render_frame()
         );
-        assert!(vp.render_frame().contains("↓ new"));
     }
 
     #[test]
@@ -5001,5 +5347,259 @@ mod tests {
         // Verify command sent
         let cmd = cmd_rx.try_recv().unwrap();
         assert!(matches!(cmd, UiCmd::PromoteQueuedToSteer));
+    }
+
+    #[test]
+    fn test_banner_scrolls_out_when_transcript_fills_viewport() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_transcript("hello");
+        // Short transcript: jellyfish banner is visible at the top.
+        let initial = vp.render_frame();
+        assert!(
+            initial.contains('╭'),
+            "banner top border should be visible initially"
+        );
+        assert!(initial.contains("hello"));
+
+        // Push enough lines to exceed terminal height: banner scrolls off top.
+        for i in 0..40 {
+            vp.push_transcript(format!("response line {}", i));
+        }
+        let filled = vp.render_frame();
+        assert!(
+            !filled.contains('╭'),
+            "banner should scroll off top when conversation fills viewport"
+        );
+        assert!(filled.contains("response line 39"));
+
+        // Scrolling all the way up brings the banner back into view.
+        vp.scroll_up(vp.max_scroll_offset());
+        let scrolled_top = vp.render_frame();
+        assert!(
+            scrolled_top.contains('╭'),
+            "scrolling up to top should reveal the banner again"
+        );
+    }
+
+    #[test]
+    fn test_ctrl_end_scrolls_to_bottom() {
+        let mut vp = TuiViewport::new("test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_transcript("hello");
+        vp.push_transcript("world");
+        for i in 0..40 {
+            vp.push_transcript(format!("line {}", i));
+        }
+        vp.scroll_up(10);
+        assert!(vp.scroll_offset > 0);
+
+        // Ctrl+End scrolls to bottom
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
+        assert_eq!(action, EditorAction::Redraw);
+        assert_eq!(vp.scroll_offset, 0);
+
+        // Shift+End scrolls to bottom
+        vp.scroll_up(10);
+        assert!(vp.scroll_offset > 0);
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::SHIFT));
+        assert_eq!(action, EditorAction::Redraw);
+        assert_eq!(vp.scroll_offset, 0);
+
+        // Alt+End scrolls to bottom
+        vp.scroll_up(10);
+        assert!(vp.scroll_offset > 0);
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::ALT));
+        assert_eq!(action, EditorAction::Redraw);
+        assert_eq!(vp.scroll_offset, 0);
+
+        // Ctrl+Down scrolls to bottom
+        vp.scroll_up(10);
+        assert!(vp.scroll_offset > 0);
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+        assert_eq!(action, EditorAction::Redraw);
+        assert_eq!(vp.scroll_offset, 0);
+
+        // Plain End with empty input buffer and scrolled up scrolls to bottom
+        vp.scroll_up(10);
+        assert!(vp.scroll_offset > 0);
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(action, EditorAction::Redraw);
+        assert_eq!(vp.scroll_offset, 0);
+
+        // Plain End with NON-EMPTY input buffer should NOT scroll to bottom
+        vp.scroll_up(5);
+        assert!(vp.scroll_offset > 0);
+        vp.editor.insert_str("some text");
+        vp.sync_from_editor();
+        let action2 = vp.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(action2, EditorAction::Redraw);
+        assert!(vp.scroll_offset > 0);
+    }
+
+    #[test]
+    fn test_scroll_bottom_button_hover_tooltip_and_click() {
+        let mut vp = TuiViewport::new(
+            "test",
+            TerminalSize {
+                cols: 120,
+                rows: 24,
+            },
+        );
+        vp.push_transcript("hello");
+        vp.push_transcript("world");
+        for i in 0..40 {
+            vp.push_transcript(format!("line {}", i));
+        }
+        vp.scroll_up(10);
+
+        let (r, c0, c1) = vp.scroll_bottom_button_rect().unwrap();
+
+        // Button should be centered (around cols/2)
+        let cols = 120;
+        let expected_start = (cols - 3) / 2;
+        assert_eq!(c0, expected_start as u16, "button should be centered");
+        assert_eq!(c1, (expected_start + 3) as u16, "button width should be 3");
+
+        // Button should be on Separator 1 (above the prompt), not Separator 2
+        let (start, end) = vp.visible_range(vp.banner_height() + vp.wrapped_transcript().len());
+        let sep1_row = (end - start) as u16;
+        assert_eq!(
+            r, sep1_row,
+            "button should be on Separator 1 (above prompt)"
+        );
+
+        // Render should show the button without "new" text
+        let rendered = vp.render_frame();
+        assert!(rendered.contains(" ▼ "), "button should render ▼");
+        assert!(
+            !rendered.contains("↓ new"),
+            "button should not contain 'new' text"
+        );
+
+        // Hover over button
+        let moved = vp.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Moved,
+            row: r,
+            column: c0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(moved);
+        assert!(vp.hover_scroll_bottom);
+
+        // Render should show tooltip on hover, on the row ABOVE the button
+        let rendered_hover = vp.render_frame();
+        let frame_lines: Vec<&str> = rendered_hover.lines().collect();
+        assert!(r > 0, "button row must be > 0 for tooltip to appear above");
+        let row_above = frame_lines[(r - 1) as usize];
+        assert!(
+            row_above.contains("scroll to bottom (Ctrl+End)"),
+            "tooltip should appear on the row above the button when hovered"
+        );
+        // Separator 1 line should still contain the button and dashes, not the tooltip
+        let sep1_line = frame_lines[r as usize];
+        assert!(
+            sep1_line.contains(" ▼ "),
+            "Separator 1 should still contain the button when hovered"
+        );
+        assert!(
+            sep1_line.contains("─"),
+            "Separator 1 should still contain dashes when hovered"
+        );
+        assert!(
+            !sep1_line.contains("scroll to bottom"),
+            "tooltip should NOT replace the separator line itself"
+        );
+
+        // Move away
+        let moved_away = vp.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Moved,
+            row: r,
+            column: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(moved_away);
+        assert!(!vp.hover_scroll_bottom);
+
+        // Move back and click
+        vp.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Moved,
+            row: r,
+            column: c0,
+            modifiers: KeyModifiers::NONE,
+        });
+        let clicked = vp.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            row: r,
+            column: c0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(clicked);
+        assert_eq!(vp.scroll_offset, 0);
+        assert!(!vp.hover_scroll_bottom);
+    }
+
+    #[test]
+    fn test_user_turn_separator_between_sections() {
+        let size = TerminalSize { cols: 80, rows: 24 };
+        let mut vp = TuiViewport::new("test".to_string(), size);
+        vp.append_entry(TranscriptEntry::new(
+            TranscriptKind::User,
+            "first prompt".to_string(),
+        ));
+        vp.append_entry(TranscriptEntry::new(
+            TranscriptKind::Assistant,
+            "first answer".to_string(),
+        ));
+        vp.append_entry(TranscriptEntry::new(
+            TranscriptKind::User,
+            "second prompt".to_string(),
+        ));
+        vp.append_entry(TranscriptEntry::new(
+            TranscriptKind::Assistant,
+            "second answer".to_string(),
+        ));
+        vp.append_entry(TranscriptEntry::new(
+            TranscriptKind::Steer,
+            "steer input".to_string(),
+        ));
+
+        let wrapped = vp.wrapped_transcript();
+
+        // First user message should NOT have a separator before it
+        // (the jellyfish banner already provides a bottom border)
+        assert!(
+            !wrapped[0].contains("─"),
+            "first user message should not have separator before it"
+        );
+
+        // Find the second user message and verify separator is before it
+        let second_user_idx = wrapped
+            .iter()
+            .position(|line| line.contains("second prompt"));
+        assert!(
+            second_user_idx.is_some(),
+            "second user message should be in wrapped transcript"
+        );
+        let second_user_idx = second_user_idx.unwrap();
+        assert!(
+            second_user_idx > 0,
+            "second user message should not be at index 0"
+        );
+        assert!(
+            wrapped[second_user_idx - 1].contains("─"),
+            "separator line should appear before second user message"
+        );
+
+        // Find the steer entry and verify separator is before it
+        let steer_idx = wrapped.iter().position(|line| line.contains("steer input"));
+        assert!(
+            steer_idx.is_some(),
+            "steer entry should be in wrapped transcript"
+        );
+        let steer_idx = steer_idx.unwrap();
+        assert!(steer_idx > 0, "steer entry should not be at index 0");
+        assert!(
+            wrapped[steer_idx - 1].contains("─"),
+            "separator line should appear before steer entry"
+        );
     }
 }
