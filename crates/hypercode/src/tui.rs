@@ -836,6 +836,14 @@ fn render_assistant_streaming_lines(source: &str, cols: u16) -> Vec<String> {
 
 /// Render one entry to display lines at `cols` (gutter + wrapped/clipped
 /// body). Uses the cols-keyed cache when present and current.
+fn render_entry_lines_at(entry: &TranscriptEntry, cols: u16, idx: usize) -> Vec<String> {
+    let mut lines = render_entry_lines(entry, cols);
+    if matches!(entry.kind, TranscriptKind::User) && idx > 0 {
+        lines.insert(0, separator_line(cols as usize));
+    }
+    lines
+}
+
 fn render_entry_lines(entry: &TranscriptEntry, cols: u16) -> Vec<String> {
     let body_width = entry_body_width(cols);
     match entry.kind {
@@ -1049,6 +1057,10 @@ pub struct TuiViewport {
     /// in the busy status segment). Mirrored from `UiLoopState`, which
     /// owns the queue transitions.
     pub queued_count: usize,
+    /// Whether the scroll-to-bottom button is currently hovered.
+    pub hover_scroll_bottom: bool,
+    /// Screen rect of the scroll-to-bottom button: (row, col_start, col_end_exclusive).
+    scroll_bottom_button_rect: std::cell::RefCell<Option<(u16, u16, u16)>>,
     /// Pending interactive approval request, if any; while set, approval
     /// keys take precedence over the draft editor (spec §5).
     pub pending_approval: Option<PendingApproval>,
@@ -1098,6 +1110,8 @@ impl TuiViewport {
             busy_activity: None,
             busy: false,
             queued_count: 0,
+            hover_scroll_bottom: false,
+            scroll_bottom_button_rect: std::cell::RefCell::new(None),
             pending_approval: None,
             selection: None,
             pending_copy: None,
@@ -1186,10 +1200,10 @@ impl TuiViewport {
     /// Append an entry, preserving absolute scroll position when the
     /// user has scrolled up (spec §9). Returns the new entry's index.
     fn append_entry(&mut self, entry: TranscriptEntry) -> usize {
-        let added = render_entry_lines(&entry, self.size.cols).len() as i64;
+        let idx = self.transcript.len();
+        let added = render_entry_lines_at(&entry, self.size.cols, idx).len() as i64;
         self.transcript.push(entry);
         self.touch_transcript();
-        let idx = self.transcript.len() - 1;
         self.adjust_scroll_for_line_delta(added);
         idx
     }
@@ -1228,10 +1242,10 @@ impl TuiViewport {
         let Some(entry) = self.transcript.get(idx) else {
             return;
         };
-        let before = render_entry_lines(entry, self.size.cols).len() as i64;
+        let before = render_entry_lines_at(entry, self.size.cols, idx).len() as i64;
         self.transcript[idx].queued = false;
         self.touch_transcript();
-        let after = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
+        let after = render_entry_lines_at(&self.transcript[idx], self.size.cols, idx).len() as i64;
         self.adjust_scroll_for_line_delta(after - before);
     }
 
@@ -1245,12 +1259,12 @@ impl TuiViewport {
         let Some(idx) = idx else {
             return false;
         };
-        let before = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
+        let before = render_entry_lines_at(&self.transcript[idx], self.size.cols, idx).len() as i64;
         self.transcript[idx].kind = TranscriptKind::Steer;
         self.transcript[idx].queued = false;
         self.transcript[idx].rendered = None;
         self.touch_transcript();
-        let after = render_entry_lines(&self.transcript[idx], self.size.cols).len() as i64;
+        let after = render_entry_lines_at(&self.transcript[idx], self.size.cols, idx).len() as i64;
         self.adjust_scroll_for_line_delta(after - before);
         true
     }
@@ -1354,7 +1368,7 @@ impl TuiViewport {
         self.popup_selected = None;
     }
 
-    fn status_lines(&self) -> Vec<String> {
+    fn status_lines_with_button(&self) -> (Vec<String>, Option<(usize, u16, u16)>) {
         let mode_badge = match self.approval_mode {
             ApprovalMode::AutoApprove
             | ApprovalMode::SmartSandbox
@@ -1402,21 +1416,48 @@ impl TuiViewport {
             }
         }
 
+        let mut btn_loc = None;
         if self.has_unseen_below(lines.len()) {
-            // Append onto the last status line when it fits so the row
-            // count (and thus `available_transcript_rows`) stays stable
-            // while scrolled; only very narrow terminals get a new row.
             let cols = self.size.cols as usize;
-            let marker_width = str_display_width("↓ new");
+            let btn = if self.hover_scroll_bottom {
+                "\x1b[1;38;2;24;16;40;48;2;248;208;44m ↓ new \x1b[0m".to_string()
+            } else {
+                "\x1b[1;38;2;248;208;44;48;2;73;37;123m ↓ new \x1b[0m".to_string()
+            };
+            let btn_width = str_display_width(" ↓ new ");
             let last_idx = lines.len() - 1;
             let last_width = str_display_width(&strip_ansi_codes(&lines[last_idx]));
-            if last_width + 1 + marker_width <= cols {
-                lines[last_idx].push_str(" \x1b[33m↓ new\x1b[0m");
+            if last_width + 1 + btn_width <= cols {
+                let col_start = (last_width + 1) as u16;
+                let col_end = col_start + btn_width as u16;
+                lines[last_idx].push(' ');
+                lines[last_idx].push_str(&btn);
+                if self.hover_scroll_bottom {
+                    let tip = "scroll to bottom (Ctrl+End)";
+                    if (col_end as usize) + 1 + str_display_width(tip) <= cols {
+                        lines[last_idx].push_str(" \x1b[90mscroll to bottom (Ctrl+End)\x1b[0m");
+                    }
+                }
+                btn_loc = Some((last_idx, col_start, col_end));
             } else {
-                lines.push("\x1b[33m↓ new\x1b[0m".to_string());
+                lines.push(btn.clone());
+                if self.hover_scroll_bottom {
+                    let tip = "scroll to bottom (Ctrl+End)";
+                    if btn_width + 1 + str_display_width(tip) <= cols {
+                        lines
+                            .last_mut()
+                            .unwrap()
+                            .push_str(" \x1b[90mscroll to bottom (Ctrl+End)\x1b[0m");
+                    }
+                }
+                btn_loc = Some((lines.len() - 1, 0, btn_width as u16));
             }
         }
-        lines
+        (lines, btn_loc)
+    }
+
+    pub fn status_lines(&self) -> Vec<String> {
+        self.status_lines_with_button().0
     }
 
     /// Whether lines exist below the visible window while scrolled up.
@@ -1526,7 +1567,8 @@ impl TuiViewport {
         let lines: Vec<String> = self
             .transcript
             .iter()
-            .flat_map(|entry| render_entry_lines(entry, cols))
+            .enumerate()
+            .flat_map(|(idx, entry)| render_entry_lines_at(entry, cols, idx))
             .collect();
         *self.wrapped_cache.borrow_mut() = Some((cols, self.transcript_version, lines.clone()));
         lines
@@ -1619,7 +1661,26 @@ impl TuiViewport {
                 self.scroll_down(3);
                 true
             }
+            MouseEventKind::Moved => {
+                let hovered = self.scroll_bottom_button_rect().is_some_and(|(r, c0, c1)| {
+                    event.row == r && event.column >= c0 && event.column < c1
+                });
+                if hovered != self.hover_scroll_bottom {
+                    self.hover_scroll_bottom = hovered;
+                    true
+                } else {
+                    false
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
+                // Check scroll-to-bottom button first
+                if self.scroll_bottom_button_rect().is_some_and(|(r, c0, c1)| {
+                    event.row == r && event.column >= c0 && event.column < c1
+                }) {
+                    self.scroll_to_bottom();
+                    self.selection = None;
+                    return true;
+                }
                 match self.content_pos(event.row, event.column) {
                     Some((line, col)) => {
                         self.selection = Some(SelectionRange {
@@ -1660,6 +1721,31 @@ impl TuiViewport {
 
     pub fn scroll_down(&mut self, lines: usize) {
         self.scroll_offset = self.scroll_offset.saturating_sub(lines);
+        if self.scroll_offset == 0 {
+            self.hover_scroll_bottom = false;
+        }
+    }
+
+    /// Scroll to the bottom of the transcript.
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_offset = 0;
+        self.hover_scroll_bottom = false;
+    }
+
+    /// Compute the screen rect of the scroll-to-bottom button for hit-testing.
+    /// Returns None if the button is not currently visible.
+    pub fn scroll_bottom_button_rect(&self) -> Option<(u16, u16, u16)> {
+        if self.scroll_offset == 0 {
+            return None;
+        }
+        let (_, btn_loc) = self.status_lines_with_button();
+        btn_loc.map(|(idx, c0, c1)| {
+            let wrapped_transcript = self.wrapped_transcript();
+            let banner_rows = self.banner_height();
+            let (start, end) = self.visible_range(banner_rows + wrapped_transcript.len());
+            let status_start_row = (end - start) + 1 + self.prompt_lines().len() + 1;
+            ((status_start_row + idx) as u16, c0, c1)
+        })
     }
 
     /// Enter command palette mode with the given prefix.
@@ -1923,6 +2009,10 @@ impl TuiViewport {
             }
             KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.scroll_down(1);
+                return EditorAction::Redraw;
+            }
+            KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll_to_bottom();
                 return EditorAction::Redraw;
             }
             _ => {}
@@ -2219,7 +2309,34 @@ impl TuiViewport {
         out.push_str(&separator_line(self.size.cols as usize));
         out.push('\n');
 
-        for (i, line) in self.status_lines().iter().enumerate() {
+        let (status_lines, btn_loc) = self.status_lines_with_button();
+        let status_start_row = (end - start) + 1 + prompt_lines.len() + 1;
+        *self.scroll_bottom_button_rect.borrow_mut() =
+            btn_loc.map(|(idx, c0, c1)| ((status_start_row + idx) as u16, c0, c1));
+
+        // If hovering but the tooltip didn't fit inline, render it on the
+        // separator line above the status strip (right-aligned, trimmed).
+        if self.hover_scroll_bottom {
+            let has_inline_tooltip = status_lines
+                .iter()
+                .any(|l| l.contains("scroll to bottom (Ctrl+End)"));
+            if !has_inline_tooltip {
+                let tip = " \x1b[90mscroll to bottom (Ctrl+End)\x1b[0m";
+                let tip_width = str_display_width(" scroll to bottom (Ctrl+End)");
+                let cols = self.size.cols as usize;
+                if tip_width <= cols {
+                    let pad = cols - tip_width;
+                    let sep = separator_line(cols);
+                    let sep_plain = strip_ansi_codes(&sep);
+                    let mut line = sep_plain[..pad].to_string();
+                    line.push_str(tip);
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+            }
+        }
+
+        for (i, line) in status_lines.iter().enumerate() {
             if i > 0 {
                 out.push('\n');
             }
@@ -2872,6 +2989,7 @@ impl Default for LiveActivityState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
     fn strip_ansi(s: &str) -> String {
         let mut result = String::new();
@@ -5071,6 +5189,134 @@ mod tests {
         assert!(
             scrolled_top.contains('╭'),
             "scrolling up to top should reveal the banner again"
+        );
+    }
+
+    #[test]
+    fn test_ctrl_end_scrolls_to_bottom() {
+        let mut vp = TuiViewport::new("test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_transcript("hello");
+        vp.push_transcript("world");
+        for i in 0..40 {
+            vp.push_transcript(format!("line {}", i));
+        }
+        vp.scroll_up(10);
+        assert!(vp.scroll_offset > 0);
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
+        assert_eq!(action, EditorAction::Redraw);
+        assert_eq!(vp.scroll_offset, 0);
+
+        // Plain End should not scroll to bottom
+        vp.scroll_up(5);
+        assert!(vp.scroll_offset > 0);
+        let action2 = vp.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(action2, EditorAction::Redraw);
+        assert!(vp.scroll_offset > 0);
+    }
+
+    #[test]
+    fn test_scroll_bottom_button_hover_tooltip_and_click() {
+        let mut vp = TuiViewport::new(
+            "test",
+            TerminalSize {
+                cols: 120,
+                rows: 24,
+            },
+        );
+        vp.push_transcript("hello");
+        vp.push_transcript("world");
+        for i in 0..40 {
+            vp.push_transcript(format!("line {}", i));
+        }
+        vp.scroll_up(10);
+
+        let (r, c0, _c1) = vp.scroll_bottom_button_rect().unwrap();
+
+        // Hover over button
+        let moved = vp.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Moved,
+            row: r,
+            column: c0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(moved);
+        assert!(vp.hover_scroll_bottom);
+
+        // Render should show tooltip
+        let rendered = vp.render_frame();
+        assert!(rendered.contains("scroll to bottom (Ctrl+End)"));
+
+        // Move away
+        let moved_away = vp.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Moved,
+            row: r,
+            column: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(moved_away);
+        assert!(!vp.hover_scroll_bottom);
+
+        // Move back and click
+        vp.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Moved,
+            row: r,
+            column: c0,
+            modifiers: KeyModifiers::NONE,
+        });
+        let clicked = vp.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            row: r,
+            column: c0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(clicked);
+        assert_eq!(vp.scroll_offset, 0);
+        assert!(!vp.hover_scroll_bottom);
+    }
+
+    #[test]
+    fn test_user_turn_separator_between_sections() {
+        let size = TerminalSize { cols: 80, rows: 24 };
+        let mut vp = TuiViewport::new("test".to_string(), size);
+        vp.append_entry(TranscriptEntry::new(
+            TranscriptKind::User,
+            "first prompt".to_string(),
+        ));
+        vp.append_entry(TranscriptEntry::new(
+            TranscriptKind::Assistant,
+            "first answer".to_string(),
+        ));
+        vp.append_entry(TranscriptEntry::new(
+            TranscriptKind::User,
+            "second prompt".to_string(),
+        ));
+
+        let wrapped = vp.wrapped_transcript();
+
+        // First user message should NOT have a separator before it
+        // (the jellyfish banner already provides a bottom border)
+        assert!(
+            !wrapped[0].contains("─"),
+            "first user message should not have separator before it"
+        );
+
+        // Find the second user message and verify separator is before it
+        let second_user_idx = wrapped
+            .iter()
+            .position(|line| line.contains("second prompt"));
+        assert!(
+            second_user_idx.is_some(),
+            "second user message should be in wrapped transcript"
+        );
+        let second_user_idx = second_user_idx.unwrap();
+        assert!(
+            second_user_idx > 0,
+            "second user message should not be at index 0"
+        );
+        assert!(
+            wrapped[second_user_idx - 1].contains("─"),
+            "separator line should appear before second user message"
         );
     }
 }
