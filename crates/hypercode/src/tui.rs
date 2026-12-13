@@ -1810,6 +1810,45 @@ impl TuiViewport {
         self.hover_scroll_bottom = false;
     }
 
+    /// Rebuild the transcript from persisted chat history.
+    ///
+    /// Rebuild the visible transcript from persisted history (resume).
+    /// Reuses the live event formatting (tool-call previews, tool-result
+    /// bodies) so a resumed view matches what the session showed before
+    /// exit. System messages (the prompt) are skipped; user messages also
+    /// repopulate editor recall. Leaves the view pinned to the bottom.
+    pub fn rebuild_transcript_from_history(&mut self, history: &[hyperinfer_core::ChatMessage]) {
+        self.clear_transcript();
+        for msg in history {
+            match msg.role {
+                hyperinfer_core::MessageRole::System => {}
+                hyperinfer_core::MessageRole::User => {
+                    let idx = self.push_user(&msg.content);
+                    self.mark_user_started(idx);
+                    self.editor.push_history(msg.content.clone());
+                }
+                hyperinfer_core::MessageRole::Assistant => {
+                    if let Some(tool_calls) = &msg.tool_calls {
+                        for call in tool_calls {
+                            self.push_entry(
+                                TranscriptKind::ToolCall,
+                                crate::cli::format_tool_call_preview(call),
+                            );
+                        }
+                    } else if !msg.content.trim().is_empty() {
+                        self.push_entry(TranscriptKind::Assistant, &msg.content);
+                    }
+                }
+                hyperinfer_core::MessageRole::Tool => {
+                    let name = msg.name.clone().unwrap_or_else(|| "tool".to_string());
+                    let first = msg.content.lines().next().unwrap_or("").to_string();
+                    self.push_entry(TranscriptKind::ToolResult, format!("{} → {}", name, first));
+                }
+            }
+        }
+        self.scroll_offset = 0;
+    }
+
     /// Compute the screen rect of the scroll-to-bottom button for hit-testing.
     /// Returns None if the button is not currently visible.
     pub fn scroll_bottom_button_rect(&self) -> Option<(u16, u16, u16)> {
