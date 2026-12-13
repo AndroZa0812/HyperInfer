@@ -44,6 +44,27 @@ pub fn current_terminal_size() -> TerminalSize {
         .unwrap_or_default()
 }
 
+/// RAII guard that enables bracketed paste on construction and disables it on drop.
+pub struct BracketedPasteGuard {
+    enabled: bool,
+}
+
+impl BracketedPasteGuard {
+    pub fn enter() -> Self {
+        let enabled =
+            crossterm::execute!(io::stdout(), crossterm::event::EnableBracketedPaste).is_ok();
+        Self { enabled }
+    }
+}
+
+impl Drop for BracketedPasteGuard {
+    fn drop(&mut self) {
+        if self.enabled {
+            let _ = crossterm::execute!(io::stdout(), crossterm::event::DisableBracketedPaste);
+        }
+    }
+}
+
 /// RAII guard that enables raw mode on construction and disables it on drop.
 pub struct RawModeGuard;
 
@@ -838,7 +859,7 @@ fn render_assistant_streaming_lines(source: &str, cols: u16) -> Vec<String> {
 /// body). Uses the cols-keyed cache when present and current.
 fn render_entry_lines_at(entry: &TranscriptEntry, cols: u16, idx: usize) -> Vec<String> {
     let mut lines = render_entry_lines(entry, cols);
-    if matches!(entry.kind, TranscriptKind::User) && idx > 0 {
+    if matches!(entry.kind, TranscriptKind::User | TranscriptKind::Steer) && idx > 0 {
         lines.insert(0, separator_line(cols as usize));
     }
     lines
@@ -1368,7 +1389,7 @@ impl TuiViewport {
         self.popup_selected = None;
     }
 
-    fn status_lines_with_button(&self) -> (Vec<String>, Option<(usize, u16, u16)>) {
+    pub fn status_lines(&self) -> Vec<String> {
         let mode_badge = match self.approval_mode {
             ApprovalMode::AutoApprove
             | ApprovalMode::SmartSandbox
@@ -1416,48 +1437,44 @@ impl TuiViewport {
             }
         }
 
-        let mut btn_loc = None;
-        if self.has_unseen_below(lines.len()) {
-            let cols = self.size.cols as usize;
-            let btn = if self.hover_scroll_bottom {
-                "\x1b[1;38;2;24;16;40;48;2;248;208;44m ↓ new \x1b[0m".to_string()
-            } else {
-                "\x1b[1;38;2;248;208;44;48;2;73;37;123m ↓ new \x1b[0m".to_string()
-            };
-            let btn_width = str_display_width(" ↓ new ");
-            let last_idx = lines.len() - 1;
-            let last_width = str_display_width(&strip_ansi_codes(&lines[last_idx]));
-            if last_width + 1 + btn_width <= cols {
-                let col_start = (last_width + 1) as u16;
-                let col_end = col_start + btn_width as u16;
-                lines[last_idx].push(' ');
-                lines[last_idx].push_str(&btn);
-                if self.hover_scroll_bottom {
-                    let tip = "scroll to bottom (Ctrl+End)";
-                    if (col_end as usize) + 1 + str_display_width(tip) <= cols {
-                        lines[last_idx].push_str(" \x1b[90mscroll to bottom (Ctrl+End)\x1b[0m");
-                    }
-                }
-                btn_loc = Some((last_idx, col_start, col_end));
-            } else {
-                lines.push(btn.clone());
-                if self.hover_scroll_bottom {
-                    let tip = "scroll to bottom (Ctrl+End)";
-                    if btn_width + 1 + str_display_width(tip) <= cols {
-                        lines
-                            .last_mut()
-                            .unwrap()
-                            .push_str(" \x1b[90mscroll to bottom (Ctrl+End)\x1b[0m");
-                    }
-                }
-                btn_loc = Some((lines.len() - 1, 0, btn_width as u16));
-            }
-        }
-        (lines, btn_loc)
+        lines
     }
 
-    pub fn status_lines(&self) -> Vec<String> {
-        self.status_lines_with_button().0
+    /// Render the separator line right after the prompt input area, with
+    /// an optional centered scroll-to-bottom button.
+    fn render_bottom_separator_with_scroll_button(
+        &self,
+        show_button: bool,
+    ) -> (String, Option<(u16, u16)>) {
+        let cols = self.size.cols as usize;
+        if !show_button {
+            return (separator_line(cols), None);
+        }
+        let btn = if self.hover_scroll_bottom {
+            "\x1b[1;38;2;24;16;40;48;2;248;208;44m ▼ \x1b[0m"
+        } else {
+            "\x1b[1;38;2;248;208;44;48;2;73;37;123m ▼ \x1b[0m"
+        };
+        let col_start = cols.saturating_sub(3) / 2;
+        let col_end = (col_start + 3).min(cols);
+        let left = format!("\x1b[90m{}\x1b[0m", "─".repeat(col_start));
+        let right_space = cols.saturating_sub(col_end);
+        let right = if self.hover_scroll_bottom {
+            let tip = " scroll to bottom (Ctrl+End) ";
+            let tip_width = str_display_width(tip);
+            if tip_width <= right_space {
+                format!("\x1b[90m{}\x1b[0m", tip)
+            } else {
+                let fit = right_space.saturating_sub(1);
+                let tip_slice = truncate_to_width(tip, fit);
+                let remaining = right_space - str_display_width(&tip_slice);
+                format!("\x1b[90m{}{}\x1b[0m", tip_slice, "─".repeat(remaining))
+            }
+        } else {
+            format!("\x1b[90m{}\x1b[0m", "─".repeat(right_space))
+        };
+        let line = format!("{}{}{}", left, btn, right);
+        (line, Some((col_start as u16, col_end as u16)))
     }
 
     /// Whether lines exist below the visible window while scrolled up.
@@ -1473,10 +1490,20 @@ impl TuiViewport {
     }
 
     fn prompt_lines(&self) -> Vec<String> {
-        wrap_chars(
-            &format!("{}{}", self.prompt_label, self.input_buffer),
-            self.size.cols as usize,
-        )
+        let cols = (self.size.cols as usize).max(1);
+        let indent = " ".repeat(str_display_width(&self.prompt_label));
+        let mut lines = Vec::new();
+        for (i, segment) in self.input_buffer.split('\n').enumerate() {
+            if i == 0 {
+                lines.extend(wrap_chars(
+                    &format!("{}{}", self.prompt_label, segment),
+                    cols,
+                ));
+            } else {
+                lines.extend(wrap_chars(&format!("{}{}", indent, segment), cols));
+            }
+        }
+        lines
     }
 
     /// Which selection panel is currently active, if any.
@@ -1738,14 +1765,17 @@ impl TuiViewport {
         if self.scroll_offset == 0 {
             return None;
         }
-        let (_, btn_loc) = self.status_lines_with_button();
-        btn_loc.map(|(idx, c0, c1)| {
-            let wrapped_transcript = self.wrapped_transcript();
-            let banner_rows = self.banner_height();
-            let (start, end) = self.visible_range(banner_rows + wrapped_transcript.len());
-            let status_start_row = (end - start) + 1 + self.prompt_lines().len() + 1;
-            ((status_start_row + idx) as u16, c0, c1)
-        })
+        let status_lines = self.status_lines();
+        if !self.has_unseen_below(status_lines.len()) {
+            return None;
+        }
+        let (start, end) =
+            self.visible_range(self.banner_height() + self.wrapped_transcript().len());
+        let sep2_row = ((end - start) + 1 + self.prompt_lines().len()) as u16;
+        let cols = self.size.cols as usize;
+        let col_start = (cols.saturating_sub(3) / 2) as u16;
+        let col_end = ((col_start as usize + 3).min(cols)) as u16;
+        Some((sep2_row, col_start, col_end))
     }
 
     /// Enter command palette mode with the given prefix.
@@ -1873,6 +1903,7 @@ impl TuiViewport {
     /// Compute the wrapped (row, col) position of the cursor within the prompt line.
     pub fn cursor_row_col(&self) -> (u16, u16) {
         let width = (self.size.cols as usize).max(1);
+        let indent_width = str_display_width(&self.prompt_label).min(width.saturating_sub(1));
         let mut row = 0usize;
         let mut col = 0usize;
         for ch in self
@@ -1880,6 +1911,11 @@ impl TuiViewport {
             .chars()
             .chain(self.input_buffer.chars().take(self.cursor_chars))
         {
+            if ch == '\n' {
+                row += 1;
+                col = indent_width;
+                continue;
+            }
             let w = char_display_width(ch);
             if col > 0 && col + w > width {
                 row += 1;
@@ -1909,6 +1945,19 @@ impl TuiViewport {
             (base_row + prompt_row as usize).min(self.size.rows.saturating_sub(1) as usize) as u16;
         let col = prompt_col.min(self.size.cols.saturating_sub(1));
         (row, col)
+    }
+
+    /// Handle a bracketed-paste event: insert the pasted text as a single
+    /// prompt (multi-line pastes become multi-line input, not multiple prompts).
+    pub fn handle_paste(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.sync_to_editor();
+        self.editor.insert_str(&normalized);
+        self.sync_from_editor();
+        self.selection = None;
+        self.exit_command_palette();
+        self.clear_popup();
+        self.clear_completions();
     }
 
     /// Handle a key event, delegating to the line editor and managing popup/scroll state.
@@ -2306,35 +2355,14 @@ impl TuiViewport {
 
         // Separator: command input above, status strip below.
         out.push('\n');
-        out.push_str(&separator_line(self.size.cols as usize));
+        let status_lines = self.status_lines();
+        let show_scroll_btn = self.has_unseen_below(status_lines.len());
+        let (sep2, btn_cols) = self.render_bottom_separator_with_scroll_button(show_scroll_btn);
+        out.push_str(&sep2);
         out.push('\n');
 
-        let (status_lines, btn_loc) = self.status_lines_with_button();
-        let status_start_row = (end - start) + 1 + prompt_lines.len() + 1;
-        *self.scroll_bottom_button_rect.borrow_mut() =
-            btn_loc.map(|(idx, c0, c1)| ((status_start_row + idx) as u16, c0, c1));
-
-        // If hovering but the tooltip didn't fit inline, render it on the
-        // separator line above the status strip (right-aligned, trimmed).
-        if self.hover_scroll_bottom {
-            let has_inline_tooltip = status_lines
-                .iter()
-                .any(|l| l.contains("scroll to bottom (Ctrl+End)"));
-            if !has_inline_tooltip {
-                let tip = " \x1b[90mscroll to bottom (Ctrl+End)\x1b[0m";
-                let tip_width = str_display_width(" scroll to bottom (Ctrl+End)");
-                let cols = self.size.cols as usize;
-                if tip_width <= cols {
-                    let pad = cols - tip_width;
-                    let sep = separator_line(cols);
-                    let sep_plain = strip_ansi_codes(&sep);
-                    let mut line = sep_plain[..pad].to_string();
-                    line.push_str(tip);
-                    out.push_str(&line);
-                    out.push('\n');
-                }
-            }
-        }
+        let sep2_row = ((end - start) + 1 + prompt_lines.len()) as u16;
+        *self.scroll_bottom_button_rect.borrow_mut() = btn_cols.map(|(c0, c1)| (sep2_row, c0, c1));
 
         for (i, line) in status_lines.iter().enumerate() {
             if i > 0 {
@@ -2841,6 +2869,7 @@ pub fn run_tui_loop(
     let _enhancement_guard = KeyboardEnhancementGuard::enter();
     viewport.kitty_keyboard = _enhancement_guard.is_pushed();
     let _mouse_guard = MouseCaptureGuard::enter();
+    let _paste_guard = BracketedPasteGuard::enter();
     viewport.sync_to_editor();
     let mut state = UiLoopState::new();
     draw_viewport(viewport);
@@ -2898,6 +2927,13 @@ pub fn run_tui_loop(
                         let _ = write!(io::stdout(), "{}", osc52_sequence(&text));
                         let _ = io::stdout().flush();
                     }
+                }
+                Event::Paste(text) => {
+                    if animating {
+                        viewport.banner_anim_frame = crate::tui_banner::FINAL_BANNER_FRAME;
+                    }
+                    viewport.handle_paste(&text);
+                    draw_viewport(viewport);
                 }
                 _ => {}
             }
@@ -2989,7 +3025,7 @@ impl Default for LiveActivityState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use crossterm::event::{KeyEventState, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
     fn strip_ansi(s: &str) -> String {
         let mut result = String::new();
@@ -3464,6 +3500,71 @@ mod tests {
     }
 
     #[test]
+    fn test_shift_enter_and_bracketed_paste_keep_single_multiline_input() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+
+        // Type "hello"
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        assert_eq!(vp.input_buffer, "hello");
+
+        // Shift+Enter inserts newline, does not submit
+        let shift_enter = KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: KeyModifiers::SHIFT,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        let action = vp.handle_key_event(shift_enter);
+        assert_eq!(action, EditorAction::Redraw);
+        assert_eq!(vp.input_buffer, "hello\n");
+
+        // Type "world" on second line
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        vp.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(vp.input_buffer, "hello\nworld");
+
+        // prompt_lines() should have 2 lines
+        let lines = vp.prompt_lines();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("hello"));
+        assert!(lines[1].contains("world"));
+
+        // Cursor should be on row 1 (second line) after "world"
+        let (row, col) = vp.cursor_row_col();
+        assert_eq!(row, 1);
+        assert_eq!(col, 7); // indent (2) + "world" (5)
+
+        // Bracketed paste with mixed line endings normalizes to \n
+        vp.input_buffer = String::new();
+        vp.cursor_chars = 0;
+        vp.handle_paste("a\r\nb\rc");
+        assert_eq!(vp.input_buffer, "a\nb\nc");
+
+        // prompt_lines() should have 3 lines
+        let lines = vp.prompt_lines();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("a"));
+        assert!(lines[1].contains("b"));
+        assert!(lines[2].contains("c"));
+
+        // Plain Enter submits the entire multi-line text as one prompt
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match action {
+            EditorAction::Submit(text) => {
+                assert_eq!(text, "a\nb\nc");
+            }
+            other => panic!("expected Submit, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn test_transcript_scrolling_bounds_and_render() {
         let mut vp = TuiViewport::new("Test", TerminalSize { cols: 40, rows: 12 });
         for i in 0..25 {
@@ -3722,8 +3823,8 @@ mod tests {
 
         let status = vp.status_lines().join("\n");
         assert!(
-            status.contains("↓ new"),
-            "scrolled busy status must show ↓ new: {status:?}"
+            vp.render_frame().contains(" ▼ "),
+            "scrolled busy frame must show scroll-to-bottom button"
         );
         assert!(
             status.contains("queued: 2"),
@@ -4947,13 +5048,12 @@ mod tests {
         // absolute reading position (first visible line) is unchanged.
         assert_eq!(vp.scroll_offset, 10);
         assert_eq!(first_visible(&vp), before_first);
-        // Unseen-lines indicator surfaces in the status strip.
+        // Unseen-lines indicator surfaces as the scroll-to-bottom button.
         assert!(
-            vp.status_lines().iter().any(|l| l.contains("↓ new")),
-            "missing ↓ new indicator: {:?}",
-            vp.status_lines()
+            vp.render_frame().contains(" ▼ "),
+            "missing scroll-to-bottom button: {:?}",
+            vp.render_frame()
         );
-        assert!(vp.render_frame().contains("↓ new"));
     }
 
     #[test]
@@ -5231,7 +5331,21 @@ mod tests {
         }
         vp.scroll_up(10);
 
-        let (r, c0, _c1) = vp.scroll_bottom_button_rect().unwrap();
+        let (r, c0, c1) = vp.scroll_bottom_button_rect().unwrap();
+
+        // Button should be centered (around cols/2)
+        let cols = 120;
+        let expected_start = (cols - 3) / 2;
+        assert_eq!(c0, expected_start as u16, "button should be centered");
+        assert_eq!(c1, (expected_start + 3) as u16, "button width should be 3");
+
+        // Render should show the button without "new" text
+        let rendered = vp.render_frame();
+        assert!(rendered.contains(" ▼ "), "button should render ▼");
+        assert!(
+            !rendered.contains("↓ new"),
+            "button should not contain 'new' text"
+        );
 
         // Hover over button
         let moved = vp.handle_mouse_event(MouseEvent {
@@ -5243,9 +5357,9 @@ mod tests {
         assert!(moved);
         assert!(vp.hover_scroll_bottom);
 
-        // Render should show tooltip
-        let rendered = vp.render_frame();
-        assert!(rendered.contains("scroll to bottom (Ctrl+End)"));
+        // Render should show tooltip on hover
+        let rendered_hover = vp.render_frame();
+        assert!(rendered_hover.contains("scroll to bottom (Ctrl+End)"));
 
         // Move away
         let moved_away = vp.handle_mouse_event(MouseEvent {
@@ -5291,6 +5405,14 @@ mod tests {
             TranscriptKind::User,
             "second prompt".to_string(),
         ));
+        vp.append_entry(TranscriptEntry::new(
+            TranscriptKind::Assistant,
+            "second answer".to_string(),
+        ));
+        vp.append_entry(TranscriptEntry::new(
+            TranscriptKind::Steer,
+            "steer input".to_string(),
+        ));
 
         let wrapped = vp.wrapped_transcript();
 
@@ -5317,6 +5439,19 @@ mod tests {
         assert!(
             wrapped[second_user_idx - 1].contains("─"),
             "separator line should appear before second user message"
+        );
+
+        // Find the steer entry and verify separator is before it
+        let steer_idx = wrapped.iter().position(|line| line.contains("steer input"));
+        assert!(
+            steer_idx.is_some(),
+            "steer entry should be in wrapped transcript"
+        );
+        let steer_idx = steer_idx.unwrap();
+        assert!(steer_idx > 0, "steer entry should not be at index 0");
+        assert!(
+            wrapped[steer_idx - 1].contains("─"),
+            "separator line should appear before steer entry"
         );
     }
 }

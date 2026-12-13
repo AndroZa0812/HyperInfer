@@ -160,6 +160,20 @@ impl LineEditor {
         self.draft = None;
     }
 
+    /// Insert a multi-character string at the cursor position.
+    pub fn insert_str(&mut self, text: &str) {
+        let chars: Vec<char> = self.buffer.chars().collect();
+        let mut chars = chars;
+        let insert_chars: Vec<char> = text.chars().collect();
+        for (i, ch) in insert_chars.into_iter().enumerate() {
+            chars.insert(self.cursor + i, ch);
+        }
+        self.buffer = chars.into_iter().collect();
+        self.cursor += text.chars().count();
+        self.history_index = None;
+        self.draft = None;
+    }
+
     /// Delete the character before the cursor.
     pub fn backspace(&mut self) {
         if self.cursor > 0 {
@@ -287,6 +301,10 @@ impl LineEditor {
         }
 
         match key.code {
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.insert_char('\n');
+                EditorAction::Redraw
+            }
             KeyCode::Enter => {
                 let line = self.submit();
                 EditorAction::Submit(line)
@@ -652,5 +670,38 @@ mod tests {
         assert_eq!(ed.buffer(), "");
         assert_eq!(ed.cursor_chars(), 0);
         assert_eq!(ed.history(), &["my command"]);
+    }
+
+    #[test]
+    fn test_shift_enter_inserts_newline() {
+        let mut ed = LineEditor::new();
+        ed.insert_char('h');
+        ed.insert_char('e');
+        ed.insert_char('l');
+        ed.insert_char('l');
+        ed.insert_char('o');
+        let shift_enter = KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: KeyModifiers::SHIFT,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        let action = ed.handle_key(shift_enter);
+        assert_eq!(action, EditorAction::Redraw);
+        assert_eq!(ed.buffer(), "hello\n");
+        ed.insert_char('w');
+        ed.insert_char('o');
+        ed.insert_char('r');
+        ed.insert_char('l');
+        ed.insert_char('d');
+        assert_eq!(ed.buffer(), "hello\nworld");
+    }
+
+    #[test]
+    fn test_insert_str_multiline() {
+        let mut ed = LineEditor::new();
+        ed.insert_str("line1\nline2\nline3");
+        assert_eq!(ed.buffer(), "line1\nline2\nline3");
+        assert_eq!(ed.cursor_chars(), 17);
     }
 }
