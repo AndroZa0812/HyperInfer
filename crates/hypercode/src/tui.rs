@@ -1426,10 +1426,9 @@ impl TuiViewport {
         if self.scroll_offset == 0 || self.transcript.is_empty() {
             return false;
         }
-        let available = (self.size.rows as usize).saturating_sub(
-            self.banner_height() + 2 + self.prompt_lines().len() + status_len + self.panel_height(),
-        );
-        self.wrapped_transcript().len() > available
+        let available = (self.size.rows as usize)
+            .saturating_sub(2 + self.prompt_lines().len() + status_len + self.panel_height());
+        self.banner_height() + self.wrapped_transcript().len() > available
     }
 
     fn prompt_lines(&self) -> Vec<String> {
@@ -1510,13 +1509,10 @@ impl TuiViewport {
     }
 
     fn available_transcript_rows(&self) -> usize {
-        // banner rows + 2 zone separators (history|input, input|status).
+        // 2 zone separators (history|input, input|status). Banner scrolls
+        // with the transcript, so it's not subtracted from available rows.
         (self.size.rows as usize).saturating_sub(
-            self.banner_height()
-                + 2
-                + self.prompt_lines().len()
-                + self.status_lines().len()
-                + self.panel_height(),
+            2 + self.prompt_lines().len() + self.status_lines().len() + self.panel_height(),
         )
     }
 
@@ -1549,19 +1545,15 @@ impl TuiViewport {
 
     /// Map a screen (row, col) to content coordinates (wrapped line,
     /// body display col) when inside the transcript viewport. The banner
-    /// occupies rows `0..self.banner_height()`.
+    /// is part of the content stream and scrolls with the transcript.
     fn content_pos(&self, row: u16, col: u16) -> Option<(usize, u16)> {
         let banner_rows = self.banner_height();
-        let row = row as usize;
-        if row < banner_rows {
+        let (start, end) = self.visible_range(banner_rows + self.wrapped_transcript().len());
+        let c_idx = start + row as usize;
+        if c_idx >= end || c_idx < banner_rows {
             return None;
         }
-        let (start, end) = self.visible_range(self.wrapped_transcript().len());
-        let idx = start + (row - banner_rows);
-        if idx >= end {
-            return None;
-        }
-        Some((idx, col.saturating_sub(2)))
+        Some((c_idx - banner_rows, col.saturating_sub(2)))
     }
 
     /// Plain-text content of the current selection (gutter excluded,
@@ -1599,8 +1591,7 @@ impl TuiViewport {
     }
 
     pub fn max_scroll_offset(&self) -> usize {
-        self.wrapped_transcript()
-            .len()
+        (self.banner_height() + self.wrapped_transcript().len())
             .saturating_sub(self.available_transcript_rows())
     }
 
@@ -1824,9 +1815,9 @@ impl TuiViewport {
     /// so only the first separator is counted here.
     pub fn terminal_cursor_position(&self) -> (u16, u16) {
         let available = self.available_transcript_rows();
-        let total = self.wrapped_transcript().len();
-        let visible_transcript_count = total.min(available);
-        let base_row = self.banner_height() + 1 + visible_transcript_count;
+        let total = self.banner_height() + self.wrapped_transcript().len();
+        let visible_count = total.min(available);
+        let base_row = visible_count + 1;
         let (prompt_row, prompt_col) = self.cursor_row_col();
         let row =
             (base_row + prompt_row as usize).min(self.size.rows.saturating_sub(1) as usize) as u16;
@@ -2166,36 +2157,37 @@ impl TuiViewport {
     pub fn render_frame(&self) -> String {
         let mut out = String::new();
 
-        out.push_str(&render_banner_frame(
-            &self.title,
-            self.size,
-            self.banner_anim_frame,
-        ));
-        out.push('\n');
+        let banner_str = render_banner_frame(&self.title, self.size, self.banner_anim_frame);
+        let banner_lines: Vec<&str> = banner_str.lines().collect();
+        let banner_rows = banner_lines.len();
 
         let wrapped_transcript = self.wrapped_transcript();
-        let (start, end) = self.visible_range(wrapped_transcript.len());
-        let visible = &wrapped_transcript[start..end];
+        let (start, end) = self.visible_range(banner_rows + wrapped_transcript.len());
         let selection = self.selection.map(|s| s.normalized());
-        for (i, line) in visible.iter().enumerate() {
-            let idx = start + i;
-            let rendered = match selection {
-                Some((sl, sc, el, ec)) if idx >= sl && idx <= el && !(sl == el && sc == ec) => {
-                    let from = if idx == sl { sc as usize + 2 } else { 2 };
-                    let to = if idx == el {
-                        ec as usize + 2
-                    } else {
-                        usize::MAX
-                    };
-                    highlight_segment(line, from, to)
+        for c_idx in start..end {
+            if let Some(banner_line) = banner_lines.get(c_idx) {
+                out.push_str(banner_line);
+            } else {
+                let idx = c_idx - banner_rows;
+                let line = &wrapped_transcript[idx];
+                let rendered = match selection {
+                    Some((sl, sc, el, ec)) if idx >= sl && idx <= el && !(sl == el && sc == ec) => {
+                        let from = if idx == sl { sc as usize + 2 } else { 2 };
+                        let to = if idx == el {
+                            ec as usize + 2
+                        } else {
+                            usize::MAX
+                        };
+                        highlight_segment(line, from, to)
+                    }
+                    _ => line.clone(),
+                };
+                out.push_str(&rendered);
+                // Safety: never leak an open SGR (bold/underline/bg) onto the
+                // separator line below, even for lines sliced mid-span.
+                if rendered.contains('\x1b') {
+                    out.push_str("\x1b[0m");
                 }
-                _ => line.clone(),
-            };
-            out.push_str(&rendered);
-            // Safety: never leak an open SGR (bold/underline/bg) onto the
-            // separator line below, even for lines sliced mid-span.
-            if rendered.contains('\x1b') {
-                out.push_str("\x1b[0m");
             }
             out.push('\n');
         }
@@ -3313,13 +3305,17 @@ mod tests {
         }
         vp.enter_command_palette("");
 
-        let used = 3
-            + 2 // zone separators (history|input, input|status)
+        let used = 2 // zone separators (history|input, input|status); banner scrolls with content
             + vp.available_transcript_rows()
             + vp.status_lines().len()
             + vp.prompt_lines().len()
             + vp.panel_height();
         assert!(used <= 24, "layout exceeds terminal rows: {}", used);
+        assert!(
+            vp.render_frame().lines().count() <= 24,
+            "rendered frame exceeds terminal rows: {}",
+            vp.render_frame().lines().count()
+        );
 
         // Panel height stays bounded regardless of match count.
         assert!(
@@ -5044,5 +5040,37 @@ mod tests {
         // Verify command sent
         let cmd = cmd_rx.try_recv().unwrap();
         assert!(matches!(cmd, UiCmd::PromoteQueuedToSteer));
+    }
+
+    #[test]
+    fn test_banner_scrolls_out_when_transcript_fills_viewport() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.push_transcript("hello");
+        // Short transcript: jellyfish banner is visible at the top.
+        let initial = vp.render_frame();
+        assert!(
+            initial.contains('╭'),
+            "banner top border should be visible initially"
+        );
+        assert!(initial.contains("hello"));
+
+        // Push enough lines to exceed terminal height: banner scrolls off top.
+        for i in 0..40 {
+            vp.push_transcript(format!("response line {}", i));
+        }
+        let filled = vp.render_frame();
+        assert!(
+            !filled.contains('╭'),
+            "banner should scroll off top when conversation fills viewport"
+        );
+        assert!(filled.contains("response line 39"));
+
+        // Scrolling all the way up brings the banner back into view.
+        vp.scroll_up(vp.max_scroll_offset());
+        let scrolled_top = vp.render_frame();
+        assert!(
+            scrolled_top.contains('╭'),
+            "scrolling up to top should reveal the banner again"
+        );
     }
 }
