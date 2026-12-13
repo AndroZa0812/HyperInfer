@@ -2254,18 +2254,36 @@ enum PanelKind {
     Completions,
 }
 
-/// Draw the full viewport frame and park the cursor in the prompt.
-pub fn draw_viewport(viewport: &TuiViewport) {
-    let frame = viewport.render_frame().replace('\n', "\r\n");
-    let (cur_row, cur_col) = viewport.terminal_cursor_position();
-    let _ = write!(
-        io::stdout(),
-        "\x1b[2J\x1b[H{}\x1b[{};{}H",
-        frame,
+/// Build a synchronized, flicker-free draw sequence for a full-frame
+/// redraw. Uses DEC synchronized output (`?2026h/l`) so the terminal
+/// buffers the entire frame before painting, and avoids the expensive
+/// full-screen clear (`\x1b[2J`) that causes visible flicker.
+fn format_draw_sequence(frame: &str, cur_row: u16, cur_col: u16) -> String {
+    let mut seq = String::from("\x1b[?2026h\x1b[?25l\x1b[H");
+    for (i, line) in frame.split('\n').enumerate() {
+        if i > 0 {
+            seq.push_str("\r\n");
+        }
+        seq.push_str(line);
+        seq.push_str("\x1b[K");
+    }
+    seq.push_str("\x1b[J");
+    seq.push_str(&format!(
+        "\x1b[{};{}H\x1b[?25h\x1b[?2026l",
         cur_row + 1,
         cur_col + 1
-    );
-    let _ = io::stdout().flush();
+    ));
+    seq
+}
+
+/// Draw the full viewport frame and park the cursor in the prompt.
+pub fn draw_viewport(viewport: &TuiViewport) {
+    let frame = viewport.render_frame();
+    let (cur_row, cur_col) = viewport.terminal_cursor_position();
+    let seq = format_draw_sequence(&frame, cur_row, cur_col);
+    let mut stdout = io::stdout();
+    let _ = stdout.write_all(seq.as_bytes());
+    let _ = stdout.flush();
 }
 
 /// Pure-ish state machine for the unified loop (spec §1): maps
@@ -2849,6 +2867,18 @@ mod tests {
             }
         }
         result
+    }
+
+    #[test]
+    fn test_format_draw_sequence_avoids_full_clear_and_uses_sync_output() {
+        let seq = format_draw_sequence("line1\nline2", 5, 10);
+        assert!(!seq.contains("\x1b[2J"), "must not use full-screen clear");
+        assert!(seq.starts_with("\x1b[?2026h\x1b[?25l\x1b[H"));
+        assert!(seq.ends_with("\x1b[?25h\x1b[?2026l"));
+        assert!(seq.contains("line1\x1b[K"));
+        assert!(seq.contains("line2\x1b[K"));
+        assert!(seq.contains("\x1b[J"));
+        assert!(seq.contains("\x1b[6;11H"));
     }
 
     #[test]
