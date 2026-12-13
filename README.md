@@ -85,6 +85,9 @@ let request = ChatRequest {
     stream: None,
     stop: None,
     tools: None,
+    tool_choice: None,
+    response_format: None,
+    prompt_caching: None,
 };
 let response = client.chat("default", request).await?;
 println!("{}", response.choices[0].message.content);
