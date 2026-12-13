@@ -276,6 +276,12 @@ pub enum AgentEvent {
         tool_call: ToolCall,
         target: String,
     },
+    SteerApplied {
+        text: String,
+    },
+    SteerDiscarded {
+        count: usize,
+    },
 }
 
 /// Trait for receiving real-time `AgentEvent` notifications.
@@ -450,6 +456,11 @@ pub struct Agent {
     session_started: bool,
     checkpoints: CheckpointManager,
     turn_counter: usize,
+    steer_queue: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    /// Optional shared approval-mode slot (unified TUI loop): when set,
+    /// `approval_mode()` reads it so a mode change sent mid-turn applies
+    /// at the next step boundary without `&mut self` (spec §8).
+    approval_mode_slot: Option<Arc<std::sync::Mutex<ApprovalMode>>>,
 }
 
 impl Agent {
@@ -494,6 +505,8 @@ impl Agent {
             session_started: false,
             checkpoints,
             turn_counter: 0,
+            steer_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            approval_mode_slot: None,
         }
     }
 
@@ -519,8 +532,24 @@ impl Agent {
         self
     }
 
+    pub fn with_steer_queue(
+        mut self,
+        q: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    ) -> Self {
+        self.steer_queue = q;
+        self
+    }
+
     pub fn with_event_sink<S: EventSink + 'static>(mut self, sink: S) -> Self {
         self.event_sink = Arc::new(sink);
+        self
+    }
+
+    /// Attach a shared approval-mode slot (seeded by the caller with the
+    /// current mode). External writes take effect at the next approval
+    /// check; `set_approval_mode` writes through to the slot.
+    pub fn with_approval_mode_slot(mut self, slot: Arc<std::sync::Mutex<ApprovalMode>>) -> Self {
+        self.approval_mode_slot = Some(slot);
         self
     }
 
@@ -968,14 +997,20 @@ impl Agent {
         }
     }
 
-    /// Get the current approval mode.
+    /// Get the current approval mode (shared slot wins when attached).
     pub fn approval_mode(&self) -> ApprovalMode {
-        self.config.approval_mode
+        match &self.approval_mode_slot {
+            Some(slot) => *slot.lock().unwrap(),
+            None => self.config.approval_mode,
+        }
     }
 
-    /// Set the approval mode.
+    /// Set the approval mode (writes through to the shared slot if any).
     pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
         self.config.approval_mode = mode;
+        if let Some(slot) = &self.approval_mode_slot {
+            *slot.lock().unwrap() = mode;
+        }
     }
 
     /// Replace the chat backend.
@@ -1027,7 +1062,7 @@ impl Agent {
             ));
         }
 
-        match self.config.approval_mode {
+        match self.approval_mode() {
             ApprovalMode::AutoApprove => None,
             ApprovalMode::ApproveAll => Some(format!(
                 "ApprovalMode::ApproveAll requires approval for '{}'",
@@ -1152,11 +1187,25 @@ impl Agent {
         result
     }
 
+    fn drain_steers(&self) -> Vec<String> {
+        self.steer_queue.lock().unwrap().drain(..).collect()
+    }
+
+    fn discard_remaining_steers(&self) {
+        let count = self.drain_steers().len();
+        if count > 0 {
+            self.event_sink
+                .on_event(&AgentEvent::SteerDiscarded { count });
+        }
+    }
+
     async fn run_loop_with_cancel(
         &mut self,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, AgentError> {
-        match self.run_loop_inner(cancel).await {
+        let result = self.run_loop_inner(cancel).await;
+        self.discard_remaining_steers();
+        match result {
             Ok(outcome) => {
                 if let (Some(store), Some(sid)) = (&self.session_store, &self.session_id) {
                     let _ = store.update_status(sid, SessionStatus::Completed);
@@ -1178,17 +1227,14 @@ impl Agent {
         }
     }
 
-    async fn run_loop_inner(
-        &mut self,
-        cancel: CancellationToken,
-    ) -> Result<TurnOutcome, AgentError> {
-        // Build tool context with the cancellation token for this turn
-        let turn_tool_ctx = self.tool_ctx.clone().with_cancel_token(cancel.clone());
-
-        let tool_defs = if self.config.approval_mode == ApprovalMode::ChatOnly {
+    /// Tool definitions for the *current* approval mode (slot-aware).
+    /// Computed per step so mid-turn mode switches apply at the next step
+    /// boundary: ChatOnly exposes none, Plan only read-only tools, other
+    /// modes all registered tools.
+    fn tool_defs_for_current_mode(&self) -> Option<Vec<hyperinfer_core::ToolDefinition>> {
+        if self.approval_mode() == ApprovalMode::ChatOnly {
             None
-        } else if self.config.approval_mode == ApprovalMode::Plan {
-            // In Plan mode, only expose read-only tools
+        } else if self.approval_mode() == ApprovalMode::Plan {
             let defs: Vec<_> = self
                 .registry
                 .definitions()
@@ -1212,7 +1258,19 @@ impl Agent {
             } else {
                 Some(defs)
             }
-        };
+        }
+    }
+
+    async fn run_loop_inner(
+        &mut self,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, AgentError> {
+        // Build tool context with the cancellation token for this turn
+        let turn_tool_ctx = self.tool_ctx.clone().with_cancel_token(cancel.clone());
+
+        // tool_defs are computed per step inside the loop (see
+        // tool_defs_for_current_mode) so mid-turn approval-mode switches
+        // take effect at the next step boundary.
 
         let mut total_usage = Usage::default();
         let mut tool_calls_executed = 0usize;
@@ -1222,6 +1280,13 @@ impl Agent {
         for step in 1..=self.config.max_steps {
             if cancel.is_cancelled() {
                 return Err(AgentError::Cancelled);
+            }
+
+            for text in self.drain_steers() {
+                let event_text = text.clone();
+                self.history.push(ChatMessage::user(text));
+                self.event_sink
+                    .on_event(&AgentEvent::SteerApplied { text: event_text });
             }
 
             // Local cost guard: check before every LLM call
@@ -1253,6 +1318,7 @@ impl Agent {
                 detail: Some(step_model.clone()),
             });
 
+            let tool_defs = self.tool_defs_for_current_mode();
             let request = ChatRequest {
                 model: step_model.clone(),
                 messages: self.history.clone(),
@@ -1351,7 +1417,18 @@ impl Agent {
             self.history.push(assistant_msg.clone());
 
             // Base case: no tool calls or chat-only/plan mode -> turn is complete
-            if tool_calls.is_empty() || self.config.approval_mode == ApprovalMode::ChatOnly {
+            if tool_calls.is_empty() || self.approval_mode() == ApprovalMode::ChatOnly {
+                let steers = self.drain_steers();
+                if !steers.is_empty() {
+                    for text in steers {
+                        let event_text = text.clone();
+                        self.history.push(ChatMessage::user(text));
+                        self.event_sink
+                            .on_event(&AgentEvent::SteerApplied { text: event_text });
+                    }
+                    continue;
+                }
+
                 // Run verification gates if there were file mutations
                 let mut gate_results = Vec::new();
                 if had_mutations {
@@ -1384,6 +1461,10 @@ impl Agent {
                         .run_stop(&self.tool_ctx.workspace_root.to_string_lossy())
                         .await;
                 }
+                // Steers that arrived during gates/hooks are discarded, not
+                // re-run through gates (spec §7); wrapper in
+                // `run_loop_with_cancel` is a no-op after this drain.
+                self.discard_remaining_steers();
                 self.event_sink.on_event(&AgentEvent::PhaseChanged {
                     phase: AgentPhase::Idle,
                     detail: None,
@@ -2038,6 +2119,8 @@ async fn execute_tool_with_hooks_ref(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
 
     #[test]
     fn test_approval_mode_parse_str() {
@@ -2146,6 +2229,264 @@ mod tests {
             }
             other => panic!("Expected CostLimitExceeded, got {:?}", other),
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct SteerRecordingSink {
+        events: Arc<Mutex<Vec<AgentEvent>>>,
+    }
+
+    impl SteerRecordingSink {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn events(&self) -> Vec<AgentEvent> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl EventSink for SteerRecordingSink {
+        fn on_event(&self, event: &AgentEvent) {
+            self.events.lock().unwrap().push(event.clone());
+        }
+    }
+
+    /// Mock backend for steer tests: records every request's history,
+    /// optionally enqueues a steer during its first `chat_stream` call,
+    /// and returns scripted final texts (no tool calls) per call index.
+    struct SteerMockBackend {
+        requests: Arc<Mutex<Vec<Vec<ChatMessage>>>>,
+        steer_queue: Option<Arc<Mutex<VecDeque<String>>>>,
+        enqueue_on_first: Option<String>,
+        texts: Vec<String>,
+        call: Mutex<usize>,
+    }
+
+    impl SteerMockBackend {
+        fn new(
+            texts: Vec<&str>,
+            steer_queue: Option<Arc<Mutex<VecDeque<String>>>>,
+            enqueue_on_first: Option<&str>,
+        ) -> Self {
+            Self {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                steer_queue,
+                enqueue_on_first: enqueue_on_first.map(str::to_string),
+                texts: texts.into_iter().map(str::to_string).collect(),
+                call: Mutex::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChatBackend for SteerMockBackend {
+        async fn chat(
+            &self,
+            _api_key_id: &str,
+            _request: ChatRequest,
+        ) -> Result<ChatResponse, HyperInferError> {
+            Err(HyperInferError::Config(std::io::Error::other(
+                "chat() not implemented",
+            )))
+        }
+
+        async fn chat_stream(
+            &self,
+            _api_key_id: &str,
+            request: ChatRequest,
+        ) -> Result<ChatStream, HyperInferError> {
+            let idx = {
+                let mut call = self.call.lock().unwrap();
+                let idx = *call;
+                *call += 1;
+                idx
+            };
+            self.requests.lock().unwrap().push(request.messages.clone());
+            if idx == 0 {
+                if let (Some(queue), Some(text)) = (&self.steer_queue, &self.enqueue_on_first) {
+                    queue.lock().unwrap().push_back(text.clone());
+                }
+            }
+            let text = self
+                .texts
+                .get(idx)
+                .or_else(|| self.texts.last())
+                .cloned()
+                .unwrap_or_default();
+            let chunk = ChatChunk {
+                id: format!("chunk-{}", idx + 1),
+                model: "mock-model".to_string(),
+                delta: text,
+                tool_calls: None,
+                finish_reason: Some("stop".to_string()),
+                usage: None,
+            };
+            let stream = futures::stream::iter(vec![Ok(chunk)]);
+            Ok(Box::pin(stream))
+        }
+    }
+
+    fn history_contains_user(history: &[ChatMessage], text: &str) -> bool {
+        history
+            .iter()
+            .any(|m| m.role == hyperinfer_core::MessageRole::User && m.content == text)
+    }
+
+    #[test]
+    fn test_approval_mode_slot_override() {
+        let slot = Arc::new(Mutex::new(ApprovalMode::Plan));
+        let backend = Arc::new(SteerMockBackend::new(vec!["done"], None, None));
+        let mut agent = Agent::new(
+            AgentConfig::default(),
+            backend,
+            ToolRegistry::new(),
+            ToolContext::new(std::env::temp_dir()),
+        )
+        .with_approval_mode_slot(slot.clone());
+        // Slot overrides the config value (default SmartSandbox).
+        assert_eq!(agent.approval_mode(), ApprovalMode::Plan);
+        // External writes (agent task SetApprovalMode) are visible at once.
+        *slot.lock().unwrap() = ApprovalMode::ChatOnly;
+        assert_eq!(agent.approval_mode(), ApprovalMode::ChatOnly);
+        // set_approval_mode keeps config and slot in sync.
+        agent.set_approval_mode(ApprovalMode::AutoApprove);
+        assert_eq!(agent.approval_mode(), ApprovalMode::AutoApprove);
+        assert_eq!(*slot.lock().unwrap(), ApprovalMode::AutoApprove);
+    }
+
+    #[test]
+    fn test_tool_defs_follow_current_approval_mode() {
+        let slot = Arc::new(Mutex::new(ApprovalMode::ChatOnly));
+        let backend = Arc::new(SteerMockBackend::new(vec!["done"], None, None));
+        let agent = Agent::new(
+            AgentConfig::default(),
+            backend,
+            ToolRegistry::with_default_coding_tools(),
+            ToolContext::new(std::env::temp_dir()),
+        )
+        .with_approval_mode_slot(slot.clone());
+        // ChatOnly: no tools exposed.
+        assert!(
+            agent.tool_defs_for_current_mode().is_none(),
+            "ChatOnly must expose no tools"
+        );
+        // Build: all tools exposed.
+        *slot.lock().unwrap() = ApprovalMode::AutoApprove;
+        let defs = agent
+            .tool_defs_for_current_mode()
+            .expect("Build must expose tools");
+        assert!(!defs.is_empty());
+        // Plan: only tools that don't require approval.
+        *slot.lock().unwrap() = ApprovalMode::Plan;
+        let plan_defs = agent
+            .tool_defs_for_current_mode()
+            .expect("Plan must expose read-only tools");
+        assert!(plan_defs.len() < defs.len(), "Plan must subset Build tools");
+        assert!(plan_defs.iter().all(|d| !agent
+            .registry
+            .get(&d.name)
+            .map(|t| t.requires_approval())
+            .unwrap_or(false)));
+    }
+
+    #[tokio::test]
+    async fn test_steer_drained_at_step_boundary() {
+        let queue = Arc::new(Mutex::new(VecDeque::from(vec![
+            "focus on tests".to_string()
+        ])));
+        let backend = Arc::new(SteerMockBackend::new(vec!["done"], None, None));
+        let requests = backend.requests.clone();
+        let sink = SteerRecordingSink::new();
+
+        let mut agent = Agent::new(
+            AgentConfig::default(),
+            backend,
+            ToolRegistry::new(),
+            ToolContext::new(std::env::temp_dir()),
+        )
+        .with_steer_queue(queue.clone())
+        .with_event_sink(sink.clone());
+
+        let outcome = agent
+            .run_turn_with_cancel("original prompt", CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(outcome.final_response, "done");
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(history_contains_user(&requests[0], "focus on tests"));
+
+        let events = sink.events();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::SteerApplied { text } if text == "focus on tests"
+        )));
+    }
+
+    #[tokio::test]
+    async fn test_steer_extends_turn_before_final_answer() {
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let backend = Arc::new(SteerMockBackend::new(
+            vec!["first answer", "second answer"],
+            Some(queue.clone()),
+            Some("also check lint"),
+        ));
+        let requests = backend.requests.clone();
+        let sink = SteerRecordingSink::new();
+
+        let mut agent = Agent::new(
+            AgentConfig::default(),
+            backend,
+            ToolRegistry::new(),
+            ToolContext::new(std::env::temp_dir()),
+        )
+        .with_steer_queue(queue.clone())
+        .with_event_sink(sink.clone());
+
+        let outcome = agent
+            .run_turn_with_cancel("original prompt", CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(outcome.final_response, "second answer");
+        assert_eq!(outcome.steps_taken, 2);
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(history_contains_user(&requests[1], "also check lint"));
+    }
+
+    #[tokio::test]
+    async fn test_steer_discarded_on_cancel() {
+        let queue = Arc::new(Mutex::new(VecDeque::from(
+            vec!["never applied".to_string()],
+        )));
+        let backend = Arc::new(SteerMockBackend::new(vec!["done"], None, None));
+        let requests = backend.requests.clone();
+        let sink = SteerRecordingSink::new();
+
+        let mut agent = Agent::new(
+            AgentConfig::default(),
+            backend,
+            ToolRegistry::new(),
+            ToolContext::new(std::env::temp_dir()),
+        )
+        .with_steer_queue(queue.clone())
+        .with_event_sink(sink.clone());
+
+        let token = CancellationToken::new();
+        token.cancel();
+        let result = agent.run_turn_with_cancel("original prompt", token).await;
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+
+        assert!(queue.lock().unwrap().is_empty());
+        assert!(requests.lock().unwrap().is_empty());
+
+        let events = sink.events();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::SteerDiscarded { count: 1 })));
     }
 }
 

@@ -623,6 +623,8 @@ impl EventSink for A2aEventSink {
             | AgentEvent::PhaseChanged { .. }
             | AgentEvent::ToolStarted { .. }
             | AgentEvent::CostLimitExceeded { .. }
+            | AgentEvent::SteerApplied { .. }
+            | AgentEvent::SteerDiscarded { .. }
             | AgentEvent::VerificationGatesCompleted { .. } => return,
         };
 

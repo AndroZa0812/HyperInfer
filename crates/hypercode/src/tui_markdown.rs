@@ -111,7 +111,7 @@ pub fn render_markdown_for_terminal(markdown: &str, width: u16) -> String {
             if lang.eq_ignore_ascii_case("mermaid") {
                 let kind = detect_mermaid_kind(&code_lines);
                 let source = code_lines.join("\n");
-                match mermaid_text::render_with_width(&source, Some(width.max(40) as usize)) {
+                match render_mermaid_compact(&source, width.max(40) as usize, &kind) {
                     Ok(diagram) if !diagram.trim().is_empty() => {
                         output.push_str(&format!("\x1b[1;35m┌─ ◈ Mermaid ({}) ──\x1b[0m\n", kind));
                         for dl in diagram.lines() {
@@ -124,11 +124,8 @@ pub fn render_markdown_for_terminal(markdown: &str, width: u16) -> String {
                             "\x1b[1;35m┌─ ◈ Mermaid Diagram ({}) ──\x1b[0m\n",
                             kind
                         ));
-                        for cl in code_lines.iter().take(8) {
-                            output.push_str(&format!("\x1b[35m│\x1b[0m  {}\n", cl.trim()));
-                        }
-                        if code_lines.len() > 8 {
-                            output.push_str("\x1b[35m│\x1b[0m  ...\n");
+                        for cl in &code_lines {
+                            output.push_str(&format!("\x1b[35m│\x1b[0m  {}\n", cl));
                         }
                         output.push_str(
                             "\x1b[90m└─ (Interactive SVG diagram available in WebUI)\x1b[0m\n",
@@ -207,6 +204,92 @@ pub fn render_markdown_for_terminal(markdown: &str, width: u16) -> String {
     output
 }
 
+fn display_width_of(s: &str) -> usize {
+    s.chars().map(crate::tui::char_display_width).sum()
+}
+
+fn pad_to_display_width(s: &str, width: usize) -> String {
+    let w = display_width_of(s);
+    if w >= width {
+        s.to_string()
+    } else {
+        format!("{}{}", s, " ".repeat(width - w))
+    }
+}
+
+/// Render a Mermaid diagram compactly: tight gaps for layered layouts, and
+/// tall top-down flowcharts transposed to LR when that is both shorter and
+/// fits the width budget (a 4-node TD flowchart is otherwise ~34 lines).
+fn render_mermaid_compact(
+    source: &str,
+    width: usize,
+    kind: &str,
+) -> Result<String, mermaid_text::Error> {
+    let opts = mermaid_text::RenderOptions {
+        max_width: Some(width),
+        // Over-budget diagrams (ER/sequence minimum layouts) error out and
+        // the caller falls back to the full source box instead of a
+        // hard-clipped diagram.
+        max_width_strict: true,
+        gaps_override: Some((1, 1)),
+        ..Default::default()
+    };
+    let diagram = mermaid_text::render_with_options(source, &opts)?;
+    if kind != "flowchart" || diagram.lines().count() <= 16 {
+        return Ok(diagram);
+    }
+    let Some(lr_source) = transpose_td_to_lr(source) else {
+        return Ok(diagram);
+    };
+    let Ok(lr) = mermaid_text::render_with_width(&lr_source, Some(width)) else {
+        return Ok(diagram);
+    };
+    let lr_lines = lr.lines().count();
+    let lr_width = lr.lines().map(display_width_of).max().unwrap_or(0);
+    if lr_lines < diagram.lines().count() && lr_width <= width {
+        Ok(lr)
+    } else {
+        Ok(diagram)
+    }
+}
+
+/// Rewrite a `graph TD`/`flowchart TB` directive to LR (first directive line
+/// only). Returns None when the source declares no TD/TB direction.
+fn transpose_td_to_lr(source: &str) -> Option<String> {
+    let mut lines: Vec<String> = source.lines().map(|l| l.to_string()).collect();
+    for line in lines.iter_mut() {
+        let indent_len = line.len() - line.trim_start().len();
+        let trimmed = line[indent_len..].to_string();
+        for kw in ["graph", "flowchart"] {
+            let Some(rest) = trimmed.strip_prefix(kw) else {
+                continue;
+            };
+            if !rest.starts_with(|c: char| c.is_whitespace()) {
+                continue;
+            }
+            let rest_trim = rest.trim_start();
+            let dir_end = rest_trim
+                .find(|c: char| c.is_whitespace())
+                .unwrap_or(rest_trim.len());
+            let token = &rest_trim[..dir_end];
+            let core = token.trim_end_matches(';');
+            if core == "TD" || core == "TB" {
+                let suffix = &token[core.len()..];
+                *line = format!(
+                    "{}{}{}LR{}{}",
+                    &line[..indent_len],
+                    kw,
+                    &rest[..rest.len() - rest_trim.len()],
+                    suffix,
+                    &rest_trim[dir_end..]
+                );
+                return Some(lines.join("\n"));
+            }
+        }
+    }
+    None
+}
+
 fn detect_mermaid_kind(lines: &[&str]) -> String {
     for line in lines {
         let trimmed = line.trim();
@@ -256,11 +339,13 @@ fn render_table(output: &mut String, lines: &[&str], width: u16) {
         .collect();
     let num_cols = rows[0].len();
     let mut col_widths = vec![0; num_cols];
-    // Compute widths from header and data rows only (skip GFM separator row at index 1)
+    // Compute display widths from header and data rows only (skip GFM
+    // separator row at index 1). Display width (not byte/char count) so
+    // emoji/wide cells pad correctly.
     for row in std::iter::once(&rows[0]).chain(rows.iter().skip(2)) {
         for (j, cell) in row.iter().enumerate() {
             if j < num_cols {
-                col_widths[j] = col_widths[j].max(cell.len());
+                col_widths[j] = col_widths[j].max(display_width_of(cell));
             }
         }
     }
@@ -279,17 +364,21 @@ fn render_table(output: &mut String, lines: &[&str], width: u16) {
             header_row.push_str(" │ ");
         }
         header_row.push_str(&format!(
-            "\x1b[1m{:<width$}\x1b[0m",
-            cell,
-            width = col_widths[j]
+            "\x1b[1m{}\x1b[0m",
+            pad_to_display_width(cell, col_widths[j])
         ));
     }
     header_row.push_str(" │");
     output.push_str(&header_row);
     output.push('\n');
-    let mut sep = String::from("├───");
-    for _ in 1..num_cols {
-        sep.push_str("┼───");
+    // Separator segments span each column's padded inner width (content
+    // width + the single space of padding on each side).
+    let mut sep = String::from("├");
+    for (j, w) in col_widths.iter().enumerate() {
+        if j > 0 {
+            sep.push('┼');
+        }
+        sep.push_str(&"─".repeat(w + 2));
     }
     sep.push('┤');
     output.push_str(&sep);
@@ -301,7 +390,7 @@ fn render_table(output: &mut String, lines: &[&str], width: u16) {
                 row_str.push_str(" │ ");
             }
             if j < num_cols {
-                row_str.push_str(&format!("{:<width$}", cell, width = col_widths[j]));
+                row_str.push_str(&pad_to_display_width(cell, col_widths[j]));
             }
         }
         row_str.push_str(" │");
@@ -461,6 +550,42 @@ mod tests {
     }
 
     #[test]
+    fn test_mermaid_fallback_shows_full_source() {
+        // `kanban` is a real Mermaid kind that mermaid-text 0.58 rejects
+        // with UnsupportedDiagram (verified against the crate: gantt and
+        // erDiagram both render Ok in 0.58, kanban errors), so this
+        // exercises the fallback branch. >8 lines, several indented.
+        let source_lines = [
+            "kanban",
+            "    Todo",
+            "      Task 1",
+            "      Task 2",
+            "      Task 3",
+            "      Task 4",
+            "    Doing",
+            "      Task 5",
+            "      Task 6",
+            "      Task 7",
+            "    Done",
+            "      Task 8",
+        ];
+        let md = format!("```mermaid\n{}\n```", source_lines.join("\n"));
+        let rendered = render_markdown_for_terminal(&md, 80);
+        assert!(rendered.contains("\x1b[1;35m┌─ ◈ Mermaid Diagram (diagram) ──\x1b[0m"));
+        for line in &source_lines {
+            assert!(
+                rendered.contains(&format!("\x1b[35m│\x1b[0m  {}", line)),
+                "fallback should contain source line verbatim (indentation intact): {line:?}\n--- rendered ---\n{rendered}"
+            );
+        }
+        assert!(
+            !rendered.contains("\x1b[35m│\x1b[0m  ...\n"),
+            "fallback must not contain the truncation marker line\n--- rendered ---\n{rendered}"
+        );
+        assert!(rendered.contains("\x1b[90m└─ (Interactive SVG diagram available in WebUI)\x1b[0m"));
+    }
+
+    #[test]
     fn test_display_math_multiline_no_skip() {
         // Test actual multi-line display math block (not single-line $$...$$)
         let md = "$$\n\\frac{a}{b}\n$$\nThis line should appear\n$$x^2$$";
@@ -477,6 +602,90 @@ mod tests {
         assert!(rendered.contains("**x"));
         let rendered = format_inline_markdown("**");
         assert!(rendered.contains("**"));
+    }
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for nc in chars.by_ref() {
+                    if nc.is_ascii_alphabetic() || nc == '~' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_table_separator_matches_column_widths() {
+        // Regression: separator hardcoded 3-dash segments; emoji cells must
+        // be measured by display width so every row has the same width.
+        let table = "| Feature | Status | Notes |\n|---|---|---|\n| Markdown Tables | ✅ Working | This is the test |\n| Code Blocks | ✅ Working | ```rust let x = 42; ``` |";
+        let out = render_markdown_for_terminal(table, 76);
+        let lines: Vec<String> = out.lines().map(strip_ansi).collect();
+        // Column display widths: Feature→"Markdown Tables"=15, Status→"✅ Working"=10 (✅ is wide), Notes→23.
+        let expected_sep = format!("├{}┼{}┼{}┤", "─".repeat(17), "─".repeat(12), "─".repeat(25));
+        assert!(
+            lines.iter().any(|l| l == &expected_sep),
+            "separator mismatch:\n{}",
+            lines.join("\n")
+        );
+        let widths: Vec<usize> = lines
+            .iter()
+            .map(|l| l.chars().map(crate::tui::char_display_width).sum())
+            .collect();
+        assert!(
+            widths.windows(2).all(|w| w[0] == w[1]),
+            "all table lines must share one display width: {widths:?}\n{}",
+            lines.join("\n")
+        );
+    }
+
+    #[test]
+    fn test_mermaid_td_transposes_to_lr_when_tall() {
+        // Regression: TD flowcharts rendered 34 lines for 4 nodes, eating the
+        // screen. Tall TD diagrams should transpose to LR when it fits.
+        let mermaid = "```mermaid\ngraph TD\n    A[Start] --> B{Decision}\n    B -->|Yes| C[Process]\n    B -->|No| D[End]\n    C --> D\n```";
+        let out = strip_ansi(&render_markdown_for_terminal(mermaid, 96));
+        let line_count = out.lines().count();
+        assert!(
+            line_count <= 12,
+            "TD diagram must render compactly (LR transpose), got {line_count} lines:\n{out}"
+        );
+        assert!(out.contains("Start"), "{out}");
+        assert!(out.contains("End"), "{out}");
+    }
+
+    #[test]
+    fn test_mermaid_er_respects_width_budget() {
+        // Regression: primary render lost the width hint, so wide diagrams
+        // were hard-clipped at the frame instead of laid out for the width.
+        let mermaid = "```mermaid\nerDiagram\n    CUSTOMER ||--o{ ORDER : places\n    ORDER ||--|{ ITEM : contains\n```";
+        let out = strip_ansi(&render_markdown_for_terminal(mermaid, 48));
+        let max_w = out
+            .lines()
+            .map(|l| l.chars().map(crate::tui::char_display_width).sum::<usize>())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_w <= 48,
+            "ER diagram must lay out within the width budget, got {max_w}:\n{out}"
+        );
+    }
+
+    #[test]
+    fn test_mermaid_sequence_still_renders() {
+        let mermaid =
+            "```mermaid\nsequenceDiagram\n    Alice->>Bob: Hello\n    Bob-->>Alice: Hi\n```";
+        let out = strip_ansi(&render_markdown_for_terminal(mermaid, 96));
+        assert!(out.contains("Mermaid (sequence)"), "{out}");
+        assert!(out.contains("Alice"), "{out}");
+        assert!(out.contains("Bob"), "{out}");
     }
 
     #[test]
