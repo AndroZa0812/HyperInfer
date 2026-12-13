@@ -12,9 +12,9 @@ keywords = ["llm", "gateway", "client", "sdk"]
 categories = ["api-bindings", "web-programming"]
 
 [dependencies]
-hyperinfer-core = { path = "../hyperinfer-core", version = "0.3.0" }
-hyperinfer-router = { path = "../hyperinfer-router", version = "0.3.0" }
-hyperinfer-providers = { path = "../hyperinfer-providers", version = "0.3.0", features = [
+hyperinfer-core = { path = "../hyperinfer-core", version = "0.3.2" }
+hyperinfer-router = { path = "../hyperinfer-router", version = "0.3.2" }
+hyperinfer-providers = { path = "../hyperinfer-providers", version = "0.3.2", features = [
   "openai",
   "anthropic",
 ] }
