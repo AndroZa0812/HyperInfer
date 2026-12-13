@@ -136,12 +136,8 @@ pub fn render_markdown_for_terminal(markdown: &str, width: u16) -> String {
                 let badge = if lang.is_empty() { "text" } else { lang };
                 output.push_str(&format!("\x1b[1;36m┌─ {} ──\x1b[0m\n", badge));
                 for cl in &code_lines {
-                    let prefix = if cl.trim().starts_with("//") || cl.trim().starts_with('#') {
-                        "\x1b[90m│\x1b[0m "
-                    } else {
-                        "│ "
-                    };
-                    output.push_str(&format!("{}{}\n", prefix, cl));
+                    let highlighted = crate::tui_syntax::highlight_line(lang, cl);
+                    output.push_str(&format!("│ {}\n", highlighted));
                 }
                 output.push_str("\x1b[90m└────────\x1b[0m\n");
             }
@@ -498,7 +494,8 @@ mod tests {
         let md = "```python\n# comment\nprint('hello')\n```\n\n```mermaid\ngraph TD\nA-->B\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n$$E = mc^2$$";
         let rendered = render_markdown_for_terminal(md, 80);
         assert!(rendered.contains("\x1b[1;36m┌─ python ──\x1b[0m"));
-        assert!(rendered.contains("\x1b[90m│\x1b[0m # comment"));
+        // Comment line is now highlighted by tui_syntax (gray content, plain │ prefix)
+        assert!(rendered.contains("│ \x1b[90m# comment\x1b[0m"));
         // Mermaid should now render as actual diagram
         assert!(rendered.contains("\x1b[1;35m┌─ ◈ Mermaid (flowchart) ──\x1b[0m"));
         assert!(rendered.contains("A"));
