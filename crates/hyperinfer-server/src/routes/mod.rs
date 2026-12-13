@@ -138,6 +138,8 @@ pub async fn auth_config_handler<D: Database + 'static, C: ConfigStore>() -> imp
         MeResponse,
         provider_instances::CreateProviderInstanceRequestBody,
         provider_instances::UpdateProviderInstanceRequestBody,
+        provider_instances::ProviderInstanceView,
+        provider_instances::PublicProviderInstanceView,
     )),
     tags(
         (name = "teams", description = "Team management"),
