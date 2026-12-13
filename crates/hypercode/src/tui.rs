@@ -2111,7 +2111,15 @@ impl TuiViewport {
                 self.scroll_down(1);
                 return EditorAction::Redraw;
             }
-            KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::End
+                if key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
+                ) || (self.scroll_offset > 0 && self.editor.buffer().is_empty()) =>
+            {
+                self.scroll_to_bottom();
+                return EditorAction::Redraw;
+            }
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.scroll_to_bottom();
                 return EditorAction::Redraw;
             }
@@ -5384,13 +5392,44 @@ mod tests {
         vp.scroll_up(10);
         assert!(vp.scroll_offset > 0);
 
+        // Ctrl+End scrolls to bottom
         let action = vp.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
         assert_eq!(action, EditorAction::Redraw);
         assert_eq!(vp.scroll_offset, 0);
 
-        // Plain End should not scroll to bottom
+        // Shift+End scrolls to bottom
+        vp.scroll_up(10);
+        assert!(vp.scroll_offset > 0);
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::SHIFT));
+        assert_eq!(action, EditorAction::Redraw);
+        assert_eq!(vp.scroll_offset, 0);
+
+        // Alt+End scrolls to bottom
+        vp.scroll_up(10);
+        assert!(vp.scroll_offset > 0);
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::ALT));
+        assert_eq!(action, EditorAction::Redraw);
+        assert_eq!(vp.scroll_offset, 0);
+
+        // Ctrl+Down scrolls to bottom
+        vp.scroll_up(10);
+        assert!(vp.scroll_offset > 0);
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+        assert_eq!(action, EditorAction::Redraw);
+        assert_eq!(vp.scroll_offset, 0);
+
+        // Plain End with empty input buffer and scrolled up scrolls to bottom
+        vp.scroll_up(10);
+        assert!(vp.scroll_offset > 0);
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(action, EditorAction::Redraw);
+        assert_eq!(vp.scroll_offset, 0);
+
+        // Plain End with NON-EMPTY input buffer should NOT scroll to bottom
         vp.scroll_up(5);
         assert!(vp.scroll_offset > 0);
+        vp.editor.insert_str("some text");
+        vp.sync_from_editor();
         let action2 = vp.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
         assert_eq!(action2, EditorAction::Redraw);
         assert!(vp.scroll_offset > 0);
