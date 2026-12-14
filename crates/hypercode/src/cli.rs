@@ -84,10 +84,18 @@ fn format_recent_session_line(session: &crate::session::PersistedSession) -> Str
     format!("  {}  {}  {}  {}", id_prefix, title, session.model, rel)
 }
 
+/// Result of the interactive session picker.
+enum Picked {
+    /// User selected a session.
+    Session(String),
+    /// User wants a fresh session (Esc/q).
+    Fresh,
+    /// User aborted the picker (Ctrl-C).
+    Abort,
+}
+
 /// Interactive session picker for `--resume` with no explicit target.
-///
-/// Returns the chosen session id, or None if the user wants a fresh session.
-fn pick_session_interactive(sessions: &[crate::session::PersistedSession]) -> Option<String> {
+fn pick_session_interactive(sessions: &[crate::session::PersistedSession]) -> Option<Picked> {
     use crate::session_picker::{PickerAction, SessionPicker};
     use crossterm::event::{read, Event, KeyEventKind};
     use std::io::Write;
@@ -96,45 +104,60 @@ fn pick_session_interactive(sessions: &[crate::session::PersistedSession]) -> Op
         return None;
     }
 
-    // Build display rows
-    let rows: Vec<String> = sessions
-        .iter()
-        .map(|s| {
-            let id_prefix = &s.id[..8.min(s.id.len())];
-            let title = if s.title.is_empty() {
-                "(untitled)".to_string()
-            } else {
-                s.title.clone()
-            };
-            let rel = relative_time_from(s.updated_at);
-            format!("{}  {}  {}  {}", id_prefix, title, s.model, rel)
-        })
-        .collect();
+    // Build display rows using the shared formatter
+    let rows: Vec<String> = sessions.iter().map(format_recent_session_line).collect();
 
     let mut picker = SessionPicker::new(rows);
     let _raw = crate::tui::RawModeGuard::enter().ok()?;
 
+    let mut last_frame_lines = 0;
+
+    fn erase_frame(lines: usize) {
+        if lines == 0 {
+            return;
+        }
+        // Move cursor up to the start of the previous frame and clear each line
+        write!(std::io::stderr(), "\r\x1b[{}A", lines).ok();
+        for _ in 0..lines {
+            write!(std::io::stderr(), "\r\x1b[0K\n").ok();
+        }
+        // Move back up to the first cleared line
+        write!(std::io::stderr(), "\r\x1b[{}A", lines - 1).ok();
+    }
+
     loop {
-        // Clear and render
-        write!(std::io::stderr(), "\r\x1b[0K").ok();
+        // Erase previous frame before repainting
+        erase_frame(last_frame_lines);
+
         let rendered = picker.render("Resume session — newest first", 10);
+        // Convert \n to \r\n for raw mode
+        let rendered = rendered.replace('\n', "\r\n");
         write!(std::io::stderr(), "{}", rendered).ok();
         std::io::stderr().flush().ok();
 
+        // Count lines in the rendered frame for next erase
+        last_frame_lines = rendered.matches('\n').count();
+
         match read() {
-            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 match picker.handle_key(key) {
                     PickerAction::Select(i) => {
-                        // Restore terminal
-                        write!(std::io::stderr(), "\r\x1b[0K").ok();
-                        return Some(sessions[i].id.clone());
+                        erase_frame(last_frame_lines);
+                        return Some(Picked::Session(sessions[i].id.clone()));
                     }
                     PickerAction::Fresh => {
-                        write!(std::io::stderr(), "\r\x1b[0K").ok();
-                        return None;
+                        erase_frame(last_frame_lines);
+                        return Some(Picked::Fresh);
                     }
-                    PickerAction::Redraw | PickerAction::Continue => {
-                        // Loop continues
+                    PickerAction::Abort => {
+                        erase_frame(last_frame_lines);
+                        return Some(Picked::Abort);
+                    }
+                    PickerAction::Redraw => {
+                        // Loop continues, will repaint
+                    }
+                    PickerAction::Continue => {
+                        // No repaint needed
                     }
                 }
             }
@@ -142,9 +165,9 @@ fn pick_session_interactive(sessions: &[crate::session::PersistedSession]) -> Op
                 // Redraw on resize
             }
             Err(_) => {
-                // Ctrl-C or read error → fresh session
-                write!(std::io::stderr(), "\r\x1b[0K").ok();
-                return None;
+                // Read error → fresh session
+                erase_frame(last_frame_lines);
+                return Some(Picked::Fresh);
             }
             _ => {}
         }
@@ -2201,15 +2224,27 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
 
             // If target is "latest" (the default when --resume is given without an arg),
             // and we're on an interactive TTY with workspace sessions, show the picker.
-            let effective_target = if target == "latest" && crate::tui::is_interactive_tty() {
+            // Skip the picker for scripted (-p) or web/daemon modes.
+            let effective_target = if target == "latest"
+                && crate::tui::is_interactive_tty()
+                && opts.prompt.is_none()
+            {
                 match store.list_workspace_sessions(&ws, 10) {
                     Ok(sessions) if !sessions.is_empty() => {
                         match pick_session_interactive(&sessions) {
-                            Some(id) => Some(id),
-                            None => {
+                            Some(Picked::Session(id)) => Some(id),
+                            Some(Picked::Fresh) => {
                                 // User chose fresh session — skip resume entirely
                                 eprintln!("Starting fresh session (no resume).");
                                 None
+                            }
+                            Some(Picked::Abort) => {
+                                // Ctrl-C: exit cleanly before any session/agent work
+                                return Ok(());
+                            }
+                            None => {
+                                // Picker failed — fall back to latest
+                                Some(target.clone())
                             }
                         }
                     }

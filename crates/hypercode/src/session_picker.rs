@@ -16,6 +16,8 @@ pub enum PickerAction {
     Select(usize),
     /// User wants to start a fresh session (Esc or 'q').
     Fresh,
+    /// User aborted the picker (Ctrl-C).
+    Abort,
     /// Redraw the picker (after navigation).
     Redraw,
 }
@@ -59,11 +61,17 @@ impl SessionPicker {
                 }
                 PickerAction::Redraw
             }
-            KeyCode::Enter => PickerAction::Select(self.selected),
+            KeyCode::Enter => {
+                if self.rows.is_empty() {
+                    PickerAction::Continue
+                } else {
+                    PickerAction::Select(self.selected)
+                }
+            }
             KeyCode::Esc => PickerAction::Fresh,
             KeyCode::Char('q') => PickerAction::Fresh,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                PickerAction::Fresh
+                PickerAction::Abort
             }
             _ => PickerAction::Continue,
         }
@@ -79,20 +87,20 @@ impl SessionPicker {
 
         // Top border with title
         let title_padded = format!(" {} ", title);
-        let border_len = title_padded.len().max(40);
+        let border_len = title_padded.chars().count().max(40);
         out.push_str(&format!("┌{}┐\n", "─".repeat(border_len)));
         out.push_str(&format!(
             "│{}{:>width$}│\n",
             title_padded,
             "",
-            width = border_len - title_padded.len()
+            width = border_len - title_padded.chars().count()
         ));
 
         // Rows
         let display_count = self.rows.len().min(max_rows);
         for (i, row) in self.rows.iter().enumerate().take(display_count) {
             if i == self.selected {
-                out.push_str(&format!("│\x1b[7m ▸ {}\x1b[0m│\n", row));
+                out.push_str(&format!("│\x1b[7m ▸ {}\x1b[0m\n", row));
             } else {
                 out.push_str(&format!("│   {}\n", row));
             }
@@ -177,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ctrl_c_returns_fresh() {
+    fn test_ctrl_c_returns_abort() {
         let mut picker = SessionPicker::new(vec!["session 1".to_string()]);
         let ctrl_c = KeyEvent {
             code: KeyCode::Char('c'),
@@ -185,12 +193,26 @@ mod tests {
             kind: KeyEventKind::Press,
             state: crossterm::event::KeyEventState::NONE,
         };
-        assert_eq!(picker.handle_key(ctrl_c), PickerAction::Fresh);
+        assert_eq!(picker.handle_key(ctrl_c), PickerAction::Abort);
         // Plain 'c' should still be Continue
         assert_eq!(
             picker.handle_key(key(KeyCode::Char('c'))),
             PickerAction::Continue
         );
+    }
+
+    #[test]
+    fn test_enter_without_navigation_selects_first() {
+        let mut picker = SessionPicker::new(vec!["session 1".to_string(), "session 2".to_string()]);
+        let action = picker.handle_key(key(KeyCode::Enter));
+        assert_eq!(action, PickerAction::Select(0));
+    }
+
+    #[test]
+    fn test_enter_on_empty_rows_continues() {
+        let mut picker = SessionPicker::new(vec![]);
+        let action = picker.handle_key(key(KeyCode::Enter));
+        assert_eq!(action, PickerAction::Continue);
     }
 
     #[test]
