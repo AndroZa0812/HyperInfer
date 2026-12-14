@@ -811,6 +811,25 @@ impl Agent {
         self.session_store.as_ref()
     }
 
+    /// Persist the current approval mode to the session store's ui_state_json.
+    /// Best-effort: ignores errors if the store is unavailable or the write fails.
+    pub fn persist_ui_state(&self) {
+        let (store, sid) = match (&self.session_store, &self.session_id) {
+            (Some(s), Some(id)) => (s, id),
+            _ => return,
+        };
+        let mode_str = match self.approval_mode() {
+            ApprovalMode::AutoApprove => "auto",
+            ApprovalMode::SmartSandbox => "smart",
+            ApprovalMode::ApproveMutations => "mutations",
+            ApprovalMode::ApproveAll => "all",
+            ApprovalMode::ChatOnly => "chat",
+            ApprovalMode::Plan => "plan",
+        };
+        let json = serde_json::json!({ "approval_mode": mode_str }).to_string();
+        let _ = store.update_ui_state(sid, &json);
+    }
+
     /// Get the current step index.
     pub fn current_step_index(&self) -> usize {
         self.step_index

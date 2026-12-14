@@ -45,6 +45,61 @@ pub struct UpdateCommand {
     pub yes: bool,
 }
 
+/// Parse an approval mode string (same mapping as the `--approval` flag).
+fn parse_approval_mode_str(s: &str) -> Option<ApprovalMode> {
+    match s {
+        "auto" => Some(ApprovalMode::AutoApprove),
+        "smart" => Some(ApprovalMode::SmartSandbox),
+        "mutations" => Some(ApprovalMode::ApproveMutations),
+        "all" => Some(ApprovalMode::ApproveAll),
+        "chat" => Some(ApprovalMode::ChatOnly),
+        "plan" => Some(ApprovalMode::Plan),
+        _ => None,
+    }
+}
+
+/// Restore approval mode from persisted ui_state JSON.
+/// Returns None for AutoApprove (never auto-restored), absent/invalid JSON, or unknown mode.
+fn approval_mode_from_ui_state(json: Option<&str>) -> Option<ApprovalMode> {
+    let json = json?;
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    let mode_str = val.get("approval_mode")?.as_str()?;
+    let mode = parse_approval_mode_str(mode_str)?;
+    // Safety rule: never auto-restore the most permissive mode.
+    if mode == ApprovalMode::AutoApprove {
+        return None;
+    }
+    Some(mode)
+}
+
+/// Format a single recent session line for listing.
+fn format_recent_session_line(session: &crate::session::PersistedSession) -> String {
+    let id_prefix = &session.id[..8.min(session.id.len())];
+    let title = if session.title.is_empty() {
+        "(untitled)".to_string()
+    } else {
+        session.title.clone()
+    };
+    let rel = relative_time_from(session.updated_at);
+    format!("  {}  {}  {}  {}", id_prefix, title, session.model, rel)
+}
+
+/// Format a relative time string from a UTC datetime.
+fn relative_time_from(dt: chrono::DateTime<chrono::Utc>) -> String {
+    let now = chrono::Utc::now();
+    let diff = now.signed_duration_since(dt);
+    let secs = diff.num_seconds();
+    if secs < 60 {
+        format!("{}s ago", secs)
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86400)
+    }
+}
+
 /// Parsed command-line options for the `hypercode` binary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CliOptions {
@@ -1648,6 +1703,8 @@ async fn run_one_prompt(
     let _ = args
         .update_tx
         .send(UiUpdate::ApprovalModeChanged(args.agent.approval_mode()));
+    // Persist the current approval mode to the session store.
+    args.agent.persist_ui_state();
     if !args.last_discovered.is_empty() {
         let mut models: Vec<String> = args.last_discovered.iter().map(|m| m.id.clone()).collect();
         models.push(args.agent.model().to_string());
@@ -2068,6 +2125,8 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         }
     };
 
+    let mut restored_history: Option<Vec<hyperinfer_core::ChatMessage>> = None;
+    let mut resumed = false;
     if let Some(ref target) = opts.resume {
         if let Some(ref store) = store {
             let ws = agent.workspace_root().to_string_lossy().to_string();
@@ -2077,6 +2136,15 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
                     Ok(Some(s)) => Some(s),
                     Ok(None) => {
                         eprintln!("No session found matching '{}'", target);
+                        // List recent sessions for this workspace
+                        if let Ok(recent) = store.list_workspace_sessions(&ws, 5) {
+                            if !recent.is_empty() {
+                                eprintln!("Recent sessions for this workspace:");
+                                for s in &recent {
+                                    eprintln!("{}", format_recent_session_line(s));
+                                }
+                            }
+                        }
                         None
                     }
                     Err(e) => {
@@ -2094,12 +2162,33 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
                     Ok(step) => {
                         agent.set_session_store(Some(store.clone()), Some(session.id.clone()));
                         let id_prefix = &session.id[..8.min(session.id.len())];
-                        eprintln!(
-                            "Resumed session {} (step {}, {} messages)",
-                            id_prefix,
-                            step,
-                            agent.history().len()
-                        );
+                        // Restore model if set in session
+                        if !session.model.is_empty() {
+                            agent.set_model(&session.model);
+                            eprintln!(
+                                "Resumed session {} (step {}, {} messages, model: {})",
+                                id_prefix,
+                                step,
+                                agent.history().len(),
+                                session.model
+                            );
+                        } else {
+                            eprintln!(
+                                "Resumed session {} (step {}, {} messages)",
+                                id_prefix,
+                                step,
+                                agent.history().len()
+                            );
+                        }
+                        // Restore approval mode from ui_state_json (never AutoApprove)
+                        if let Some(mode) =
+                            approval_mode_from_ui_state(session.ui_state_json.as_deref())
+                        {
+                            agent.set_approval_mode(mode);
+                        }
+                        // Keep history for TUI rebuild
+                        restored_history = Some(agent.history().to_vec());
+                        resumed = true;
                     }
                     Err(e) => {
                         eprintln!("Failed to resume session: {}", e);
@@ -2141,10 +2230,17 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             "HyperCode — Provider-Agnostic Coding Agent Harness",
             term_size,
         );
-        if crate::tui::animation_enabled(&|k| std::env::var(k).ok(), true) {
+        viewport.set_approval_mode(agent.approval_mode());
+        // Rebuild transcript from restored history if resuming
+        if resumed {
+            if let Some(history) = &restored_history {
+                viewport.rebuild_transcript_from_history(history);
+            }
+        }
+        // Banner animation only for new sessions (resumed opens at final frame)
+        if !resumed && crate::tui::animation_enabled(&|k| std::env::var(k).ok(), true) {
             viewport.start_banner_animation();
         }
-        viewport.set_approval_mode(agent.approval_mode());
         viewport.status_bar = format!(
             "Model: {} | Workspace: {} | Sandbox: {}",
             model,
@@ -3326,5 +3422,81 @@ mod tests {
             1,
             "backend never called for /quit or the prompt behind it"
         );
+    }
+
+    #[test]
+    fn test_approval_mode_from_ui_state_valid() {
+        let json = r#"{"approval_mode":"smart"}"#;
+        let mode = approval_mode_from_ui_state(Some(json));
+        assert_eq!(mode, Some(ApprovalMode::SmartSandbox));
+
+        let json = r#"{"approval_mode":"all"}"#;
+        let mode = approval_mode_from_ui_state(Some(json));
+        assert_eq!(mode, Some(ApprovalMode::ApproveAll));
+
+        let json = r#"{"approval_mode":"plan"}"#;
+        let mode = approval_mode_from_ui_state(Some(json));
+        assert_eq!(mode, Some(ApprovalMode::Plan));
+    }
+
+    #[test]
+    fn test_approval_mode_from_ui_state_auto_approve_returns_none() {
+        let json = r#"{"approval_mode":"auto"}"#;
+        let mode = approval_mode_from_ui_state(Some(json));
+        assert_eq!(mode, None, "AutoApprove should never be auto-restored");
+    }
+
+    #[test]
+    fn test_approval_mode_from_ui_state_invalid() {
+        assert_eq!(approval_mode_from_ui_state(None), None);
+        assert_eq!(approval_mode_from_ui_state(Some("")), None);
+        assert_eq!(approval_mode_from_ui_state(Some("garbage")), None);
+        assert_eq!(
+            approval_mode_from_ui_state(Some(r#"{"other":"field"}"#)),
+            None
+        );
+        assert_eq!(
+            approval_mode_from_ui_state(Some(r#"{"approval_mode":"unknown"}"#)),
+            None
+        );
+    }
+
+    #[test]
+    fn test_format_recent_session_line() {
+        let session = crate::session::PersistedSession {
+            id: "12345678-1234-1234-1234-123456789abc".to_string(),
+            title: "My Session".to_string(),
+            model: "gpt-4".to_string(),
+            workspace: "/tmp/ws".to_string(),
+            status: crate::session::SessionStatus::Active,
+            pending_approval: None,
+            ui_state_json: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let line = format_recent_session_line(&session);
+        assert!(line.starts_with("  12345678"));
+        assert!(line.contains("My Session"));
+        assert!(line.contains("gpt-4"));
+        assert!(line.contains("ago"));
+    }
+
+    #[test]
+    fn test_relative_time_from() {
+        let now = chrono::Utc::now();
+        let recent = relative_time_from(now);
+        assert!(recent.ends_with("ago"));
+
+        let minute_ago = now - chrono::Duration::minutes(5);
+        let rel = relative_time_from(minute_ago);
+        assert!(rel.contains("m ago"));
+
+        let hour_ago = now - chrono::Duration::hours(3);
+        let rel = relative_time_from(hour_ago);
+        assert!(rel.contains("h ago"));
+
+        let day_ago = now - chrono::Duration::days(2);
+        let rel = relative_time_from(day_ago);
+        assert!(rel.contains("d ago"));
     }
 }

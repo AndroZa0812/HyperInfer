@@ -350,6 +350,30 @@ impl SessionStore {
         Ok(steps)
     }
 
+    pub fn list_workspace_sessions(
+        &self,
+        workspace: &str,
+        limit: usize,
+    ) -> Result<Vec<PersistedSession>, SessionError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT * FROM sessions WHERE workspace = ?1 ORDER BY updated_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query(rusqlite::params![workspace, limit])?;
+        let mut sessions = Vec::new();
+        let mut row_iter = rows;
+        loop {
+            match row_iter.next() {
+                Ok(Some(row)) => {
+                    sessions.push(Self::row_to_session(row)?);
+                }
+                Ok(None) => break,
+                Err(e) => return Err(SessionError::Sqlite(e)),
+            }
+        }
+        Ok(sessions)
+    }
+
     pub fn park_approval(
         &self,
         session_id: &str,
