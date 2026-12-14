@@ -1080,6 +1080,11 @@ pub enum UiUpdate {
     /// A queued prompt has started processing (its user entry flips from
     /// queued to started).
     PromptStarted(String),
+    /// Rebuild the visible transcript from persisted session history
+    /// (resume): user/assistant/tool entries rendered as at exit.
+    RebuildTranscript {
+        messages: Vec<hyperinfer_core::ChatMessage>,
+    },
     /// Processing of one prompt finished. `should_exit` is `/quit`.
     TurnFinished {
         should_exit: bool,
@@ -2754,6 +2759,11 @@ impl UiLoopState {
                 self.live_assistant = None;
                 false
             }
+            UiUpdate::RebuildTranscript { messages } => {
+                viewport.rebuild_transcript_from_history(&messages);
+                self.live_assistant = None;
+                false
+            }
             UiUpdate::ApprovalModeChanged(mode) => {
                 viewport.set_approval_mode(mode);
                 false
@@ -4069,6 +4079,101 @@ mod tests {
         assert_eq!(osc52_sequence("hello"), "\x1b]52;c;aGVsbG8=\x07");
     }
 
+    #[test]
+    fn test_rebuild_transcript_from_history() {
+        use hyperinfer_core::{ChatMessage, MessageRole, ToolCall};
+        let msg = |role: MessageRole, content: &str| ChatMessage {
+            role,
+            content: content.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            content_parts: None,
+        };
+        let history = vec![
+            msg(MessageRole::System, "system prompt"),
+            msg(MessageRole::User, "hi"),
+            msg(MessageRole::Assistant, "# Title"),
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: String::new(),
+                tool_calls: Some(vec![ToolCall {
+                    id: "1".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
+                }]),
+                tool_call_id: None,
+                name: None,
+                content_parts: None,
+            },
+            ChatMessage {
+                role: MessageRole::Tool,
+                content: "file body".to_string(),
+                tool_calls: None,
+                tool_call_id: Some("1".to_string()),
+                name: Some("read_file".to_string()),
+                content_parts: None,
+            },
+            msg(MessageRole::User, "again"),
+        ];
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.rebuild_transcript_from_history(&history);
+        assert_eq!(vp.transcript.len(), 5, "system prompt skipped");
+        assert!(
+            vp.transcript.iter().all(|e| !e.queued),
+            "resumed entries never render queued"
+        );
+        let kinds: Vec<&str> = vp
+            .transcript
+            .iter()
+            .map(|e| match e.kind {
+                TranscriptKind::User => "user",
+                TranscriptKind::Assistant => "assistant",
+                TranscriptKind::ToolCall => "toolcall",
+                TranscriptKind::ToolResult => "toolresult",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["user", "assistant", "toolcall", "toolresult", "user"],
+            "{kinds:?}"
+        );
+        let frame = vp.render_frame();
+        assert!(
+            frame.contains("Title"),
+            "assistant markdown rendered: no raw #"
+        );
+        assert!(frame.contains("⚙"), "tool-call marker present");
+        assert!(frame.contains("✓"), "tool-result marker present");
+        let hist: Vec<&String> = vp.editor.history().iter().collect();
+        assert!(
+            hist.iter().any(|h| h.as_str() == "hi") && hist.iter().any(|h| h.as_str() == "again"),
+            "user messages repopulate editor recall: {hist:?}"
+        );
+    }
+
+    #[test]
+    fn test_rebuild_at_narrow_width_no_panic() {
+        use hyperinfer_core::{ChatMessage, MessageRole};
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 40, rows: 12 });
+        let history: Vec<ChatMessage> = (0..50)
+            .map(|i| ChatMessage {
+                role: if i % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                },
+                content: format!("message {} with some longer content to wrap", i),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                content_parts: None,
+            })
+            .collect();
+        vp.rebuild_transcript_from_history(&history);
+        let _ = vp.render_frame();
+    }
     #[test]
     fn test_ui_loop_turn_finished_drains_queue_then_idles() {
         let mut vp = loop_test_viewport();
