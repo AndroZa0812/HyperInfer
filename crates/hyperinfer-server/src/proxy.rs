@@ -750,30 +750,67 @@ fn resolve_provider(
         if let Some(p) = registry.get(&provider.to_string()) {
             return Ok(p);
         }
+        tracing::warn!(
+            provider = %provider,
+            "Provider not found in registry; falling back to default provider construction"
+        );
     }
 
+    let normalized_for_logging = normalized.clone();
     match provider {
-        Provider::Anthropic => AnthropicProvider::with_base_url(normalized)
-            .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
-            .map_err(|_| 500u16),
-        Provider::Gemini => GeminiProvider::with_base_url(normalized)
-            .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
-            .map_err(|_| 500u16),
+        Provider::Anthropic => {
+            AnthropicProvider::with_base_url_and_headers(normalized, extra_headers.to_vec())
+                .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+                .map_err(|e| {
+                    tracing::error!(
+                        provider = %provider,
+                        base_url = %normalized_for_logging,
+                        error = %e,
+                        "Failed to construct Anthropic provider"
+                    );
+                    500u16
+                })
+        }
+        Provider::Gemini => {
+            GeminiProvider::with_base_url_and_headers(normalized, extra_headers.to_vec())
+                .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+                .map_err(|e| {
+                    tracing::error!(
+                        provider = %provider,
+                        base_url = %normalized_for_logging,
+                        error = %e,
+                        "Failed to construct Gemini provider"
+                    );
+                    500u16
+                })
+        }
         Provider::Antigravity => GeminiProvider::antigravity_with_base_url(normalized)
             .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
-            .map_err(|_| 500u16),
+            .map_err(|e| {
+                tracing::error!(
+                    provider = %provider,
+                    base_url = %normalized_for_logging,
+                    error = %e,
+                    "Failed to construct Antigravity provider"
+                );
+                500u16
+            }),
         Provider::OpenAI | Provider::Other | Provider::Custom(_) => {
-            // Extra headers (e.g. an instance's x-opencode-session) apply on
-            // the OpenAI-compatible path via the headers-aware constructor.
-            // Anthropic/Gemini branches above intentionally ignore them:
-            // those provider types have no extra-headers constructor.
             OpenAiProvider::with_name_base_url_and_headers(
                 provider.to_string(),
                 normalized,
                 extra_headers.to_vec(),
             )
             .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
-            .map_err(|_| 500u16)
+            .map_err(|e| {
+                tracing::error!(
+                    provider = %provider,
+                    base_url = %normalized_for_logging,
+                    error = %e,
+                    "Failed to construct OpenAI-compatible provider"
+                );
+                500u16
+            })
         }
     }
 }
@@ -1225,6 +1262,46 @@ mod tests {
         )
         .expect("custom anthropic");
         assert_eq!(custom.name(), "anthropic");
+
+        // Extra headers should be passed through to Anthropic and Gemini providers.
+        let headers = vec![("x-gateway-session".to_string(), "ses_test".to_string())];
+        let anthropic_with_headers = resolve_provider(
+            &registry,
+            &Provider::Anthropic,
+            "https://api.anthropic.com/v1",
+            &headers,
+        )
+        .expect("anthropic with headers");
+        assert_eq!(anthropic_with_headers.name(), "anthropic");
+        // Headers bypass the cached registry entry (new instance created)
+        assert!(
+            !Arc::ptr_eq(&anthropic_with_headers, &registry.get("anthropic").unwrap()),
+            "anthropic with headers should not be the cached registry instance"
+        );
+
+        let gemini_with_headers = resolve_provider(
+            &registry,
+            &Provider::Gemini,
+            "https://generativelanguage.googleapis.com",
+            &headers,
+        )
+        .expect("gemini with headers");
+        assert_eq!(gemini_with_headers.name(), "gemini");
+        assert!(
+            !Arc::ptr_eq(&gemini_with_headers, &registry.get("gemini").unwrap()),
+            "gemini with headers should not be the cached registry instance"
+        );
+
+        // Verify that a missing provider in the registry falls back to default construction
+        let empty_registry = ProviderRegistry::new();
+        let fallback = resolve_provider(
+            &empty_registry,
+            &Provider::OpenAI,
+            "https://api.openai.com/v1",
+            &[],
+        )
+        .expect("fallback openai");
+        assert_eq!(fallback.name(), "openai");
     }
 
     #[test]

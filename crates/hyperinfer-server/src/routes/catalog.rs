@@ -21,8 +21,8 @@ use axum::{
     Json,
 };
 use hyperinfer_core::{
-    default_cache_path, Database, DiscoveredModel, ModelAccessGrant, ModelCatalog, ModelPricing,
-    ModelSpec, ProviderInstance, DEFAULT_CACHE_TTL_SECS, DEFAULT_CATALOG_URL,
+    default_cache_path, Database, DbError, DiscoveredModel, ModelAccessGrant, ModelCatalog,
+    ModelPricing, ModelSpec, ProviderInstance, DEFAULT_CACHE_TTL_SECS, DEFAULT_CATALOG_URL,
 };
 
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,12 @@ use crate::proxy::validate_api_key;
 /// Resolves a saved provider instance by id (wired from `AppState.db` in
 /// `build_router` so discovery can use the saved credential server-side).
 pub type ProviderInstanceResolver = Arc<
-    dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<ProviderInstance>> + Send>> + Send + Sync,
+    dyn Fn(
+            String,
+        )
+            -> Pin<Box<dyn Future<Output = Result<Option<ProviderInstance>, DbError>> + Send>>
+        + Send
+        + Sync,
 >;
 
 #[derive(Clone, Default)]
@@ -509,9 +514,10 @@ fn resolve_env_key(provider: &str, api_key_ref: Option<&str>) -> Option<String> 
 async fn discover_anthropic_models(
     api_key: Option<&str>,
     base_url: &str,
+    extra_headers: &[(String, String)],
 ) -> Result<super::discovery::LocalDiscoveryResult, (axum::http::StatusCode, String)> {
-    let provider = if base_url != "https://api.anthropic.com" {
-        anthropic::AnthropicProvider::with_base_url(base_url)
+    let provider = if base_url != "https://api.anthropic.com" || !extra_headers.is_empty() {
+        anthropic::AnthropicProvider::with_base_url_and_headers(base_url, extra_headers.to_vec())
     } else {
         anthropic::AnthropicProvider::new()
     }
@@ -542,18 +548,20 @@ async fn discover_anthropic_models(
 async fn discover_gemini_models(
     api_key: Option<&str>,
     base_url: &str,
+    extra_headers: &[(String, String)],
 ) -> Result<super::discovery::LocalDiscoveryResult, (axum::http::StatusCode, String)> {
-    let provider = if base_url != "https://generativelanguage.googleapis.com" {
-        gemini::GeminiProvider::with_base_url(base_url)
-    } else {
-        gemini::GeminiProvider::new()
-    }
-    .map_err(|e| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to build Gemini provider: {e}"),
-        )
-    })?;
+    let provider =
+        if base_url != "https://generativelanguage.googleapis.com" || !extra_headers.is_empty() {
+            gemini::GeminiProvider::with_base_url_and_headers(base_url, extra_headers.to_vec())
+        } else {
+            gemini::GeminiProvider::new()
+        }
+        .map_err(|e| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to build Gemini provider: {e}"),
+            )
+        })?;
 
     let key = api_key.unwrap_or("");
     let models = provider.list_models(key).await.map_err(|e| {
@@ -594,15 +602,31 @@ pub async fn discover_provider_models(
                 }
             };
             match resolver(id.clone()).await {
-                Some(instance) => {
+                Ok(Some(instance)) => {
                     if !instance.is_active {
                         return (StatusCode::BAD_REQUEST, "provider instance is inactive")
                             .into_response();
                     }
                     Some(instance)
                 }
-                None => {
+                Ok(None) => {
                     return (StatusCode::NOT_FOUND, "provider instance not found").into_response()
+                }
+                Err(DbError::InvalidUuid) => {
+                    return (StatusCode::BAD_REQUEST, "invalid provider instance id")
+                        .into_response()
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        instance_id = %id,
+                        "provider instance lookup failed"
+                    );
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "provider instance lookup failed",
+                    )
+                        .into_response();
                 }
             }
         }
@@ -698,12 +722,12 @@ pub async fn discover_provider_models(
 
     // Perform discovery
     let discovery_result = if provider_name == "anthropic" {
-        match discover_anthropic_models(api_key.as_deref(), &base_url).await {
+        match discover_anthropic_models(api_key.as_deref(), &base_url, &extra_headers).await {
             Ok(result) => result,
             Err((status, msg)) => return (status, msg).into_response(),
         }
     } else if provider_name == "gemini" || provider_name == "google" {
-        match discover_gemini_models(api_key.as_deref(), &base_url).await {
+        match discover_gemini_models(api_key.as_deref(), &base_url, &extra_headers).await {
             Ok(result) => result,
             Err((status, msg)) => return (status, msg).into_response(),
         }

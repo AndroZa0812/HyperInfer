@@ -1,4 +1,5 @@
 use super::provider_trait::LlmProvider;
+use super::reserved_headers::is_universally_reserved_header;
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use hyperinfer_core::{
@@ -42,6 +43,7 @@ impl OpenAiProvider {
         extra_headers: Vec<(String, String)>,
     ) -> Result<Self, reqwest::Error> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
+        // Filter both universal and OpenAI-specific reserved headers in one pass
         let extra_headers = extra_headers
             .into_iter()
             .filter(|(name, _)| !is_reserved_extra_header(name))
@@ -63,23 +65,15 @@ impl OpenAiProvider {
 }
 
 fn is_reserved_extra_header(name: &str) -> bool {
+    // Universal reserved headers (shared across all providers)
+    if is_universally_reserved_header(name) {
+        return true;
+    }
+    // OpenAI-specific: we set these ourselves
+    let lower = name.to_ascii_lowercase();
     matches!(
-        name.to_ascii_lowercase().as_str(),
-        "authorization"
-            | "proxy-authorization"
-            | "host"
-            | "content-length"
-            | "content-type"
-            | "content-encoding"
-            | "transfer-encoding"
-            | "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "te"
-            | "trailer"
-            | "upgrade"
-            | "cookie"
-            | "set-cookie"
+        lower.as_str(),
+        "content-encoding" | "keep-alive" | "proxy-authenticate" | "te" | "trailer" | "upgrade"
     )
 }
 

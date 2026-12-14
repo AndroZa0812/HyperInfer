@@ -101,7 +101,7 @@ use crate::state::AppState;
 const RESERVED_INSTANCE_NAMES: &[&str] = &["openai", "anthropic", "gemini", "antigravity", "other"];
 
 /// Admin view of a provider instance: everything except the secret itself.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ProviderInstanceView {
     pub id: String,
     pub name: String,
@@ -112,7 +112,9 @@ pub struct ProviderInstanceView {
     pub masked_hint: Option<String>,
     pub headers: Option<serde_json::Value>,
     pub is_active: bool,
+    #[schema(value_type = String)]
     pub created_at: DateTime<Utc>,
+    #[schema(value_type = String)]
     pub updated_at: DateTime<Utc>,
 }
 
@@ -334,12 +336,12 @@ fn map_db_error(e: DbError, not_found: &'static str) -> axum::response::Response
     }
 }
 
-/// `GET /v1/admin/provider-instances` — list configured provider instances.
+/// `GET /v1/admin/provider-instances` — list all instances (masked).
 #[utoipa::path(
     get,
     path = "/v1/admin/provider-instances",
     responses(
-        (status = 200, description = "List of provider instances"),
+        (status = 200, description = "List of provider instances", body = Vec<ProviderInstanceView>),
         (status = 403, description = "Admin access required")
     ),
     tag = "providers"
@@ -364,7 +366,7 @@ pub async fn list_provider_instances<D: Database, C: ConfigStore>(
     path = "/v1/admin/provider-instances/{id}",
     params(("id" = String, Path, description = "Provider instance ID")),
     responses(
-        (status = 200, description = "Provider instance found"),
+        (status = 200, description = "Provider instance found", body = ProviderInstanceView),
         (status = 403, description = "Admin access required"),
         (status = 404, description = "Provider instance not found")
     ),
@@ -387,7 +389,7 @@ pub async fn get_provider_instance<D: Database, C: ConfigStore>(
     post,
     path = "/v1/admin/provider-instances",
     responses(
-        (status = 201, description = "Provider instance created"),
+        (status = 201, description = "Provider instance created", body = ProviderInstanceView),
         (status = 400, description = "Invalid request"),
         (status = 403, description = "Admin access required"),
         (status = 409, description = "Name already exists")
@@ -430,7 +432,7 @@ pub async fn create_provider_instance<D: Database, C: ConfigStore>(
     path = "/v1/admin/provider-instances/{id}",
     params(("id" = String, Path, description = "Provider instance ID")),
     responses(
-        (status = 200, description = "Provider instance updated"),
+        (status = 200, description = "Provider instance updated", body = ProviderInstanceView),
         (status = 400, description = "Invalid request"),
         (status = 403, description = "Admin access required"),
         (status = 404, description = "Provider instance not found"),
@@ -491,7 +493,7 @@ pub async fn delete_provider_instance<D: Database, C: ConfigStore>(
 /// Client-visible summary of a configured instance: visibility only —
 /// deliberately carries NO `base_url`, `masked_hint`, `api_key_ref`, or
 /// `headers` (internal topology stays admin-only).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct PublicProviderInstanceView {
     pub name: String,
     pub preset_id: Option<String>,
@@ -915,5 +917,44 @@ mod tests {
             .add_header("Authorization", auth(&admin_token))
             .await;
         assert_eq!(resp.status_code(), 404);
+    }
+
+    #[test]
+    fn test_openapi_provider_instance_schemas_registered() {
+        use crate::routes::ApiDoc;
+        use utoipa::OpenApi;
+
+        let doc = ApiDoc::openapi();
+        let json = doc.to_json().expect("failed to serialize OpenAPI doc");
+
+        // Both view schemas must be registered in components.schemas
+        assert!(
+            json.contains("ProviderInstanceView"),
+            "ProviderInstanceView schema not found in OpenAPI doc"
+        );
+        assert!(
+            json.contains("PublicProviderInstanceView"),
+            "PublicProviderInstanceView schema not found in OpenAPI doc"
+        );
+
+        // Admin list endpoint must reference ProviderInstanceView in its response
+        let doc: serde_json::Value =
+            serde_json::from_str(&json).expect("OpenAPI doc must be valid JSON");
+        let list_response =
+            &doc["paths"]["/v1/admin/provider-instances"]["get"]["responses"]["200"];
+        let list_response_str = list_response.to_string();
+        assert!(
+            list_response_str.contains("ProviderInstanceView"),
+            "list_provider_instances response does not reference ProviderInstanceView: {list_response_str}"
+        );
+
+        // Admin get endpoint must reference ProviderInstanceView in its response
+        let get_response =
+            &doc["paths"]["/v1/admin/provider-instances/{id}"]["get"]["responses"]["200"];
+        let get_response_str = get_response.to_string();
+        assert!(
+            get_response_str.contains("ProviderInstanceView"),
+            "get_provider_instance response does not reference ProviderInstanceView: {get_response_str}"
+        );
     }
 }

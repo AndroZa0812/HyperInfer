@@ -282,7 +282,7 @@ async fn test_discover_via_saved_provider_instance_resolves_secret_server_side()
     )
     .with_provider_resolver(std::sync::Arc::new(move |id| {
         let db = db_for_resolver.clone();
-        Box::pin(async move { db.get_provider_instance(&id).await.ok().flatten() })
+        Box::pin(async move { db.get_provider_instance(&id).await })
     }));
 
     let jwt_secret = "test-secret-12345678901234567890";
@@ -376,7 +376,7 @@ async fn test_discover_via_custom_keyless_local_instance() {
     )
     .with_provider_resolver(std::sync::Arc::new(move |id| {
         let db = db_for_resolver.clone();
-        Box::pin(async move { db.get_provider_instance(&id).await.ok().flatten() })
+        Box::pin(async move { db.get_provider_instance(&id).await })
     }));
 
     let jwt_secret = "test-secret-12345678901234567890";
@@ -607,4 +607,94 @@ async fn test_localhost_blocked_without_env() {
     let body = resp.text();
     assert!(body.contains("ALLOW_LOCALHOST_UPSTREAMS"));
     drop(_guard);
+}
+
+#[tokio::test]
+async fn test_discover_resolver_invalid_uuid_returns_400() {
+    let catalog_state = crate::routes::catalog::CatalogState::with_catalog(
+        hyperinfer_core::catalog::ModelCatalog::default(),
+    )
+    .with_provider_resolver(std::sync::Arc::new(move |_id| {
+        Box::pin(async move { Err(hyperinfer_core::DbError::InvalidUuid) })
+    }));
+
+    let jwt_secret = "test-secret-12345678901234567890";
+    let app = Router::new()
+        .route(
+            "/v1/admin/catalog/discover",
+            post(crate::routes::catalog::discover_provider_models),
+        )
+        .layer(middleware::from_fn_with_state(
+            std::sync::Arc::new(jwt_secret.to_string()),
+            auth_middleware,
+        ))
+        .with_state(catalog_state);
+    let server = TestServer::new(app);
+
+    let user = User {
+        id: "test-user".to_string(),
+        team_id: "test-team".to_string(),
+        email: "test@example.com".to_string(),
+        role: "admin".to_string(),
+        password_hash: None,
+        created_at: Utc::now(),
+    };
+    let token = create_auth_token(&user, jwt_secret, 3600).unwrap();
+
+    let resp = server
+        .post("/v1/admin/catalog/discover")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(&serde_json::json!({
+            "provider": "openai",
+            "provider_instance_id": "not-a-uuid"
+        }))
+        .await;
+    assert_eq!(resp.status_code(), 400);
+    let body = resp.text();
+    assert!(body.contains("invalid provider instance id"));
+}
+
+#[tokio::test]
+async fn test_discover_resolver_db_error_returns_503() {
+    let catalog_state = crate::routes::catalog::CatalogState::with_catalog(
+        hyperinfer_core::catalog::ModelCatalog::default(),
+    )
+    .with_provider_resolver(std::sync::Arc::new(move |_id| {
+        Box::pin(async move { Err(hyperinfer_core::DbError::Sqlx(sqlx::Error::PoolTimedOut)) })
+    }));
+
+    let jwt_secret = "test-secret-12345678901234567890";
+    let app = Router::new()
+        .route(
+            "/v1/admin/catalog/discover",
+            post(crate::routes::catalog::discover_provider_models),
+        )
+        .layer(middleware::from_fn_with_state(
+            std::sync::Arc::new(jwt_secret.to_string()),
+            auth_middleware,
+        ))
+        .with_state(catalog_state);
+    let server = TestServer::new(app);
+
+    let user = User {
+        id: "test-user".to_string(),
+        team_id: "test-team".to_string(),
+        email: "test@example.com".to_string(),
+        role: "admin".to_string(),
+        password_hash: None,
+        created_at: Utc::now(),
+    };
+    let token = create_auth_token(&user, jwt_secret, 3600).unwrap();
+
+    let resp = server
+        .post("/v1/admin/catalog/discover")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(&serde_json::json!({
+            "provider": "openai",
+            "provider_instance_id": "some-uuid"
+        }))
+        .await;
+    assert_eq!(resp.status_code(), 503);
+    let body = resp.text();
+    assert!(body.contains("provider instance lookup failed"));
 }

@@ -2,6 +2,7 @@
 
 pub mod provider_trait;
 pub mod registry;
+pub mod reserved_headers;
 
 #[cfg(feature = "anthropic")]
 pub mod anthropic;
