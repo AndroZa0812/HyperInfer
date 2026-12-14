@@ -117,7 +117,7 @@ fn pick_session_interactive(sessions: &[crate::session::PersistedSession]) -> Op
         .map(|s| {
             let line = format_recent_session_line(s);
             if line.chars().count() > row_width {
-                let mut out: String = line.chars().take(row_width - 1).collect();
+                let mut out: String = line.chars().take(row_width.saturating_sub(1)).collect();
                 out.push('…');
                 out
             } else {

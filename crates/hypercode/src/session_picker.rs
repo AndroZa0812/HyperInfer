@@ -26,6 +26,9 @@ pub enum PickerAction {
 pub struct SessionPicker {
     rows: Vec<String>,
     selected: usize,
+    /// Number of rows visible in the current render (set by render()).
+    /// When rows.len() > visible_rows, navigation wraps within the visible window.
+    visible_rows: usize,
 }
 
 impl SessionPicker {
@@ -33,7 +36,12 @@ impl SessionPicker {
     /// The first row is selected by default.
     pub fn new(rows: Vec<String>) -> Self {
         let selected = 0;
-        Self { rows, selected }
+        let visible_rows = rows.len();
+        Self {
+            rows,
+            selected,
+            visible_rows,
+        }
     }
 
     /// Handle a key event and return the resulting action.
@@ -43,8 +51,9 @@ impl SessionPicker {
                 if self.rows.is_empty() {
                     return PickerAction::Continue;
                 }
+                let limit = self.visible_rows;
                 if self.selected == 0 {
-                    self.selected = self.rows.len() - 1;
+                    self.selected = limit - 1;
                 } else {
                     self.selected -= 1;
                 }
@@ -54,7 +63,8 @@ impl SessionPicker {
                 if self.rows.is_empty() {
                     return PickerAction::Continue;
                 }
-                if self.selected == self.rows.len() - 1 {
+                let limit = self.visible_rows;
+                if self.selected == limit - 1 {
                     self.selected = 0;
                 } else {
                     self.selected += 1;
@@ -82,7 +92,9 @@ impl SessionPicker {
     /// Shows at most `max_rows` entries; if there are more, appends a
     /// "… and N more" line. The selected row is marked with `▸` in
     /// reverse video.
-    pub fn render(&self, title: &str, max_rows: usize) -> String {
+    pub fn render(&mut self, title: &str, max_rows: usize) -> String {
+        // Update visible_rows so navigation wraps within the visible window
+        self.visible_rows = self.rows.len().min(max_rows);
         let mut out = String::new();
 
         // Top border with title
@@ -226,7 +238,7 @@ mod tests {
 
     #[test]
     fn test_render_contains_marker_and_footer() {
-        let picker = SessionPicker::new(vec!["session 1".to_string(), "session 2".to_string()]);
+        let mut picker = SessionPicker::new(vec!["session 1".to_string(), "session 2".to_string()]);
         let rendered = picker.render("Resume session", 10);
         assert!(rendered.contains("▸"));
         assert!(rendered.contains("↑/↓ select · Enter resume · Esc new session"));
@@ -237,8 +249,26 @@ mod tests {
     #[test]
     fn test_render_overflow_indicator() {
         let rows: Vec<String> = (1..=15).map(|i| format!("session {}", i)).collect();
-        let picker = SessionPicker::new(rows);
+        let mut picker = SessionPicker::new(rows);
         let rendered = picker.render("Resume session", 10);
         assert!(rendered.contains("… and 5 more"));
+    }
+
+    #[test]
+    fn test_navigation_clamped_to_visible_window() {
+        // 15 rows, render with max 10 visible
+        let rows: Vec<String> = (1..=15).map(|i| format!("session {}", i)).collect();
+        let mut picker = SessionPicker::new(rows);
+        picker.render("Resume session", 10);
+
+        // Navigate down past index 9 should wrap to 0
+        for _ in 0..10 {
+            picker.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(picker.selected_index(), 0);
+
+        // Navigate up from 0 should wrap to 9 (not 14)
+        picker.handle_key(key(KeyCode::Up));
+        assert_eq!(picker.selected_index(), 9);
     }
 }
