@@ -1080,6 +1080,11 @@ pub enum UiUpdate {
     /// A queued prompt has started processing (its user entry flips from
     /// queued to started).
     PromptStarted(String),
+    /// Rebuild the visible transcript from persisted session history
+    /// (resume): user/assistant/tool entries rendered as at exit.
+    RebuildTranscript {
+        messages: Vec<hyperinfer_core::ChatMessage>,
+    },
     /// Processing of one prompt finished. `should_exit` is `/quit`.
     TurnFinished {
         should_exit: bool,
@@ -1808,6 +1813,47 @@ impl TuiViewport {
     pub fn scroll_to_bottom(&mut self) {
         self.scroll_offset = 0;
         self.hover_scroll_bottom = false;
+    }
+
+    /// Rebuild the transcript from persisted chat history.
+    ///
+    /// Rebuild the visible transcript from persisted history (resume).
+    /// Reuses the live event formatting (tool-call previews, tool-result
+    /// bodies) so a resumed view matches what the session showed before
+    /// exit. System messages (the prompt) are skipped; user messages also
+    /// repopulate editor recall. Leaves the view pinned to the bottom.
+    pub fn rebuild_transcript_from_history(&mut self, history: &[hyperinfer_core::ChatMessage]) {
+        self.clear_transcript();
+        for msg in history {
+            match msg.role {
+                hyperinfer_core::MessageRole::System => {}
+                hyperinfer_core::MessageRole::User => {
+                    let idx = self.push_user(&msg.content);
+                    self.mark_user_started(idx);
+                    self.editor.push_history(msg.content.clone());
+                }
+                hyperinfer_core::MessageRole::Assistant => {
+                    // Prose first, then tool calls — matches live AssistantResponse ordering
+                    if !msg.content.trim().is_empty() {
+                        self.push_entry(TranscriptKind::Assistant, &msg.content);
+                    }
+                    if let Some(tool_calls) = &msg.tool_calls {
+                        for call in tool_calls {
+                            self.push_entry(
+                                TranscriptKind::ToolCall,
+                                crate::cli::format_tool_call_preview(call),
+                            );
+                        }
+                    }
+                }
+                hyperinfer_core::MessageRole::Tool => {
+                    let name = msg.name.clone().unwrap_or_else(|| "tool".to_string());
+                    let first = msg.content.lines().next().unwrap_or("").to_string();
+                    self.push_entry(TranscriptKind::ToolResult, format!("{} → {}", name, first));
+                }
+            }
+        }
+        self.scroll_offset = 0;
     }
 
     /// Compute the screen rect of the scroll-to-bottom button for hit-testing.
@@ -2712,6 +2758,11 @@ impl UiLoopState {
             }
             UiUpdate::ClearTranscript => {
                 viewport.clear_transcript();
+                self.live_assistant = None;
+                false
+            }
+            UiUpdate::RebuildTranscript { messages } => {
+                viewport.rebuild_transcript_from_history(&messages);
                 self.live_assistant = None;
                 false
             }
@@ -4030,6 +4081,112 @@ mod tests {
         assert_eq!(osc52_sequence("hello"), "\x1b]52;c;aGVsbG8=\x07");
     }
 
+    #[test]
+    fn test_rebuild_transcript_from_history() {
+        use hyperinfer_core::{ChatMessage, MessageRole, ToolCall};
+        let msg = |role: MessageRole, content: &str| ChatMessage {
+            role,
+            content: content.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            content_parts: None,
+        };
+        let history = vec![
+            msg(MessageRole::System, "system prompt"),
+            msg(MessageRole::User, "hi"),
+            msg(MessageRole::Assistant, "# Title"),
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "Let me read that file.".to_string(),
+                tool_calls: Some(vec![ToolCall {
+                    id: "1".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
+                }]),
+                tool_call_id: None,
+                name: None,
+                content_parts: None,
+            },
+            ChatMessage {
+                role: MessageRole::Tool,
+                content: "file body".to_string(),
+                tool_calls: None,
+                tool_call_id: Some("1".to_string()),
+                name: Some("read_file".to_string()),
+                content_parts: None,
+            },
+            msg(MessageRole::User, "again"),
+        ];
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.rebuild_transcript_from_history(&history);
+        assert_eq!(
+            vp.transcript.len(),
+            6,
+            "system prompt skipped, prose+toolcall both shown"
+        );
+        assert!(
+            vp.transcript.iter().all(|e| !e.queued),
+            "resumed entries never render queued"
+        );
+        let kinds: Vec<&str> = vp
+            .transcript
+            .iter()
+            .map(|e| match e.kind {
+                TranscriptKind::User => "user",
+                TranscriptKind::Assistant => "assistant",
+                TranscriptKind::ToolCall => "toolcall",
+                TranscriptKind::ToolResult => "toolresult",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "user",
+                "assistant",
+                "assistant",
+                "toolcall",
+                "toolresult",
+                "user"
+            ],
+            "{kinds:?}"
+        );
+        let frame = vp.render_frame();
+        assert!(
+            frame.contains("Title"),
+            "assistant markdown rendered: no raw #"
+        );
+        assert!(frame.contains("⚙"), "tool-call marker present");
+        assert!(frame.contains("✓"), "tool-result marker present");
+        let hist: Vec<&String> = vp.editor.history().iter().collect();
+        assert!(
+            hist.iter().any(|h| h.as_str() == "hi") && hist.iter().any(|h| h.as_str() == "again"),
+            "user messages repopulate editor recall: {hist:?}"
+        );
+    }
+
+    #[test]
+    fn test_rebuild_at_narrow_width_no_panic() {
+        use hyperinfer_core::{ChatMessage, MessageRole};
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 40, rows: 12 });
+        let history: Vec<ChatMessage> = (0..50)
+            .map(|i| ChatMessage {
+                role: if i % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                },
+                content: format!("message {} with some longer content to wrap", i),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                content_parts: None,
+            })
+            .collect();
+        vp.rebuild_transcript_from_history(&history);
+        let _ = vp.render_frame();
+    }
     #[test]
     fn test_ui_loop_turn_finished_drains_queue_then_idles() {
         let mut vp = loop_test_viewport();

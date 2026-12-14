@@ -486,3 +486,89 @@ impl ChatBackend for MockResumeBackend {
         Ok(Box::pin(stream::once(async move { Ok(chunk) })))
     }
 }
+
+#[test]
+fn test_update_ui_state_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("test_ui_state.db");
+    let store = SessionStore::open(&path).unwrap();
+
+    let session = make_test_session("ui-state-test", "/tmp/ws");
+    store.upsert_session(&session).unwrap();
+
+    // Update ui_state
+    let json = r#"{"approval_mode":"smart"}"#;
+    store.update_ui_state("ui-state-test", json).unwrap();
+
+    // Read back
+    let loaded = store.get_session("ui-state-test").unwrap().unwrap();
+    assert_eq!(loaded.ui_state_json, Some(json.to_string()));
+
+    // Update again
+    let json2 = r#"{"approval_mode":"plan"}"#;
+    store.update_ui_state("ui-state-test", json2).unwrap();
+    let loaded2 = store.get_session("ui-state-test").unwrap().unwrap();
+    assert_eq!(loaded2.ui_state_json, Some(json2.to_string()));
+}
+
+#[test]
+fn test_list_workspace_sessions() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("test_list_ws.db");
+    let store = SessionStore::open(&path).unwrap();
+
+    // Insert sessions for two workspaces with distinct timestamps
+    let now = Utc::now();
+    let older = now - chrono::Duration::seconds(60);
+    let s1 = PersistedSession {
+        id: "ws1-a".to_string(),
+        title: "Older session".to_string(),
+        model: "test-model".to_string(),
+        workspace: "/tmp/ws1".to_string(),
+        status: SessionStatus::Active,
+        pending_approval: None,
+        ui_state_json: None,
+        created_at: older,
+        updated_at: older,
+    };
+    store.upsert_session(&s1).unwrap();
+
+    let s2 = PersistedSession {
+        id: "ws1-b".to_string(),
+        title: "Newer session".to_string(),
+        model: "test-model".to_string(),
+        workspace: "/tmp/ws1".to_string(),
+        status: SessionStatus::Active,
+        pending_approval: None,
+        ui_state_json: None,
+        created_at: now,
+        updated_at: now,
+    };
+    store.upsert_session(&s2).unwrap();
+
+    let s3 = make_test_session("ws2-a", "/tmp/ws2");
+    store.upsert_session(&s3).unwrap();
+
+    // List ws1 - should get 2 sessions, newest first (ORDER BY updated_at DESC)
+    let ws1_sessions = store.list_workspace_sessions("/tmp/ws1", 10).unwrap();
+    assert_eq!(ws1_sessions.len(), 2);
+    assert!(ws1_sessions.iter().all(|s| s.workspace == "/tmp/ws1"));
+    assert_eq!(ws1_sessions[0].id, "ws1-b", "newer session should be first");
+    assert_eq!(
+        ws1_sessions[1].id, "ws1-a",
+        "older session should be second"
+    );
+
+    // List ws2 - should get 1 session
+    let ws2_sessions = store.list_workspace_sessions("/tmp/ws2", 10).unwrap();
+    assert_eq!(ws2_sessions.len(), 1);
+    assert_eq!(ws2_sessions[0].id, "ws2-a");
+
+    // Limit test
+    let limited = store.list_workspace_sessions("/tmp/ws1", 1).unwrap();
+    assert_eq!(limited.len(), 1);
+
+    // Empty workspace
+    let empty = store.list_workspace_sessions("/tmp/ws3", 10).unwrap();
+    assert_eq!(empty.len(), 0);
+}
