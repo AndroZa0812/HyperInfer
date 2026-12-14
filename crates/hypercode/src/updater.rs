@@ -5,6 +5,7 @@
 //! All network paths degrade silently: a failed check never blocks or
 //! crashes a session.
 
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,6 +18,12 @@ pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 
 /// How long a cached update-check result stays fresh.
 pub const UPDATE_CHECK_TTL_SECS: i64 = 24 * 60 * 60;
+
+/// Maximum bytes to download for a release asset (256 MB).
+pub const DOWNLOAD_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum number of download attempts before giving up.
+pub const DOWNLOAD_ATTEMPTS: u32 = 3;
 
 /// The hypercode version this binary was built as.
 pub fn current_version() -> &'static str {
@@ -306,29 +313,112 @@ pub fn asset_name(version: &str, target: &str) -> String {
     }
 }
 
-/// Download a file over HTTPS with the hypercode user agent.
+/// Download a file over HTTPS with the hypercode user agent, retrying on
+/// transient failures and enforcing a size cap.
 pub async fn download_bytes(url: &str) -> Result<Vec<u8>, UpdateError> {
+    download_bytes_with_cap(url, DOWNLOAD_MAX_BYTES).await
+}
+
+/// Internal download with an injectable size cap (for tests).
+async fn download_bytes_with_cap(url: &str, max_bytes: usize) -> Result<Vec<u8>, UpdateError> {
+    download_bytes_with_cap_and_backoff(url, max_bytes, std::time::Duration::from_secs(2)).await
+}
+
+/// Internal download with injectable size cap and backoff (for tests).
+async fn download_bytes_with_cap_and_backoff(
+    url: &str,
+    max_bytes: usize,
+    backoff_base: std::time::Duration,
+) -> Result<Vec<u8>, UpdateError> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| UpdateError::Http(e.to_string()))?;
-    let resp = client
-        .get(url)
-        .header("User-Agent", format!("hypercode/{}", current_version()))
-        .send()
-        .await
-        .map_err(|e| UpdateError::Http(e.to_string()))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(UpdateError::Api {
-            status: status.as_u16(),
-            message: url.to_string(),
-        });
+
+    let mut last_err = None;
+    'attempts: for attempt in 1..=DOWNLOAD_ATTEMPTS {
+        if attempt > 1 {
+            // Exponential backoff: base, base*2, base*4...
+            let multiplier = 1u64 << (attempt - 2);
+            let backoff = std::time::Duration::from_millis(
+                backoff_base.as_millis().saturating_mul(multiplier as u128) as u64,
+            );
+            tokio::time::sleep(backoff).await;
+        }
+
+        let resp = client
+            .get(url)
+            .header("User-Agent", format!("hypercode/{}", current_version()))
+            .send()
+            .await;
+
+        match resp {
+            Ok(resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    // 4xx (except 429) is non-retriable; 5xx is retriable
+                    if status.is_client_error() && status.as_u16() != 429 {
+                        return Err(UpdateError::Api {
+                            status: status.as_u16(),
+                            message: url.to_string(),
+                        });
+                    }
+                    last_err = Some(UpdateError::Api {
+                        status: status.as_u16(),
+                        message: url.to_string(),
+                    });
+                    continue 'attempts;
+                }
+
+                // Check Content-Length header if present
+                if let Some(len) = resp.content_length() {
+                    if len > max_bytes as u64 {
+                        return Err(UpdateError::Http(format!(
+                            "download of {url} exceeded size cap ({len} > {max_bytes} bytes)"
+                        )));
+                    }
+                }
+
+                // Collect bytes with size tracking
+                let mut bytes = Vec::new();
+                let mut stream = resp.bytes_stream();
+                while let Some(chunk) = stream.next().await {
+                    match chunk {
+                        Ok(chunk) => {
+                            // Use saturating_add to prevent overflow on 32-bit
+                            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                                return Err(UpdateError::Http(format!(
+                                    "download of {url} exceeded size cap (> {max_bytes} bytes)"
+                                )));
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Err(e) => {
+                            // Mid-stream body errors (e.g. "error decoding response body")
+                            // are transient — retry the whole download.
+                            last_err = Some(UpdateError::Http(e.to_string()));
+                            continue 'attempts;
+                        }
+                    }
+                }
+                return Ok(bytes);
+            }
+            Err(e) => {
+                // Network/timeout/decode errors are retriable
+                last_err = Some(UpdateError::Http(e.to_string()));
+            }
+        }
     }
-    resp.bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| UpdateError::Http(e.to_string()))
+
+    // All attempts failed
+    let err_msg = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "unknown error".to_string());
+    Err(UpdateError::Http(format!(
+        "failed to download {url} after {DOWNLOAD_ATTEMPTS} attempts: {err_msg}. \
+         Re-run with `hypercode update --version <x>` or use the install script \
+         (curl -fsSL https://raw.githubusercontent.com/AndroZa0812/HyperInfer/main/scripts/install.sh | sh)"
+    )))
 }
 
 /// Verify `data` against the `asset` line of a SHA256SUMS file.
