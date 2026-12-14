@@ -1,5 +1,7 @@
 //! Terminal UI, CLI argument parsing, interactive approval prompt, and REPL loop for `hypercode`.
 
+use std::io::IsTerminal;
+
 use crate::a2a::A2aServer;
 use crate::agent::{
     Agent, AgentConfig, AgentError, AgentEvent, ApprovalHandler, ApprovalMode, EventSink,
@@ -104,8 +106,25 @@ fn pick_session_interactive(sessions: &[crate::session::PersistedSession]) -> Op
         return None;
     }
 
-    // Build display rows using the shared formatter
-    let rows: Vec<String> = sessions.iter().map(format_recent_session_line).collect();
+    // Build display rows using the shared formatter, truncated to terminal width
+    let term_width = crossterm::terminal::size()
+        .map(|(w, _)| w as usize)
+        .unwrap_or(80);
+    // Row prefix is "│   " (3 chars) + marker; leave margin for that
+    let row_width = term_width.saturating_sub(6);
+    let rows: Vec<String> = sessions
+        .iter()
+        .map(|s| {
+            let line = format_recent_session_line(s);
+            if line.chars().count() > row_width {
+                let mut out: String = line.chars().take(row_width - 1).collect();
+                out.push('…');
+                out
+            } else {
+                line
+            }
+        })
+        .collect();
 
     let mut picker = SessionPicker::new(rows);
     let _raw = crate::tui::RawModeGuard::enter().ok()?;
@@ -122,7 +141,7 @@ fn pick_session_interactive(sessions: &[crate::session::PersistedSession]) -> Op
             write!(std::io::stderr(), "\r\x1b[0K\n").ok();
         }
         // Move back up to the first cleared line
-        write!(std::io::stderr(), "\r\x1b[{}A", lines - 1).ok();
+        write!(std::io::stderr(), "\r\x1b[{}A", lines).ok();
     }
 
     loop {
@@ -138,8 +157,17 @@ fn pick_session_interactive(sessions: &[crate::session::PersistedSession]) -> Op
         // Count lines in the rendered frame for next erase
         last_frame_lines = rendered.matches('\n').count();
 
-        match read() {
-            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+        let event = match read() {
+            Ok(e) => e,
+            Err(_) => {
+                // Read error → fresh session
+                erase_frame(last_frame_lines);
+                return Some(Picked::Fresh);
+            }
+        };
+
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
                 match picker.handle_key(key) {
                     PickerAction::Select(i) => {
                         erase_frame(last_frame_lines);
@@ -157,17 +185,13 @@ fn pick_session_interactive(sessions: &[crate::session::PersistedSession]) -> Op
                         // Loop continues, will repaint
                     }
                     PickerAction::Continue => {
-                        // No repaint needed
+                        // Skip repaint — continue waiting for input
+                        continue;
                     }
                 }
             }
-            Ok(Event::Resize(_, _)) => {
+            Event::Resize(_, _) => {
                 // Redraw on resize
-            }
-            Err(_) => {
-                // Read error → fresh session
-                erase_frame(last_frame_lines);
-                return Some(Picked::Fresh);
             }
             _ => {}
         }
@@ -2228,6 +2252,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             let effective_target = if target == "latest"
                 && crate::tui::is_interactive_tty()
                 && opts.prompt.is_none()
+                && std::io::stderr().is_terminal()
             {
                 match store.list_workspace_sessions(&ws, 10) {
                     Ok(sessions) if !sessions.is_empty() => {
