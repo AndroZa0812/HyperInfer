@@ -2,6 +2,7 @@
 //! check cache, environment guards, and GitHub release resolution.
 
 use super::*;
+use std::sync::Arc;
 
 // --- version parsing / comparison -------------------------------------------
 
@@ -339,6 +340,141 @@ fn test_asset_name_and_detect_target_consistency() {
     assert_eq!(
         asset_name("1.0.0", "aarch64-apple-darwin"),
         "hypercode-v1.0.0-aarch64-apple-darwin.tar.gz"
+    );
+}
+
+// --- download retry / size cap (mock server) ---------------------------------
+
+#[tokio::test]
+async fn test_download_bytes_retry_succeeds_after_failures() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let request_count = Arc::new(AtomicU32::new(0));
+    let body = b"fake release asset bytes";
+
+    let app = axum::Router::new().route(
+        "/asset",
+        axum::routing::get({
+            let request_count = request_count.clone();
+            move || {
+                let request_count = request_count.clone();
+                async move {
+                    let count = request_count.fetch_add(1, Ordering::SeqCst);
+                    if count < 2 {
+                        // First two attempts: fail with 500
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::body::Bytes::new(),
+                        )
+                    } else {
+                        // Third attempt: succeed
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::body::Bytes::from(body.to_vec()),
+                        )
+                    }
+                }
+            }
+        }),
+    );
+    let addr = start_mock_server(app).await;
+    let url = format!("http://{addr}/asset");
+
+    let result = download_bytes(&url).await;
+    assert!(
+        result.is_ok(),
+        "download should succeed after retries: {result:?}"
+    );
+    assert_eq!(result.unwrap(), body.to_vec());
+    assert_eq!(
+        request_count.load(Ordering::SeqCst),
+        3,
+        "should have made 3 attempts"
+    );
+}
+
+#[tokio::test]
+async fn test_download_bytes_all_attempts_fail() {
+    let app = axum::Router::new().route(
+        "/asset",
+        axum::routing::get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+    );
+    let addr = start_mock_server(app).await;
+    let url = format!("http://{addr}/asset");
+
+    let result = download_bytes(&url).await;
+    assert!(result.is_err(), "download should fail after all attempts");
+    let err_msg = result.unwrap_err().to_string();
+    assert!(
+        err_msg.contains("after 3 attempts"),
+        "error should mention attempt count: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("--version"),
+        "error should mention --version guidance: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("install.sh"),
+        "error should mention install script: {err_msg}"
+    );
+}
+
+#[tokio::test]
+async fn test_download_bytes_404_fails_fast() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let request_count = Arc::new(AtomicU32::new(0));
+
+    let app = axum::Router::new().route(
+        "/asset",
+        axum::routing::get({
+            let request_count = request_count.clone();
+            move || {
+                let request_count = request_count.clone();
+                async move {
+                    request_count.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::NOT_FOUND
+                }
+            }
+        }),
+    );
+    let addr = start_mock_server(app).await;
+    let url = format!("http://{addr}/asset");
+
+    let result = download_bytes(&url).await;
+    assert!(result.is_err(), "download should fail on 404");
+    assert!(
+        matches!(result.unwrap_err(), UpdateError::Api { status: 404, .. }),
+        "should be Api error with status 404"
+    );
+    assert_eq!(
+        request_count.load(Ordering::SeqCst),
+        1,
+        "404 should fail fast with exactly 1 attempt"
+    );
+}
+
+#[tokio::test]
+async fn test_download_bytes_size_cap_exceeded() {
+    // Use a tiny cap for the test
+    let body = b"this is a fairly large body that exceeds the tiny cap";
+    let app = axum::Router::new().route(
+        "/asset",
+        axum::routing::get(|| async { axum::body::Bytes::from(body.to_vec()) }),
+    );
+    let addr = start_mock_server(app).await;
+    let url = format!("http://{addr}/asset");
+
+    // Cap at 10 bytes - body is much larger
+    let result = download_bytes_with_cap(&url, 10).await;
+    assert!(
+        result.is_err(),
+        "download should fail when exceeding size cap"
+    );
+    let err_msg = result.unwrap_err().to_string();
+    assert!(
+        err_msg.contains("exceeded size cap"),
+        "error should mention size cap: {err_msg}"
     );
 }
 
