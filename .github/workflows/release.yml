@@ -54,6 +54,17 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Verify tag matches crate version (tag pushes only)
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          CRATE=$(grep -m1 '^version' crates/hypercode/Cargo.toml | sed -E 's/version *= *"([^"]+)"/\1/')
+          if [ "$TAG" != "$CRATE" ]; then
+            echo "::error::Tag v$TAG does not match crates/hypercode version $CRATE. A tag push does NOT bump versions (only the workflow_dispatch path does). Run scripts/bump-versions.js all $TAG on main, merge it, then re-tag v$TAG on the bump commit." >&2
+            exit 1
+          fi
+          echo "Tag v$TAG matches crate version $CRATE"
+
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest

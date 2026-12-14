@@ -153,7 +153,7 @@ pub async fn auth_config_handler<D: Database + 'static, C: ConfigStore>() -> imp
     ),
     info(
         title = "HyperInfer Control Plane API",
-        version = "0.3.0",
+        version = "0.3.2",
         description = "Next-Generation LLM Gateway - Control Plane API",
     )
 )]
