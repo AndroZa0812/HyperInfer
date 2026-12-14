@@ -135,13 +135,11 @@ pub fn render_markdown_for_terminal(markdown: &str, width: u16) -> String {
             } else {
                 let badge = if lang.is_empty() { "text" } else { lang };
                 output.push_str(&format!("\x1b[1;36m┌─ {} ──\x1b[0m\n", badge));
-                for cl in &code_lines {
-                    let prefix = if cl.trim().starts_with("//") || cl.trim().starts_with('#') {
-                        "\x1b[90m│\x1b[0m "
-                    } else {
-                        "│ "
-                    };
-                    output.push_str(&format!("{}{}\n", prefix, cl));
+                let highlighted = crate::tui_syntax::highlight_block(lang, &code_lines.join("\n"));
+                for hl in &highlighted {
+                    // Clip long code lines to fit terminal width (preformatted, no wrap)
+                    let clipped = crate::tui::clip_ansi_to_width(hl, (width - 2).into());
+                    output.push_str(&format!("│ {}\n", clipped));
                 }
                 output.push_str("\x1b[90m└────────\x1b[0m\n");
             }
@@ -498,7 +496,26 @@ mod tests {
         let md = "```python\n# comment\nprint('hello')\n```\n\n```mermaid\ngraph TD\nA-->B\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n$$E = mc^2$$";
         let rendered = render_markdown_for_terminal(md, 80);
         assert!(rendered.contains("\x1b[1;36m┌─ python ──\x1b[0m"));
-        assert!(rendered.contains("\x1b[90m│\x1b[0m # comment"));
+        // Comment line is highlighted by syntect (check for comment text with ANSI)
+        let plain = strip_ansi(&rendered);
+        assert!(plain.contains("# comment"));
+        // Verify the comment line has ANSI highlighting (not plain text)
+        // The comment is split into separate ANSI spans (# and comment), so check for parts
+        let lines: Vec<&str> = rendered.lines().collect();
+        let comment_line = lines
+            .iter()
+            .find(|l| l.contains("#") && l.contains("comment"));
+        assert!(
+            comment_line.is_some(),
+            "rendered output should contain comment line. Plain:\n{}",
+            plain
+        );
+        let comment_line = comment_line.unwrap();
+        assert!(
+            comment_line.contains('\x1b'),
+            "comment should be highlighted: {:?}",
+            comment_line
+        );
         // Mermaid should now render as actual diagram
         assert!(rendered.contains("\x1b[1;35m┌─ ◈ Mermaid (flowchart) ──\x1b[0m"));
         assert!(rendered.contains("A"));
@@ -696,5 +713,56 @@ mod tests {
         assert!(rendered.contains("\x1b[1mbold\x1b[0m"));
         assert!(rendered.contains("\x1b[33mcode\x1b[0m"));
         assert!(rendered.contains("\x1b[36mα\x1b[0m"));
+    }
+
+    #[test]
+    fn test_fenced_rust_block_has_syntax_highlighting() {
+        let md = "```rust\nlet x = 42;\n```";
+        let rendered = render_markdown_for_terminal(md, 80);
+        assert!(rendered.contains("\x1b[1;36m┌─ rust ──\x1b[0m"));
+        // Should contain ANSI color codes from syntect (24-bit or 8-bit)
+        assert!(
+            rendered.contains("\x1b[38;2;") || rendered.contains("\x1b[3"),
+            "fenced rust block should have syntax highlighting"
+        );
+        // Strip ANSI to check content
+        let plain = strip_ansi(&rendered);
+        assert!(plain.contains("let x = 42;"));
+    }
+
+    #[test]
+    fn test_fenced_unknown_lang_passthrough() {
+        let md = "```brainfuck\nhello world\n```";
+        let rendered = render_markdown_for_terminal(md, 80);
+        assert!(rendered.contains("\x1b[1;36m┌─ brainfuck ──\x1b[0m"));
+        // Unknown lang should pass through without ANSI codes on the content
+        let lines: Vec<&str> = rendered.lines().collect();
+        let content_line = lines.iter().find(|l| l.contains("hello world")).unwrap();
+        assert!(
+            !content_line.contains("\x1b[38;2;"),
+            "unknown lang should not be highlighted"
+        );
+    }
+
+    #[test]
+    fn test_fenced_long_line_clips_without_panic() {
+        let long_code = "let x = ".to_owned() + &"a".repeat(200);
+        let md = format!("```rust\n{}\n```", long_code);
+        let rendered = render_markdown_for_terminal(&md, 40);
+        // Should not panic and should clip
+        let plain = strip_ansi(&rendered);
+        assert!(plain.contains("let x = "));
+        // Line should be clipped to fit width (not wrapped)
+        let lines: Vec<&str> = plain.lines().collect();
+        let code_line = lines.iter().find(|l| l.contains("let x = ")).unwrap();
+        let display_width = code_line
+            .chars()
+            .map(crate::tui::char_display_width)
+            .sum::<usize>();
+        assert!(
+            display_width <= 40,
+            "code line should be clipped to fit width, got {}",
+            display_width
+        );
     }
 }

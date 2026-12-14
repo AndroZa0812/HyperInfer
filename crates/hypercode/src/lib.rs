@@ -63,6 +63,7 @@ pub use providers::{run_providers_command, ProvidersCommand};
 pub mod tui;
 pub mod tui_banner;
 pub mod tui_markdown;
+pub mod tui_syntax;
 pub mod web;
 pub(crate) mod web_mcp;
 

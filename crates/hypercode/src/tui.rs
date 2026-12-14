@@ -621,7 +621,7 @@ fn ansi_items_to_string(items: &[AnsiItem]) -> String {
 
 /// Clip a line to `width` display columns (ANSI-aware), appending `…`
 /// and a reset when characters were cut.
-fn clip_ansi_to_width(line: &str, width: usize) -> String {
+pub fn clip_ansi_to_width(line: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
@@ -5048,7 +5048,11 @@ mod tests {
             "code box header missing:\n{}",
             frame
         );
-        assert!(frame.contains("│ code"), "code body missing:\n{}", frame);
+        assert!(
+            frame.lines().any(|l| strip_ansi(l).contains("│ code")),
+            "code body missing:\n{}",
+            frame
+        );
         // Not raw: no bare "# Title" line (rendered line carries the gutter).
         assert!(
             !frame.contains("\n# Title\n"),
