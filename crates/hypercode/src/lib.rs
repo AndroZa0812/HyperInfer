@@ -14,6 +14,7 @@ pub mod init;
 pub mod models;
 pub mod probe;
 pub mod session;
+pub mod session_picker;
 pub mod workflows;
 
 pub use config::{
