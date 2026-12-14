@@ -144,18 +144,23 @@ fn pick_session_interactive(sessions: &[crate::session::PersistedSession]) -> Op
         write!(std::io::stderr(), "\r\x1b[{}A", lines).ok();
     }
 
+    let mut dirty = true;
+
     loop {
-        // Erase previous frame before repainting
-        erase_frame(last_frame_lines);
+        if dirty {
+            // Erase previous frame before repainting
+            erase_frame(last_frame_lines);
 
-        let rendered = picker.render("Resume session — newest first", 10);
-        // Convert \n to \r\n for raw mode
-        let rendered = rendered.replace('\n', "\r\n");
-        write!(std::io::stderr(), "{}", rendered).ok();
-        std::io::stderr().flush().ok();
+            let rendered = picker.render("Resume session — newest first", 10);
+            // Convert \n to \r\n for raw mode
+            let rendered = rendered.replace('\n', "\r\n");
+            write!(std::io::stderr(), "{}", rendered).ok();
+            std::io::stderr().flush().ok();
 
-        // Count lines in the rendered frame for next erase
-        last_frame_lines = rendered.matches('\n').count();
+            // Count lines in the rendered frame for next erase
+            last_frame_lines = rendered.matches('\n').count();
+            dirty = false;
+        }
 
         let event = match read() {
             Ok(e) => e,
@@ -182,16 +187,15 @@ fn pick_session_interactive(sessions: &[crate::session::PersistedSession]) -> Op
                         return Some(Picked::Abort);
                     }
                     PickerAction::Redraw => {
-                        // Loop continues, will repaint
+                        dirty = true;
                     }
                     PickerAction::Continue => {
-                        // Skip repaint — continue waiting for input
-                        continue;
+                        // No repaint — just wait for next input
                     }
                 }
             }
             Event::Resize(_, _) => {
-                // Redraw on resize
+                dirty = true;
             }
             _ => {}
         }
