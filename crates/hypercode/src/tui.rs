@@ -1833,6 +1833,10 @@ impl TuiViewport {
                     self.editor.push_history(msg.content.clone());
                 }
                 hyperinfer_core::MessageRole::Assistant => {
+                    // Prose first, then tool calls — matches live AssistantResponse ordering
+                    if !msg.content.trim().is_empty() {
+                        self.push_entry(TranscriptKind::Assistant, &msg.content);
+                    }
                     if let Some(tool_calls) = &msg.tool_calls {
                         for call in tool_calls {
                             self.push_entry(
@@ -1840,8 +1844,6 @@ impl TuiViewport {
                                 crate::cli::format_tool_call_preview(call),
                             );
                         }
-                    } else if !msg.content.trim().is_empty() {
-                        self.push_entry(TranscriptKind::Assistant, &msg.content);
                     }
                 }
                 hyperinfer_core::MessageRole::Tool => {
@@ -4096,7 +4098,7 @@ mod tests {
             msg(MessageRole::Assistant, "# Title"),
             ChatMessage {
                 role: MessageRole::Assistant,
-                content: String::new(),
+                content: "Let me read that file.".to_string(),
                 tool_calls: Some(vec![ToolCall {
                     id: "1".to_string(),
                     name: "read_file".to_string(),
@@ -4118,7 +4120,11 @@ mod tests {
         ];
         let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
         vp.rebuild_transcript_from_history(&history);
-        assert_eq!(vp.transcript.len(), 5, "system prompt skipped");
+        assert_eq!(
+            vp.transcript.len(),
+            6,
+            "system prompt skipped, prose+toolcall both shown"
+        );
         assert!(
             vp.transcript.iter().all(|e| !e.queued),
             "resumed entries never render queued"
@@ -4136,7 +4142,14 @@ mod tests {
             .collect();
         assert_eq!(
             kinds,
-            vec!["user", "assistant", "toolcall", "toolresult", "user"],
+            vec![
+                "user",
+                "assistant",
+                "assistant",
+                "toolcall",
+                "toolresult",
+                "user"
+            ],
             "{kinds:?}"
         );
         let frame = vp.render_frame();

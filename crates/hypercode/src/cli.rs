@@ -88,7 +88,7 @@ fn format_recent_session_line(session: &crate::session::PersistedSession) -> Str
 fn relative_time_from(dt: chrono::DateTime<chrono::Utc>) -> String {
     let now = chrono::Utc::now();
     let diff = now.signed_duration_since(dt);
-    let secs = diff.num_seconds();
+    let secs = diff.num_seconds().max(0);
     if secs < 60 {
         format!("{}s ago", secs)
     } else if secs < 3600 {
@@ -1593,6 +1593,7 @@ async fn run_agent_task(mut args: AgentTaskArgs) {
             }
             UiCmd::SetApprovalMode(mode) => {
                 args.agent.set_approval_mode(mode);
+                args.agent.persist_ui_state();
                 let _ = args.update_tx.send(UiUpdate::ApprovalModeChanged(mode));
             }
             UiCmd::Shutdown => break,
@@ -1989,7 +1990,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
 
     let eff = resolve_effective_config(&persisted, &cli_overrides, |key| std::env::var(key).ok())?;
 
-    let (client, model) = build_client_and_model(&opts).await?;
+    let (client, mut model) = build_client_and_model(&opts).await?;
 
     // Handle worktree isolation
     let (tool_ctx, workspace_path) = if let Some(ref wt_name) = opts.worktree {
@@ -2145,6 +2146,14 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
                                 }
                             }
                         }
+                        // If the user explicitly passed an id/prefix (not the "latest" default),
+                        // return an error so they can read the list in their shell.
+                        if target != "latest" {
+                            return Err(format!(
+                                "No session found matching '{}'. Recent sessions for this workspace are listed above; re-run hypercode --resume <prefix>.",
+                                target
+                            ));
+                        }
                         None
                     }
                     Err(e) => {
@@ -2162,9 +2171,10 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
                     Ok(step) => {
                         agent.set_session_store(Some(store.clone()), Some(session.id.clone()));
                         let id_prefix = &session.id[..8.min(session.id.len())];
-                        // Restore model if set in session
-                        if !session.model.is_empty() {
+                        // Restore model if set in session (only if user didn't pass --model)
+                        if !session.model.is_empty() && opts.model.is_none() {
                             agent.set_model(&session.model);
+                            model = session.model.clone();
                             eprintln!(
                                 "Resumed session {} (step {}, {} messages, model: {})",
                                 id_prefix,
@@ -2180,11 +2190,14 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
                                 agent.history().len()
                             );
                         }
-                        // Restore approval mode from ui_state_json (never AutoApprove)
-                        if let Some(mode) =
-                            approval_mode_from_ui_state(session.ui_state_json.as_deref())
-                        {
-                            agent.set_approval_mode(mode);
+                        // Restore approval mode from ui_state_json (never AutoApprove),
+                        // but only if the user didn't explicitly pass --approval-mode
+                        if !opts.approval_mode_explicit {
+                            if let Some(mode) =
+                                approval_mode_from_ui_state(session.ui_state_json.as_deref())
+                            {
+                                agent.set_approval_mode(mode);
+                            }
                         }
                         // Keep history for TUI rebuild
                         restored_history = Some(agent.history().to_vec());

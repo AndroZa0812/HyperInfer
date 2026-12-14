@@ -517,20 +517,47 @@ fn test_list_workspace_sessions() {
     let path = tmp.path().join("test_list_ws.db");
     let store = SessionStore::open(&path).unwrap();
 
-    // Insert sessions for two workspaces
-    let s1 = make_test_session("ws1-a", "/tmp/ws1");
+    // Insert sessions for two workspaces with distinct timestamps
+    let now = Utc::now();
+    let older = now - chrono::Duration::seconds(60);
+    let s1 = PersistedSession {
+        id: "ws1-a".to_string(),
+        title: "Older session".to_string(),
+        model: "test-model".to_string(),
+        workspace: "/tmp/ws1".to_string(),
+        status: SessionStatus::Active,
+        pending_approval: None,
+        ui_state_json: None,
+        created_at: older,
+        updated_at: older,
+    };
     store.upsert_session(&s1).unwrap();
 
-    let s2 = make_test_session("ws1-b", "/tmp/ws1");
+    let s2 = PersistedSession {
+        id: "ws1-b".to_string(),
+        title: "Newer session".to_string(),
+        model: "test-model".to_string(),
+        workspace: "/tmp/ws1".to_string(),
+        status: SessionStatus::Active,
+        pending_approval: None,
+        ui_state_json: None,
+        created_at: now,
+        updated_at: now,
+    };
     store.upsert_session(&s2).unwrap();
 
     let s3 = make_test_session("ws2-a", "/tmp/ws2");
     store.upsert_session(&s3).unwrap();
 
-    // List ws1 - should get 2 sessions
+    // List ws1 - should get 2 sessions, newest first (ORDER BY updated_at DESC)
     let ws1_sessions = store.list_workspace_sessions("/tmp/ws1", 10).unwrap();
     assert_eq!(ws1_sessions.len(), 2);
     assert!(ws1_sessions.iter().all(|s| s.workspace == "/tmp/ws1"));
+    assert_eq!(ws1_sessions[0].id, "ws1-b", "newer session should be first");
+    assert_eq!(
+        ws1_sessions[1].id, "ws1-a",
+        "older session should be second"
+    );
 
     // List ws2 - should get 1 session
     let ws2_sessions = store.list_workspace_sessions("/tmp/ws2", 10).unwrap();
