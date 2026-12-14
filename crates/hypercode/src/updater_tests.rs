@@ -380,7 +380,12 @@ async fn test_download_bytes_retry_succeeds_after_failures() {
     let addr = start_mock_server(app).await;
     let url = format!("http://{addr}/asset");
 
-    let result = download_bytes(&url).await;
+    let result = download_bytes_with_cap_and_backoff(
+        &url,
+        DOWNLOAD_MAX_BYTES,
+        std::time::Duration::from_millis(1),
+    )
+    .await;
     assert!(
         result.is_ok(),
         "download should succeed after retries: {result:?}"
@@ -402,7 +407,12 @@ async fn test_download_bytes_all_attempts_fail() {
     let addr = start_mock_server(app).await;
     let url = format!("http://{addr}/asset");
 
-    let result = download_bytes(&url).await;
+    let result = download_bytes_with_cap_and_backoff(
+        &url,
+        DOWNLOAD_MAX_BYTES,
+        std::time::Duration::from_millis(1),
+    )
+    .await;
     assert!(result.is_err(), "download should fail after all attempts");
     let err_msg = result.unwrap_err().to_string();
     assert!(
@@ -441,7 +451,12 @@ async fn test_download_bytes_404_fails_fast() {
     let addr = start_mock_server(app).await;
     let url = format!("http://{addr}/asset");
 
-    let result = download_bytes(&url).await;
+    let result = download_bytes_with_cap_and_backoff(
+        &url,
+        DOWNLOAD_MAX_BYTES,
+        std::time::Duration::from_millis(1),
+    )
+    .await;
     assert!(result.is_err(), "download should fail on 404");
     assert!(
         matches!(result.unwrap_err(), UpdateError::Api { status: 404, .. }),
@@ -470,6 +485,105 @@ async fn test_download_bytes_size_cap_exceeded() {
     assert!(
         result.is_err(),
         "download should fail when exceeding size cap"
+    );
+    let err_msg = result.unwrap_err().to_string();
+    assert!(
+        err_msg.contains("exceeded size cap"),
+        "error should mention size cap: {err_msg}"
+    );
+}
+
+#[tokio::test]
+async fn test_download_bytes_midstream_body_error_retries() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let request_count = Arc::new(AtomicU32::new(0));
+    let body = b"fake release asset bytes";
+
+    let app = axum::Router::new().route(
+        "/asset",
+        axum::routing::get({
+            let request_count = request_count.clone();
+            move || {
+                let request_count = request_count.clone();
+                async move {
+                    let count = request_count.fetch_add(1, Ordering::SeqCst);
+                    if count == 0 {
+                        // First attempt: 200 OK but broken body (Content-Length
+                        // larger than actual data, then connection drops)
+                        axum::response::Response::builder()
+                            .status(axum::http::StatusCode::OK)
+                            .header("Content-Length", "999999")
+                            .body(axum::body::Body::from("partial"))
+                            .unwrap()
+                    } else {
+                        // Second attempt: succeed with real body
+                        axum::response::Response::builder()
+                            .status(axum::http::StatusCode::OK)
+                            .body(axum::body::Body::from(body.to_vec()))
+                            .unwrap()
+                    }
+                }
+            }
+        }),
+    );
+    let addr = start_mock_server(app).await;
+    let url = format!("http://{addr}/asset");
+
+    let result = download_bytes_with_cap_and_backoff(
+        &url,
+        DOWNLOAD_MAX_BYTES,
+        std::time::Duration::from_millis(1),
+    )
+    .await;
+    assert!(
+        result.is_ok(),
+        "download should succeed after mid-stream error retry: {result:?}"
+    );
+    assert_eq!(result.unwrap(), body.to_vec());
+    assert_eq!(
+        request_count.load(Ordering::SeqCst),
+        2,
+        "should have made 2 attempts (1 failed mid-stream, 1 succeeded)"
+    );
+}
+
+#[tokio::test]
+async fn test_download_bytes_streamed_size_cap_exceeded() {
+    use futures::stream;
+
+    // Serve a chunked stream WITHOUT Content-Length that exceeds the cap
+    let body = b"this is a fairly large body that exceeds the tiny cap";
+    let body_bytes = body.to_vec();
+
+    let app = axum::Router::new().route(
+        "/asset",
+        axum::routing::get({
+            move || {
+                let body_bytes = body_bytes.clone();
+                async move {
+                    let chunks: Vec<_> = body_bytes
+                        .chunks(5)
+                        .map(|c| Ok::<_, std::io::Error>(axum::body::Bytes::from(c.to_vec())))
+                        .collect();
+                    let stream_body = stream::iter(chunks);
+                    axum::response::Response::builder()
+                        .status(axum::http::StatusCode::OK)
+                        .body(axum::body::Body::from_stream(stream_body))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let addr = start_mock_server(app).await;
+    let url = format!("http://{addr}/asset");
+
+    // Cap at 10 bytes - body is much larger, no Content-Length header
+    let result =
+        download_bytes_with_cap_and_backoff(&url, 10, std::time::Duration::from_millis(1)).await;
+    assert!(
+        result.is_err(),
+        "download should fail when streamed body exceeds size cap"
     );
     let err_msg = result.unwrap_err().to_string();
     assert!(

@@ -321,17 +321,29 @@ pub async fn download_bytes(url: &str) -> Result<Vec<u8>, UpdateError> {
 
 /// Internal download with an injectable size cap (for tests).
 async fn download_bytes_with_cap(url: &str, max_bytes: usize) -> Result<Vec<u8>, UpdateError> {
+    download_bytes_with_cap_and_backoff(url, max_bytes, std::time::Duration::from_secs(2)).await
+}
+
+/// Internal download with injectable size cap and backoff (for tests).
+async fn download_bytes_with_cap_and_backoff(
+    url: &str,
+    max_bytes: usize,
+    backoff_base: std::time::Duration,
+) -> Result<Vec<u8>, UpdateError> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| UpdateError::Http(e.to_string()))?;
 
     let mut last_err = None;
-    for attempt in 1..=DOWNLOAD_ATTEMPTS {
+    'attempts: for attempt in 1..=DOWNLOAD_ATTEMPTS {
         if attempt > 1 {
-            // Fixed backoff: 2s, 4s
-            let backoff_secs = 2u64 << (attempt - 2);
-            tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+            // Exponential backoff: base, base*2, base*4...
+            let multiplier = 1u64 << (attempt - 2);
+            let backoff = std::time::Duration::from_millis(
+                backoff_base.as_millis().saturating_mul(multiplier as u128) as u64,
+            );
+            tokio::time::sleep(backoff).await;
         }
 
         let resp = client
@@ -355,7 +367,7 @@ async fn download_bytes_with_cap(url: &str, max_bytes: usize) -> Result<Vec<u8>,
                         status: status.as_u16(),
                         message: url.to_string(),
                     });
-                    continue;
+                    continue 'attempts;
                 }
 
                 // Check Content-Length header if present
@@ -371,13 +383,23 @@ async fn download_bytes_with_cap(url: &str, max_bytes: usize) -> Result<Vec<u8>,
                 let mut bytes = Vec::new();
                 let mut stream = resp.bytes_stream();
                 while let Some(chunk) = stream.next().await {
-                    let chunk = chunk.map_err(|e| UpdateError::Http(e.to_string()))?;
-                    if bytes.len() + chunk.len() > max_bytes {
-                        return Err(UpdateError::Http(format!(
-                            "download of {url} exceeded size cap (> {max_bytes} bytes)"
-                        )));
+                    match chunk {
+                        Ok(chunk) => {
+                            // Use saturating_add to prevent overflow on 32-bit
+                            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                                return Err(UpdateError::Http(format!(
+                                    "download of {url} exceeded size cap (> {max_bytes} bytes)"
+                                )));
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Err(e) => {
+                            // Mid-stream body errors (e.g. "error decoding response body")
+                            // are transient — retry the whole download.
+                            last_err = Some(UpdateError::Http(e.to_string()));
+                            continue 'attempts;
+                        }
                     }
-                    bytes.extend_from_slice(&chunk);
                 }
                 return Ok(bytes);
             }
