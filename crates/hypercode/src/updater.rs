@@ -103,11 +103,15 @@ pub fn read_cached_check(path: &Path, now: i64) -> Option<CachedUpdateCheck> {
 pub fn write_cached_check(path: &Path, latest: &str, now: i64) {
     let write_result = (|| -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
+            let existed = parent.exists();
             std::fs::create_dir_all(parent)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                if !existed {
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
             }
         }
         let cached = CachedUpdateCheck {
@@ -519,11 +523,9 @@ pub fn replace_binary(current_exe: &Path, new_bytes: &[u8]) -> Result<(), Update
     }
     #[cfg(windows)]
     {
-        let old = current_exe.with_extension("exe.old");
-        let _ = std::fs::remove_file(&old);
-        std::fs::rename(current_exe, &old).map_err(io)?;
-        std::fs::write(current_exe, new_bytes).map_err(io)?;
-        let _ = std::fs::remove_file(&old);
+        replace_binary_windows(current_exe, new_bytes, |p, b| {
+            std::fs::write(p, b).map_err(io)
+        })?;
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -532,6 +534,32 @@ pub fn replace_binary(current_exe: &Path, new_bytes: &[u8]) -> Result<(), Update
             std::env::consts::OS.to_string(),
         ));
     }
+    Ok(())
+}
+
+/// Windows-style replace: move current aside, write new, remove old.
+/// On write failure, roll back by restoring the moved-aside binary.
+/// `write_fn` is injected for testability (production passes fs::write).
+#[cfg(any(windows, test))]
+fn replace_binary_windows<F>(
+    current_exe: &Path,
+    new_bytes: &[u8],
+    write_fn: F,
+) -> Result<(), UpdateError>
+where
+    F: FnOnce(&Path, &[u8]) -> Result<(), UpdateError>,
+{
+    let io = |e: std::io::Error| UpdateError::Io(e.to_string());
+    let old = current_exe.with_extension("exe.old");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(current_exe, &old).map_err(io)?;
+    if let Err(e) = write_fn(current_exe, new_bytes) {
+        // Rollback: restore the original binary.
+        let _ = std::fs::remove_file(current_exe);
+        let _ = std::fs::rename(&old, current_exe);
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(&old);
     Ok(())
 }
 

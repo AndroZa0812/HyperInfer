@@ -679,6 +679,24 @@ mod tests {
         assert_eq!(skill.description, "Project override");
     }
 
+    struct HomeGuard {
+        prev: Option<String>,
+    }
+    impl HomeGuard {
+        fn set(path: &Path) -> Self {
+            let prev = std::env::var("HOME").ok();
+            std::env::set_var("HOME", path);
+            Self { prev }
+        }
+    }
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            if let Some(h) = self.prev.take() {
+                std::env::set_var("HOME", h);
+            }
+        }
+    }
+
     #[test]
     fn test_user_overrides_builtin() {
         let home = TempDir::new().unwrap();
@@ -690,20 +708,11 @@ mod tests {
         )
         .unwrap();
 
-        let prev_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", home.path());
+        let _guard = HomeGuard::set(home.path());
 
         // Built-in is shadowed by the user-level file...
-        let skill = load_skill(Path::new("/nonexistent-workspace"), "hypercode-setup");
-        let skill = match skill {
-            Some(s) => s,
-            None => {
-                if let Some(h) = prev_home {
-                    std::env::set_var("HOME", h);
-                }
-                panic!("user skill must resolve when HOME is overridden")
-            }
-        };
+        let skill = load_skill(Path::new("/nonexistent-workspace"), "hypercode-setup")
+            .expect("user skill must resolve when HOME is overridden");
         assert_eq!(skill.body, "User body.");
 
         // ...but a project skill still beats the user file.
@@ -717,10 +726,38 @@ mod tests {
         .unwrap();
         let skill = load_skill(tmp.path(), "hypercode-setup").expect("project beats user");
         assert_eq!(skill.body, "Project body.");
+    }
 
-        if let Some(h) = prev_home {
-            std::env::set_var("HOME", h);
-        }
+    #[test]
+    fn test_list_skills_user_layer_dedup() {
+        let home = TempDir::new().unwrap();
+        let user_skills = home.path().join(".hypercode/skills");
+        fs::create_dir_all(&user_skills).unwrap();
+        fs::write(
+            user_skills.join("setup.md"),
+            "---\nname: hypercode-setup\ndescription: User override\n---\n\nUser body.",
+        )
+        .unwrap();
+
+        let _guard = HomeGuard::set(home.path());
+
+        let listings = list_skills(Path::new("/nonexistent-workspace"));
+        // Same name at user and built-in layers → exactly one listing.
+        assert_eq!(
+            listings
+                .iter()
+                .filter(|l| l.skill.name == "hypercode-setup")
+                .count(),
+            1
+        );
+        assert_eq!(
+            listings
+                .iter()
+                .find(|l| l.skill.name == "hypercode-setup")
+                .unwrap()
+                .source,
+            SkillSource::User
+        );
     }
 
     #[test]

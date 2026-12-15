@@ -6,8 +6,6 @@ use std::sync::Arc;
 
 // --- version parsing / comparison -------------------------------------------
 
-// --- version parsing / comparison -------------------------------------------
-
 #[test]
 fn test_parse_version_forms() {
     assert_eq!(parse_version("v0.2.1"), Some((0, 2, 1)));
@@ -95,6 +93,73 @@ fn test_update_check_cache_roundtrip_and_ttl() {
     // Corrupt file.
     std::fs::write(&path, "{not json").unwrap();
     assert!(read_cached_check(&path, now).is_none());
+}
+
+#[test]
+#[cfg(unix)]
+fn test_write_cached_check_preserves_existing_dir_mode() {
+    // M5 regression: write_cached_check must not clobber the mode of an
+    // existing ~/.hypercode directory.
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("hypercode");
+    std::fs::create_dir(&dir).unwrap();
+    // Set a non-0700 mode.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+    let path = dir.join("update_check.json");
+    write_cached_check(&path, "0.3.0", 1_000_000i64);
+
+    // Directory mode must still be 0750, not 0700.
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o750, "existing dir mode was clobbered");
+}
+
+#[test]
+fn test_replace_binary_windows_rollback_on_write_failure() {
+    // M7 regression: if writing the new binary fails after moving the old
+    // one aside, the original must be restored.
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let exe = tmp.path().join("hypercode.exe");
+    let original_bytes = b"original binary content";
+    std::fs::write(&exe, original_bytes).unwrap();
+
+    let should_fail = Arc::new(AtomicBool::new(true));
+    let fail_flag = should_fail.clone();
+
+    // First attempt: write fails, expect rollback.
+    let result = replace_binary_windows(&exe, b"new bytes", move |p, _b| {
+        if fail_flag.load(Ordering::SeqCst) {
+            Err(UpdateError::Io("simulated write failure".to_string()))
+        } else {
+            std::fs::write(p, _b).map_err(|e| UpdateError::Io(e.to_string()))
+        }
+    });
+    assert!(result.is_err(), "expected write failure");
+    // Original must be restored.
+    let restored = std::fs::read(&exe).unwrap();
+    assert_eq!(
+        restored, original_bytes,
+        "original binary not restored after write failure"
+    );
+    // The .exe.old file should not remain.
+    let old = exe.with_extension("exe.old");
+    assert!(
+        !old.exists(),
+        ".exe.old should be cleaned up after rollback"
+    );
+
+    // Second attempt: write succeeds.
+    should_fail.store(false, Ordering::SeqCst);
+    let result = replace_binary_windows(&exe, b"new bytes", move |p, b| {
+        std::fs::write(p, b).map_err(|e| UpdateError::Io(e.to_string()))
+    });
+    assert!(result.is_ok(), "expected success on second attempt");
+    let new_content = std::fs::read(&exe).unwrap();
+    assert_eq!(new_content, b"new bytes");
 }
 
 // --- GitHub release resolution (mock server) ---------------------------------
