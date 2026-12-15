@@ -1044,15 +1044,33 @@ pub async fn execute_repl_command(
         ReplCommand::Skills { action, name } => {
             let root = agent.workspace_root();
             let result = match action {
-                Some(SkillsAction::Diff) => {
-                    "Skills staging: diff not yet implemented (Task 4)".to_string()
-                }
-                Some(SkillsAction::Approve) => {
-                    "Skills staging: approve not yet implemented (Task 4)".to_string()
-                }
-                Some(SkillsAction::Reject) => {
-                    "Skills staging: reject not yet implemented (Task 4)".to_string()
-                }
+                Some(SkillsAction::Diff) => match name.as_deref() {
+                    Some(skill_id) => {
+                        match crate::skills_staging::diff_staged_skill(root, skill_id) {
+                            Ok(diff) => diff,
+                            Err(e) => format!("Error diffing staged skill '{}': {}", skill_id, e),
+                        }
+                    }
+                    None => "Usage: /skills diff <skill-id>".to_string(),
+                },
+                Some(SkillsAction::Approve) => match name.as_deref() {
+                    Some(skill_id) => {
+                        match crate::skills_staging::approve_staged_skill(root, skill_id) {
+                            Ok(msg) => msg,
+                            Err(e) => format!("Error approving skill '{}': {}", skill_id, e),
+                        }
+                    }
+                    None => "Usage: /skills approve <skill-id>".to_string(),
+                },
+                Some(SkillsAction::Reject) => match name.as_deref() {
+                    Some(skill_id) => {
+                        match crate::skills_staging::reject_staged_skill(root, skill_id) {
+                            Ok(msg) => msg,
+                            Err(e) => format!("Error rejecting skill '{}': {}", skill_id, e),
+                        }
+                    }
+                    None => "Usage: /skills reject <skill-id>".to_string(),
+                },
                 None => match name.as_deref() {
                     None => {
                         let listings = crate::conventions::list_skills(root);
@@ -1072,6 +1090,16 @@ pub async fn execute_repl_command(
                         }
                         if listings.is_empty() {
                             out.push_str("  (none)\n");
+                        }
+                        // Show pending skills footer
+                        match crate::skills_staging::list_staged_skills(root) {
+                            Ok(pending) if !pending.is_empty() => {
+                                out.push_str(&format!(
+                                    "\nPending (staged) skills: {} (use /skills diff <id> to review)",
+                                    pending.join(", ")
+                                ));
+                            }
+                            _ => {}
                         }
                         out.push_str("\nUse /skills <name> to load a skill (Tab completes names).");
                         out

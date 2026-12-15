@@ -15,6 +15,7 @@ pub mod models;
 pub mod probe;
 pub mod session;
 pub mod session_picker;
+pub mod skills_staging;
 pub mod workflows;
 
 pub use config::{
