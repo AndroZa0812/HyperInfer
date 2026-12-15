@@ -171,6 +171,17 @@ impl WorkspaceContext {
             builtin_names.join(", ")
         ));
 
+        // Staging notice
+        match crate::skills_staging::list_staged_skills(&self.workspace_root) {
+            Ok(pending) if !pending.is_empty() => {
+                out.push_str(&format!(
+                    "Pending staged skills: {} (use /skills diff <id> to review, /skills approve <id> to approve)\n",
+                    pending.join(", ")
+                ));
+            }
+            _ => {}
+        }
+
         out
     }
 }

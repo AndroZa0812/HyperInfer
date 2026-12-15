@@ -142,7 +142,7 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "skills",
         aliases: &[],
         description: "List available skills (built-in, user, project) or load one",
-        usage: "/skills [name]",
+        usage: "/skills [name|diff|approve|reject]",
     },
     SlashCommandSpec {
         name: "docs",
@@ -151,6 +151,14 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
         usage: "/docs [skill-name]",
     },
 ];
+
+/// Subcommand actions for the /skills command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillsAction {
+    Diff,
+    Approve,
+    Reject,
+}
 
 /// Parsed REPL slash command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +210,7 @@ pub enum ReplCommand {
         topic: Option<String>,
     },
     Skills {
+        action: Option<SkillsAction>,
         name: Option<String>,
     },
     Update {
@@ -452,8 +461,18 @@ impl ReplCommand {
                 ReplCommand::Docs { topic }
             }
             "skills" => {
-                let name = parts.get(1).map(|s| s.to_string());
-                ReplCommand::Skills { name }
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                let action = match parts.get(1) {
+                    Some(s) if *s == "diff" => Some(SkillsAction::Diff),
+                    Some(s) if *s == "approve" => Some(SkillsAction::Approve),
+                    Some(s) if *s == "reject" => Some(SkillsAction::Reject),
+                    _ => None,
+                };
+                let name = match action {
+                    Some(_) => parts.get(2).map(|s| s.to_string()),
+                    None => parts.get(1).map(|s| s.to_string()),
+                };
+                ReplCommand::Skills { action, name }
             }
             "update" | "self-update" => {
                 let toks: Vec<&str> = trimmed.split_whitespace().collect();
@@ -1022,48 +1041,87 @@ pub async fn execute_repl_command(
             };
             (result, false)
         }
-        ReplCommand::Skills { name } => {
+        ReplCommand::Skills { action, name } => {
             let root = agent.workspace_root();
-            let result = match name.as_deref() {
-                None => {
-                    let listings = crate::conventions::list_skills(root);
-                    let mut out = String::from("Skills:\n");
-                    for listing in &listings {
-                        let source = match listing.source {
-                            crate::conventions::SkillSource::Project => "[project]",
-                            crate::conventions::SkillSource::User => "[user]",
-                            crate::conventions::SkillSource::Builtin => "[built-in]",
-                        };
-                        let desc = if listing.skill.description.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" — {}", listing.skill.description)
-                        };
-                        out.push_str(&format!("  {} {}{}\n", source, listing.skill.name, desc));
-                    }
-                    if listings.is_empty() {
-                        out.push_str("  (none)\n");
-                    }
-                    out.push_str("\nUse /skills <name> to load a skill (Tab completes names).");
-                    out
-                }
-                Some(skill_name) => match crate::conventions::load_skill(root, skill_name) {
-                    Some(skill) => skill.body,
-                    None => {
-                        let available: Vec<String> = crate::conventions::list_skills(root)
-                            .into_iter()
-                            .map(|l| l.skill.name)
-                            .collect();
-                        if available.is_empty() {
-                            format!("Skill '{}' not found. No skills available.", skill_name)
-                        } else {
-                            format!(
-                                "Skill '{}' not found. Available skills: {}",
-                                skill_name,
-                                available.join(", ")
-                            )
+            let result = match action {
+                Some(SkillsAction::Diff) => match name.as_deref() {
+                    Some(skill_id) => {
+                        match crate::skills_staging::diff_staged_skill(root, skill_id) {
+                            Ok(diff) => diff,
+                            Err(e) => format!("Error diffing staged skill '{}': {}", skill_id, e),
                         }
                     }
+                    None => "Usage: /skills diff <skill-id>".to_string(),
+                },
+                Some(SkillsAction::Approve) => match name.as_deref() {
+                    Some(skill_id) => {
+                        match crate::skills_staging::approve_staged_skill(root, skill_id) {
+                            Ok(msg) => msg,
+                            Err(e) => format!("Error approving skill '{}': {}", skill_id, e),
+                        }
+                    }
+                    None => "Usage: /skills approve <skill-id>".to_string(),
+                },
+                Some(SkillsAction::Reject) => match name.as_deref() {
+                    Some(skill_id) => {
+                        match crate::skills_staging::reject_staged_skill(root, skill_id) {
+                            Ok(msg) => msg,
+                            Err(e) => format!("Error rejecting skill '{}': {}", skill_id, e),
+                        }
+                    }
+                    None => "Usage: /skills reject <skill-id>".to_string(),
+                },
+                None => match name.as_deref() {
+                    None => {
+                        let listings = crate::conventions::list_skills(root);
+                        let mut out = String::from("Skills:\n");
+                        for listing in &listings {
+                            let source = match listing.source {
+                                crate::conventions::SkillSource::Project => "[project]",
+                                crate::conventions::SkillSource::User => "[user]",
+                                crate::conventions::SkillSource::Builtin => "[built-in]",
+                            };
+                            let desc = if listing.skill.description.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" — {}", listing.skill.description)
+                            };
+                            out.push_str(&format!("  {} {}{}\n", source, listing.skill.name, desc));
+                        }
+                        if listings.is_empty() {
+                            out.push_str("  (none)\n");
+                        }
+                        // Show pending skills footer
+                        match crate::skills_staging::list_staged_skills(root) {
+                            Ok(pending) if !pending.is_empty() => {
+                                out.push_str(&format!(
+                                    "\nPending (staged) skills: {} (use /skills diff <id> to review)",
+                                    pending.join(", ")
+                                ));
+                            }
+                            _ => {}
+                        }
+                        out.push_str("\nUse /skills <name> to load a skill (Tab completes names).");
+                        out
+                    }
+                    Some(skill_name) => match crate::conventions::load_skill(root, skill_name) {
+                        Some(skill) => skill.body,
+                        None => {
+                            let available: Vec<String> = crate::conventions::list_skills(root)
+                                .into_iter()
+                                .map(|l| l.skill.name)
+                                .collect();
+                            if available.is_empty() {
+                                format!("Skill '{}' not found. No skills available.", skill_name)
+                            } else {
+                                format!(
+                                    "Skill '{}' not found. Available skills: {}",
+                                    skill_name,
+                                    available.join(", ")
+                                )
+                            }
+                        }
+                    },
                 },
             };
             (result, false)
@@ -1683,13 +1741,67 @@ mod tests {
     fn test_parse_skills() {
         assert!(matches!(
             parse_repl_command("/skills").unwrap().unwrap(),
-            ReplCommand::Skills { name: None }
+            ReplCommand::Skills {
+                action: None,
+                name: None
+            }
         ));
         assert!(matches!(
             parse_repl_command("/skills migrate-from-cursor")
                 .unwrap()
                 .unwrap(),
-            ReplCommand::Skills { name: Some(n) } if n == "migrate-from-cursor"
+            ReplCommand::Skills { action: None, name: Some(n) } if n == "migrate-from-cursor"
+        ));
+    }
+
+    #[test]
+    fn test_parse_skills_staging_actions() {
+        // /skills diff x
+        let parsed = parse_repl_command("/skills diff my-skill")
+            .unwrap()
+            .unwrap();
+        match parsed {
+            ReplCommand::Skills { action, name } => {
+                assert!(matches!(action, Some(SkillsAction::Diff)));
+                assert_eq!(name, Some("my-skill".to_string()));
+            }
+            other => panic!("Expected Skills, got {:?}", other),
+        }
+        // /skills approve x
+        assert!(matches!(
+            parse_repl_command("/skills approve my-skill").unwrap().unwrap(),
+            ReplCommand::Skills { action: Some(SkillsAction::Approve), name: Some(n) } if n == "my-skill"
+        ));
+        // /skills reject x
+        assert!(matches!(
+            parse_repl_command("/skills reject my-skill").unwrap().unwrap(),
+            ReplCommand::Skills { action: Some(SkillsAction::Reject), name: Some(n) } if n == "my-skill"
+        ));
+        // /skills diff (no id)
+        assert!(matches!(
+            parse_repl_command("/skills diff").unwrap().unwrap(),
+            ReplCommand::Skills {
+                action: Some(SkillsAction::Diff),
+                name: None
+            }
+        ));
+        // /skills foo (load semantics unchanged)
+        assert!(matches!(
+            parse_repl_command("/skills foo").unwrap().unwrap(),
+            ReplCommand::Skills { action: None, name: Some(n) } if n == "foo"
+        ));
+        // /skills (listing)
+        assert!(matches!(
+            parse_repl_command("/skills").unwrap().unwrap(),
+            ReplCommand::Skills {
+                action: None,
+                name: None
+            }
+        ));
+        // /skills diff a b (extra args — second arg becomes name, rest ignored)
+        assert!(matches!(
+            parse_repl_command("/skills diff a b").unwrap().unwrap(),
+            ReplCommand::Skills { action: Some(SkillsAction::Diff), name: Some(n) } if n == "a"
         ));
     }
 
@@ -1725,8 +1837,15 @@ mod tests {
             ToolContext::new(tmp.path()),
         );
 
-        let (listing, exit) =
-            execute_repl_command(&mut agent, ReplCommand::Skills { name: None }, "test").await;
+        let (listing, exit) = execute_repl_command(
+            &mut agent,
+            ReplCommand::Skills {
+                action: None,
+                name: None,
+            },
+            "test",
+        )
+        .await;
         assert!(!exit);
         for expected in [
             "[built-in] hypercode-setup",
@@ -1748,6 +1867,7 @@ mod tests {
         let (body, _) = execute_repl_command(
             &mut agent,
             ReplCommand::Skills {
+                action: None,
                 name: Some("create-hypercode-skill".into()),
             },
             "test",

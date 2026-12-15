@@ -369,7 +369,7 @@ fn list_dir_files(dir: &Path) -> Vec<PathBuf> {
         Ok(entries) => entries
             .filter_map(|e| e.ok())
             .map(|e| e.path())
-            .filter(|p| p.is_file())
+            .filter(|p| p.is_file() && !p.to_string_lossy().ends_with(".bak"))
             .collect(),
         Err(_) => Vec::new(),
     }

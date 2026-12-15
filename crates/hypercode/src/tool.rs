@@ -354,3 +354,391 @@ impl ToolRegistry {
         names
     }
 }
+
+/// Result of resolving a write path with staging awareness.
+#[derive(Debug)]
+pub struct ResolvedWrite {
+    /// Path to read existing content from (live file on first edit; pending file otherwise).
+    pub read_path: PathBuf,
+    /// Final destination path for the write.
+    pub write_path: PathBuf,
+    /// User-facing notice when staging fired, else None.
+    pub staged_notice: Option<String>,
+}
+
+/// Check if a filename stem is reserved for /skills subcommands.
+pub fn is_reserved_skill_stem(stem: &str) -> bool {
+    matches!(stem, "diff" | "approve" | "reject")
+}
+
+impl ToolContext {
+    /// Resolve a path for writing with staging awareness.
+    ///
+    /// When the target is a direct `<stem>.md` child of `.hypercode/skills/` or
+    /// `.hypercode/pending/skills/`, the write is staged to
+    /// `.hypercode/pending/skills/<stem>.md`. Reserved stems (diff/approve/reject)
+    /// are refused. The redirect fires regardless of `allow_protected_writes`.
+    ///
+    /// This method is side-effect-free: it does not create directories or write files.
+    pub fn resolve_write_staged(&self, raw_path: &str) -> Result<ResolvedWrite, String> {
+        let resolved = self.resolve_path(raw_path)?;
+
+        // Check if this is a direct .md child of .hypercode/skills/ or .hypercode/pending/skills/
+        let skills_dir = self.workspace_root.join(".hypercode/skills");
+        let pending_dir = self.workspace_root.join(".hypercode/pending/skills");
+
+        let (_target_dir, stem) = if let Ok(rel) = resolved.strip_prefix(&skills_dir) {
+            (skills_dir.clone(), rel)
+        } else if let Ok(rel) = resolved.strip_prefix(&pending_dir) {
+            (pending_dir.clone(), rel)
+        } else {
+            // Not a skill write — delegate to existing resolution
+            let result = self.resolve_writable_path(raw_path)?;
+            return Ok(ResolvedWrite {
+                read_path: result.clone(),
+                write_path: result,
+                staged_notice: None,
+            });
+        };
+
+        // Must be a direct child (no subdirectories)
+        if stem.components().count() != 1 {
+            return Err(format!(
+                "Write denied: path '{}' targets protected metadata directory",
+                raw_path
+            ));
+        }
+
+        // Must be a .md file
+        if stem.extension().map(|e| e.to_string_lossy()) != Some("md".into()) {
+            return Err(format!(
+                "Write denied: path '{}' targets protected metadata directory",
+                raw_path
+            ));
+        }
+
+        // Extract stem name
+        let stem_name = stem
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        // Check reserved stems
+        if is_reserved_skill_stem(&stem_name) {
+            return Err(format!(
+                "Write denied: '{}' is a reserved skill name (used by /skills subcommands)",
+                stem_name
+            ));
+        }
+
+        // Build pending path
+        let pending_path = pending_dir.join(stem);
+
+        // Symlink guard: the DESTINATION must stay inside the workspace.
+        // Walk pending_path's ancestors and canonicalize the deepest one
+        // that exists on disk — covers .hypercode or .hypercode/pending
+        // themselves being symlinks even before pending/skills is created
+        // (create_dir_all would otherwise write through the symlink).
+        // Fails closed on canonicalize errors of existing paths.
+        {
+            let deepest = pending_path
+                .ancestors()
+                .find(|a| a.exists())
+                .map(|a| a.to_path_buf());
+            if let Some(existing) = deepest {
+                match std::fs::canonicalize(&existing) {
+                    Ok(canon) => {
+                        if !canon.starts_with(&self.workspace_root) {
+                            return Err(format!(
+                                "Write denied: path '{}' resolves outside workspace root via symlink",
+                                raw_path
+                            ));
+                        }
+                    }
+                    Err(_) => {
+                        return Err(format!(
+                            "Write denied: path '{}' could not be canonicalized",
+                            raw_path
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Determine read path: if pending file exists, read from it; otherwise read from live
+        let read_path = if pending_path.exists() {
+            pending_path.clone()
+        } else {
+            resolved.clone()
+        };
+
+        let staged_notice = Some(format!(
+            "staged to .hypercode/pending/skills/{}.md — user reviews via /skills diff|approve|reject",
+            stem_name
+        ));
+
+        Ok(ResolvedWrite {
+            read_path,
+            write_path: pending_path,
+            staged_notice,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn make_context(tmp: &std::path::Path) -> ToolContext {
+        ToolContext::new(tmp)
+    }
+
+    #[test]
+    fn test_resolve_write_staged_redirects_skill_write() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = make_context(tmp.path());
+
+        // Create the skills directory
+        std::fs::create_dir_all(tmp.path().join(".hypercode/skills")).unwrap();
+
+        let result = ctx
+            .resolve_write_staged(".hypercode/skills/foo.md")
+            .unwrap();
+
+        assert!(result.staged_notice.is_some());
+        assert!(result.staged_notice.as_ref().unwrap().contains("/skills"));
+        assert!(result
+            .write_path
+            .ends_with(".hypercode/pending/skills/foo.md"));
+        assert!(result.read_path.ends_with(".hypercode/skills/foo.md"));
+    }
+
+    #[test]
+    fn test_resolve_write_staged_in_place_edit() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = make_context(tmp.path());
+
+        // Create both skills and pending directories with the pending file
+        std::fs::create_dir_all(tmp.path().join(".hypercode/skills")).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".hypercode/pending/skills")).unwrap();
+        std::fs::write(
+            tmp.path().join(".hypercode/pending/skills/foo.md"),
+            "draft content",
+        )
+        .unwrap();
+
+        let result = ctx
+            .resolve_write_staged(".hypercode/skills/foo.md")
+            .unwrap();
+
+        // When pending file exists, read from it
+        assert!(result
+            .read_path
+            .ends_with(".hypercode/pending/skills/foo.md"));
+        assert!(result
+            .write_path
+            .ends_with(".hypercode/pending/skills/foo.md"));
+    }
+
+    #[test]
+    fn test_resolve_write_staged_direct_pending_target() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = make_context(tmp.path());
+
+        std::fs::create_dir_all(tmp.path().join(".hypercode/skills")).unwrap();
+
+        let result = ctx
+            .resolve_write_staged(".hypercode/pending/skills/foo.md")
+            .unwrap();
+
+        assert!(result.staged_notice.is_some());
+        assert!(result
+            .write_path
+            .ends_with(".hypercode/pending/skills/foo.md"));
+    }
+
+    #[test]
+    fn test_resolve_write_staged_nested_denied() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = make_context(tmp.path());
+
+        std::fs::create_dir_all(tmp.path().join(".hypercode/skills")).unwrap();
+
+        let result = ctx.resolve_write_staged(".hypercode/skills/sub/foo.md");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("protected metadata"));
+    }
+
+    #[test]
+    fn test_resolve_write_staged_non_md_denied() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = make_context(tmp.path());
+
+        std::fs::create_dir_all(tmp.path().join(".hypercode/skills")).unwrap();
+
+        let result = ctx.resolve_write_staged(".hypercode/skills/foo.txt");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("protected metadata"));
+    }
+
+    #[test]
+    fn test_resolve_write_staged_other_hypercode_denied() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = make_context(tmp.path());
+
+        std::fs::create_dir_all(tmp.path().join(".hypercode")).unwrap();
+
+        let result = ctx.resolve_write_staged(".hypercode/hooks.json");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("protected metadata"));
+    }
+
+    #[test]
+    fn test_resolve_write_staged_reserved_stems_denied() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = make_context(tmp.path());
+
+        std::fs::create_dir_all(tmp.path().join(".hypercode/skills")).unwrap();
+
+        for stem in ["diff", "approve", "reject"] {
+            let result = ctx.resolve_write_staged(&format!(".hypercode/skills/{}.md", stem));
+            assert!(result.is_err(), "stem '{}' should be reserved", stem);
+            assert!(
+                result.unwrap_err().contains("reserved"),
+                "stem '{}' error should mention reserved",
+                stem
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolve_write_staged_normal_file_passthrough() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = make_context(tmp.path());
+
+        let result = ctx.resolve_write_staged("src/main.rs").unwrap();
+        assert!(result.staged_notice.is_none());
+        assert!(result.write_path.ends_with("src/main.rs"));
+        assert!(result.read_path.ends_with("src/main.rs"));
+    }
+
+    #[test]
+    fn test_resolve_write_staged_with_allow_protected_writes() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = make_context(tmp.path()).with_allow_protected_writes(true);
+
+        std::fs::create_dir_all(tmp.path().join(".hypercode/skills")).unwrap();
+
+        // Even with allow_protected_writes, skill writes should still stage
+        let result = ctx
+            .resolve_write_staged(".hypercode/skills/foo.md")
+            .unwrap();
+        assert!(result.staged_notice.is_some());
+        assert!(result
+            .write_path
+            .ends_with(".hypercode/pending/skills/foo.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_write_staged_symlink_escape_denied() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let ctx = make_context(tmp.path());
+
+        // Create a symlink from .hypercode/skills to /tmp (outside workspace)
+        std::fs::create_dir_all(tmp.path().join(".hypercode")).unwrap();
+        symlink("/tmp", tmp.path().join(".hypercode/skills")).unwrap();
+
+        let result = ctx.resolve_write_staged(".hypercode/skills/foo.md");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("outside workspace"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_write_staged_pending_symlink_escape_denied() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let ctx = make_context(tmp.path());
+
+        // Create a REAL .hypercode/skills dir
+        std::fs::create_dir_all(tmp.path().join(".hypercode/skills")).unwrap();
+
+        // Create .hypercode/pending as a real dir
+        std::fs::create_dir_all(tmp.path().join(".hypercode/pending")).unwrap();
+
+        // Create a temp dir OUTSIDE the workspace
+        let outside = TempDir::new().unwrap();
+
+        // Symlink .hypercode/pending/skills to the outside temp dir
+        symlink(outside.path(), tmp.path().join(".hypercode/pending/skills")).unwrap();
+
+        // resolve_write_staged must Err because the destination escapes the workspace
+        let result = ctx.resolve_write_staged(".hypercode/skills/foo.md");
+        assert!(
+            result.is_err(),
+            "symlinked pending dir should be detected as escape"
+        );
+        assert!(
+            result.unwrap_err().contains("outside workspace"),
+            "error should mention outside workspace"
+        );
+    }
+
+    #[test]
+    fn test_resolve_write_staged_no_symlink_pending_not_yet_exists() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = make_context(tmp.path());
+
+        // Create .hypercode/skills but NOT .hypercode/pending/skills
+        std::fs::create_dir_all(tmp.path().join(".hypercode/skills")).unwrap();
+
+        // resolve_write_staged should succeed (guard passes when pending_path doesn't exist)
+        let result = ctx.resolve_write_staged(".hypercode/skills/foo.md");
+        assert!(
+            result.is_ok(),
+            "staging should proceed when pending dir doesn't exist yet"
+        );
+        let resolved = result.unwrap();
+        assert!(resolved.staged_notice.is_some());
+        assert!(resolved
+            .write_path
+            .ends_with(".hypercode/pending/skills/foo.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_write_staged_pending_parent_symlink_escape_denied() {
+        use std::os::unix::fs::symlink;
+
+        // Sibling config: .hypercode/pending symlinked to an outside dir that
+        // does NOT contain skills/ — the guard must walk the ancestors and
+        // catch it (create_dir_all would otherwise write through the symlink).
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = make_context(tmp.path());
+        let outside = tempfile::TempDir::new().unwrap();
+
+        std::fs::create_dir_all(tmp.path().join(".hypercode/skills")).unwrap();
+        symlink(outside.path(), tmp.path().join(".hypercode/pending")).unwrap();
+
+        let result = ctx.resolve_write_staged(".hypercode/skills/foo.md");
+        assert!(
+            result.is_err(),
+            "symlinked .hypercode/pending (without skills/) must be caught by the ancestor walk"
+        );
+        assert!(result.unwrap_err().contains("outside workspace"));
+    }
+
+    #[test]
+    fn test_is_reserved_skill_stem() {
+        assert!(is_reserved_skill_stem("diff"));
+        assert!(is_reserved_skill_stem("approve"));
+        assert!(is_reserved_skill_stem("reject"));
+        assert!(!is_reserved_skill_stem("foo"));
+        assert!(!is_reserved_skill_stem("my-skill"));
+    }
+}

@@ -50,12 +50,12 @@ impl Tool for WriteFileTool {
             Err(e) => return ToolOutput::error(format!("Invalid arguments for write_file: {}", e)),
         };
 
-        let resolved = match ctx.resolve_writable_path(&parsed.path) {
-            Ok(p) => p,
+        let resolved = match ctx.resolve_write_staged(&parsed.path) {
+            Ok(r) => r,
             Err(e) => return ToolOutput::error(e),
         };
 
-        if let Some(parent) = resolved.parent() {
+        if let Some(parent) = resolved.write_path.parent() {
             if let Err(e) = tokio::fs::create_dir_all(parent).await {
                 return ToolOutput::error(format!(
                     "Failed to create parent directories for '{}': {}",
@@ -67,15 +67,19 @@ impl Tool for WriteFileTool {
         let line_count = parsed.content.lines().count();
         let byte_count = parsed.content.len();
 
-        if let Err(e) = tokio::fs::write(&resolved, &parsed.content).await {
+        if let Err(e) = tokio::fs::write(&resolved.write_path, &parsed.content).await {
             return ToolOutput::error(format!("Failed to write '{}': {}", parsed.path, e));
         }
 
-        ToolOutput::success(format!(
+        let mut msg = format!(
             "Wrote {} bytes ({} lines) to '{}'.",
             byte_count,
             line_count,
-            ctx.to_relative_display(&resolved)
-        ))
+            ctx.to_relative_display(&resolved.write_path)
+        );
+        if let Some(notice) = resolved.staged_notice {
+            msg.push_str(&format!(" {}", notice));
+        }
+        ToolOutput::success(msg)
     }
 }

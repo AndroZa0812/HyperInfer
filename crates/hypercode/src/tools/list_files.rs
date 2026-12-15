@@ -8,6 +8,7 @@ use std::path::Path;
 
 const IGNORED_DIRS: &[&str] = &[
     ".git",
+    ".hypercode",
     "target",
     "node_modules",
     ".venv",
