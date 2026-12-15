@@ -94,9 +94,9 @@ tar -xzf "$tmp/$asset" -C "$tmp" || die "failed to extract ${asset}"
 [ -f "$tmp/${BIN_NAME}" ] || die "${asset} did not contain a '${BIN_NAME}' binary"
 
 mkdir -p "$BIN_DIR" || die "cannot create install directory: ${BIN_DIR}"
-cp "$tmp/${BIN_NAME}" "${BIN_DIR}/${BIN_NAME}.new"
-chmod 0755 "${BIN_DIR}/${BIN_NAME}.new"
-mv -f "${BIN_DIR}/${BIN_NAME}.new" "${BIN_DIR}/${BIN_NAME}"
+cp "$tmp/${BIN_NAME}" "${BIN_DIR}/${BIN_NAME}.new" || die "failed to copy binary to ${BIN_DIR}"
+chmod 0755 "${BIN_DIR}/${BIN_NAME}.new" || die "failed to chmod ${BIN_DIR}/${BIN_NAME}.new"
+mv -f "${BIN_DIR}/${BIN_NAME}.new" "${BIN_DIR}/${BIN_NAME}" || die "failed to move binary into place at ${BIN_DIR}/${BIN_NAME}"
 
 msg "Installed ${BIN_DIR}/${BIN_NAME}"
 

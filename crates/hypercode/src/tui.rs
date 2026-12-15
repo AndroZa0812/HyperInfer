@@ -372,7 +372,7 @@ fn render_selection_panel(
         } else if inner.saturating_sub(right_w + 1) >= 1 {
             format!(
                 "╭{} \x1b[90m{}\x1b[0m ─╮",
-                "─".repeat(inner - right_w - 1),
+                "─".repeat(inner - right_w),
                 counter
             )
         } else {
@@ -420,10 +420,9 @@ fn render_selection_panel(
         }
         if any_desc && desc_space > 0 {
             line.push_str("  ");
-            line.push_str(&format!(
-                "\x1b[90m{}\x1b[0m",
-                truncate_to_width(&row.description, desc_space)
-            ));
+            let desc = truncate_to_width(&row.description, desc_space);
+            let pad = " ".repeat(desc_space - str_display_width(&desc));
+            line.push_str(&format!("\x1b[90m{}{}\x1b[0m", desc, pad));
         }
         line.push_str(" │");
         lines.push(line);
@@ -3264,6 +3263,82 @@ mod tests {
             );
         }
         assert!(tiny.iter().any(|l| strip_ansi(l).contains("▸")));
+    }
+
+    #[test]
+    fn test_selection_panel_counter_only_border_width() {
+        // M1 regression: counter-only top border must match bottom border width.
+        // Force the counter-only branch by using a narrow width where the title
+        // doesn't fit but the counter does.
+        let rows = vec![PickerRow {
+            label: "cmd".into(),
+            description: "".into(),
+        }];
+        // Width 18: title "commands" (8) + 3 = 11, counter "1/1" (3) + 3 = 6,
+        // 11 + 6 = 17 > 18 - 2 = 16 inner, so title branch fails.
+        // Counter-only: 6 + 1 = 7 <= 16, so this branch is taken.
+        let panel = render_selection_panel("commands", &rows, 0, 18);
+        let top = strip_ansi(&panel[0]);
+        let bottom = strip_ansi(&panel[panel.len() - 2]);
+        assert_eq!(
+            str_display_width(&top),
+            str_display_width(&bottom),
+            "top border width {} != bottom border width {}",
+            str_display_width(&top),
+            str_display_width(&bottom)
+        );
+    }
+
+    #[test]
+    fn test_selection_panel_empty_desc_rows_align() {
+        // M2 regression: rows with empty descriptions must have the same
+        // display width as rows with descriptions, and the right rail must
+        // be at the same column index.
+        let rows = vec![
+            PickerRow {
+                label: "cmd1".into(),
+                description: "has a description".into(),
+            },
+            PickerRow {
+                label: "cmd2".into(),
+                description: "".into(),
+            },
+            PickerRow {
+                label: "cmd3".into(),
+                description: "another desc".into(),
+            },
+        ];
+        let panel = render_selection_panel("commands", &rows, 0, 60);
+        // Find the content rows (skip top border, footer, and bottom border).
+        let content_rows: Vec<&String> = panel.iter().filter(|l| l.starts_with("│ ")).collect();
+        assert_eq!(content_rows.len(), 3);
+        // All content rows must have the same display width.
+        let widths: Vec<usize> = content_rows
+            .iter()
+            .map(|l| str_display_width(&strip_ansi(l)))
+            .collect();
+        assert!(
+            widths.iter().all(|&w| w == widths[0]),
+            "content row widths differ: {:?}",
+            widths
+        );
+        // The right rail (│) must be at the same column index in all rows.
+        let rail_positions: Vec<usize> = content_rows
+            .iter()
+            .map(|l| {
+                // Char index, not byte offset: the active row's `▸` marker
+                // is multi-byte, which would shift a byte-based rfind by
+                // its extra bytes even though the display column is
+                // identical.
+                let chars: Vec<char> = strip_ansi(l).chars().collect();
+                chars.iter().rposition(|&c| c == '│').unwrap()
+            })
+            .collect();
+        assert!(
+            rail_positions.iter().all(|&p| p == rail_positions[0]),
+            "right rail positions differ: {:?}",
+            rail_positions
+        );
     }
 
     #[test]

@@ -13,7 +13,9 @@ param(
     [switch]$AddToPath
 )
 
+$prevErrorAction = $ErrorActionPreference
 $ErrorActionPreference = "Stop"
+try {
 
 $Repo = "AndroZa0812/HyperInfer"
 $BinName = "hypercode"
@@ -36,11 +38,15 @@ function Fail([string]$Message) {
 }
 
 # --- OS / arch detection ----------------------------------------------------
+# PROCESSOR_ARCHITEW6432 is set when 32-bit PowerShell runs on 64-bit Windows
+# (WoW64). Prefer it so the correct binary is selected.
+$arch = $env:PROCESSOR_ARCHITECTURE
+if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
 $target = $null
-switch ($env:PROCESSOR_ARCHITECTURE) {
+switch ($arch) {
     "AMD64" { $target = "x86_64-pc-windows-msvc" }
     "ARM64" { Fail "no ARM64 build is published yet (open an issue if you need one)" }
-    default { Fail "unsupported architecture: $($env:PROCESSOR_ARCHITECTURE)" }
+    default { Fail "unsupported architecture: $arch" }
 }
 
 # --- Resolve version --------------------------------------------------------
@@ -104,7 +110,9 @@ try {
 
     # --- PATH guidance --------------------------------------------------------
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if ($userPath -notlike "*$BinDir*") {
+    $pathEntries = if ($userPath) { $userPath.Split(';') } else { @() }
+    $alreadyOnPath = $pathEntries | Where-Object { $_.Trim().TrimEnd('\') -ieq $BinDir.Trim().TrimEnd('\') }
+    if (-not $alreadyOnPath) {
         if ($AddToPath) {
             [Environment]::SetEnvironmentVariable("Path", "$userPath;$BinDir", "User")
             Write-Host "Added $BinDir to your user PATH (restart terminals to pick it up)."
@@ -117,4 +125,7 @@ try {
     Write-Host "Run '$BinName --help' to get started."
 } finally {
     Remove-Item -Recurse -Force $tempDir -ErrorAction SilentlyContinue
+}
+} finally {
+    $ErrorActionPreference = $prevErrorAction
 }

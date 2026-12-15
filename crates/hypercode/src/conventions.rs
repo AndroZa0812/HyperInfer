@@ -591,6 +591,7 @@ mod tests {
 
     #[test]
     fn test_load_skill_builtin() {
+        let _home_lock = HOME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let tmp = TempDir::new().unwrap();
         let skill = load_skill(tmp.path(), "hypercode-conventions");
         assert!(skill.is_some());
@@ -603,6 +604,7 @@ mod tests {
 
     #[test]
     fn test_load_skill_rejects_path_traversal() {
+        let _home_lock = HOME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let tmp = TempDir::new().unwrap();
         assert!(load_skill(tmp.path(), "../escape").is_none());
         assert!(load_skill(tmp.path(), "a/b").is_none());
@@ -611,6 +613,7 @@ mod tests {
 
     #[test]
     fn test_load_skill_by_name() {
+        let _home_lock = HOME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let tmp = TempDir::new().unwrap();
         let skills_dir = tmp.path().join(".hypercode/skills");
         fs::create_dir_all(&skills_dir).unwrap();
@@ -656,6 +659,7 @@ mod tests {
 
     #[test]
     fn test_load_skill_finds_builtin() {
+        let _home_lock = HOME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let tmp = TempDir::new().unwrap();
         let skill = load_skill(tmp.path(), "migrate-from-cursor").expect("builtin must resolve");
         assert_eq!(skill.name, "migrate-from-cursor");
@@ -665,6 +669,7 @@ mod tests {
 
     #[test]
     fn test_project_overrides_builtin() {
+        let _home_lock = HOME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let tmp = TempDir::new().unwrap();
         let skills_dir = tmp.path().join(".hypercode/skills");
         fs::create_dir_all(&skills_dir).unwrap();
@@ -679,6 +684,35 @@ mod tests {
         assert_eq!(skill.description, "Project override");
     }
 
+    /// Tests whose skill resolution touches the process-global HOME env
+    /// var hold this lock — mutators AND readers, since list_skills /
+    /// load_skill resolve the user layer via HOME. The harness runs tests
+    /// in parallel threads, and unsynchronized interleavings flake
+    /// (caught live: a redirected HOME made the precedence test see a
+    /// user-level shadow of a skill it asserts is builtin).
+    static HOME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct HomeGuard {
+        prev: Option<String>,
+    }
+    impl HomeGuard {
+        fn set(path: &Path) -> Self {
+            let prev = std::env::var("HOME").ok();
+            std::env::set_var("HOME", path);
+            Self { prev }
+        }
+    }
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(h) => std::env::set_var("HOME", h),
+                // Previously unset: unset it again rather than leaking the
+                // tempdir HOME into later tests.
+                None => std::env::remove_var("HOME"),
+            }
+        }
+    }
+
     #[test]
     fn test_user_overrides_builtin() {
         let home = TempDir::new().unwrap();
@@ -690,20 +724,12 @@ mod tests {
         )
         .unwrap();
 
-        let prev_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", home.path());
+        let _home_lock = HOME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = HomeGuard::set(home.path());
 
         // Built-in is shadowed by the user-level file...
-        let skill = load_skill(Path::new("/nonexistent-workspace"), "hypercode-setup");
-        let skill = match skill {
-            Some(s) => s,
-            None => {
-                if let Some(h) = prev_home {
-                    std::env::set_var("HOME", h);
-                }
-                panic!("user skill must resolve when HOME is overridden")
-            }
-        };
+        let skill = load_skill(Path::new("/nonexistent-workspace"), "hypercode-setup")
+            .expect("user skill must resolve when HOME is overridden");
         assert_eq!(skill.body, "User body.");
 
         // ...but a project skill still beats the user file.
@@ -717,14 +743,44 @@ mod tests {
         .unwrap();
         let skill = load_skill(tmp.path(), "hypercode-setup").expect("project beats user");
         assert_eq!(skill.body, "Project body.");
+    }
 
-        if let Some(h) = prev_home {
-            std::env::set_var("HOME", h);
-        }
+    #[test]
+    fn test_list_skills_user_layer_dedup() {
+        let home = TempDir::new().unwrap();
+        let user_skills = home.path().join(".hypercode/skills");
+        fs::create_dir_all(&user_skills).unwrap();
+        fs::write(
+            user_skills.join("setup.md"),
+            "---\nname: hypercode-setup\ndescription: User override\n---\n\nUser body.",
+        )
+        .unwrap();
+
+        let _home_lock = HOME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = HomeGuard::set(home.path());
+
+        let listings = list_skills(Path::new("/nonexistent-workspace"));
+        // Same name at user and built-in layers → exactly one listing.
+        assert_eq!(
+            listings
+                .iter()
+                .filter(|l| l.skill.name == "hypercode-setup")
+                .count(),
+            1
+        );
+        assert_eq!(
+            listings
+                .iter()
+                .find(|l| l.skill.name == "hypercode-setup")
+                .unwrap()
+                .source,
+            SkillSource::User
+        );
     }
 
     #[test]
     fn test_list_skills_precedence_and_dedup() {
+        let _home_lock = HOME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let tmp = TempDir::new().unwrap();
         let project_skills = tmp.path().join(".hypercode/skills");
         fs::create_dir_all(&project_skills).unwrap();
