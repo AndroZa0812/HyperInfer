@@ -442,6 +442,169 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_write_file_stages_skill_to_pending() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = ToolContext::new(tmp.path());
+        let registry = ToolRegistry::with_default_coding_tools();
+
+        // Create the skills directory
+        std::fs::create_dir_all(tmp.path().join(".hypercode/skills")).unwrap();
+
+        let result = registry
+            .execute(
+                &make_call(
+                    "write_file",
+                    serde_json::json!({
+                        "path": ".hypercode/skills/foo.md",
+                        "content": "# Foo Skill\n\nContent here.\n"
+                    }),
+                ),
+                &ctx,
+            )
+            .await;
+
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("staged"),
+            "expected staged notice: {}",
+            result.content
+        );
+
+        // File should exist at pending path, NOT at skills path
+        let pending_path = tmp.path().join(".hypercode/pending/skills/foo.md");
+        let skills_path = tmp.path().join(".hypercode/skills/foo.md");
+        assert!(pending_path.exists(), "pending file should exist");
+        assert!(!skills_path.exists(), "skills file should NOT exist");
+
+        // Verify content
+        let content = tokio::fs::read_to_string(&pending_path).await.unwrap();
+        assert_eq!(content, "# Foo Skill\n\nContent here.\n");
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_live_skill_creates_pending() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = ToolContext::new(tmp.path());
+        let registry = ToolRegistry::with_default_coding_tools();
+
+        // Create a live skill file
+        let skills_dir = tmp.path().join(".hypercode/skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        let live_path = skills_dir.join("bar.md");
+        std::fs::write(&live_path, "# Bar Skill\n\nOriginal content.\n").unwrap();
+
+        // Edit the live skill — should read from live, write to pending
+        let result = registry
+            .execute(
+                &make_call(
+                    "edit_file",
+                    serde_json::json!({
+                        "path": ".hypercode/skills/bar.md",
+                        "target": "Original content.",
+                        "replacement": "Edited content."
+                    }),
+                ),
+                &ctx,
+            )
+            .await;
+
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("staged"),
+            "expected staged notice: {}",
+            result.content
+        );
+
+        // Pending file should exist with edited content
+        let pending_path = tmp.path().join(".hypercode/pending/skills/bar.md");
+        assert!(pending_path.exists(), "pending file should exist");
+        let pending_content = tokio::fs::read_to_string(&pending_path).await.unwrap();
+        assert!(pending_content.contains("Edited content."));
+
+        // Live file should be UNCHANGED (the ENOENT regression)
+        let live_content = tokio::fs::read_to_string(&live_path).await.unwrap();
+        assert!(
+            live_content.contains("Original content."),
+            "live file should be unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_pending_draft_edits_in_place() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = ToolContext::new(tmp.path());
+        let registry = ToolRegistry::with_default_coding_tools();
+
+        // Create a live skill and a pending draft
+        let skills_dir = tmp.path().join(".hypercode/skills");
+        let pending_dir = tmp.path().join(".hypercode/pending/skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::fs::create_dir_all(&pending_dir).unwrap();
+
+        let live_path = skills_dir.join("baz.md");
+        let pending_path = pending_dir.join("baz.md");
+        std::fs::write(&live_path, "# Baz Skill\n\nLive content.\n").unwrap();
+        std::fs::write(&pending_path, "# Baz Skill\n\nDraft content.\n").unwrap();
+
+        // Edit — should read from pending, write to pending
+        let result = registry
+            .execute(
+                &make_call(
+                    "edit_file",
+                    serde_json::json!({
+                        "path": ".hypercode/skills/baz.md",
+                        "target": "Draft content.",
+                        "replacement": "Updated draft."
+                    }),
+                ),
+                &ctx,
+            )
+            .await;
+
+        assert!(!result.is_error, "{}", result.content);
+
+        // Pending file should have the updated content
+        let pending_content = tokio::fs::read_to_string(&pending_path).await.unwrap();
+        assert!(pending_content.contains("Updated draft."));
+
+        // Live file should be untouched
+        let live_content = tokio::fs::read_to_string(&live_path).await.unwrap();
+        assert!(live_content.contains("Live content."));
+    }
+
+    #[tokio::test]
+    async fn test_write_file_normal_path_no_staging() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = ToolContext::new(tmp.path());
+        let registry = ToolRegistry::with_default_coding_tools();
+
+        let result = registry
+            .execute(
+                &make_call(
+                    "write_file",
+                    serde_json::json!({
+                        "path": "src/main.rs",
+                        "content": "fn main() {}\n"
+                    }),
+                ),
+                &ctx,
+            )
+            .await;
+
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            !result.content.contains("staged"),
+            "normal path should not be staged"
+        );
+
+        // File should exist at the normal path
+        let file_path = tmp.path().join("src/main.rs");
+        assert!(file_path.exists());
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert_eq!(content, "fn main() {}\n");
+    }
+
+    #[tokio::test]
     async fn test_list_files_and_grep() {
         let tmp = TempDir::new().unwrap();
         let ctx = ToolContext::new(tmp.path());

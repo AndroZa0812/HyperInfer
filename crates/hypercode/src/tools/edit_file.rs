@@ -62,12 +62,12 @@ impl Tool for EditFileTool {
             return ToolOutput::error("Error: `target` cannot be empty in edit_file.");
         }
 
-        let resolved = match ctx.resolve_writable_path(&parsed.path) {
-            Ok(p) => p,
+        let resolved = match ctx.resolve_write_staged(&parsed.path) {
+            Ok(r) => r,
             Err(e) => return ToolOutput::error(e),
         };
 
-        let original = match tokio::fs::read_to_string(&resolved).await {
+        let original = match tokio::fs::read_to_string(&resolved.read_path).await {
             Ok(s) => s,
             Err(e) => {
                 return ToolOutput::error(format!("Failed to read '{}': {}", parsed.path, e));
@@ -78,14 +78,14 @@ impl Tool for EditFileTool {
         if match_count == 0 {
             return ToolOutput::error(format!(
                 "Error: `target` string was not found in '{}'. Use `read_file` to inspect the exact file contents and whitespace before retrying.",
-                ctx.to_relative_display(&resolved)
+                ctx.to_relative_display(&resolved.read_path)
             ));
         }
         if match_count > 1 {
             return ToolOutput::error(format!(
                 "Error: `target` matched {} locations in '{}'. Include more surrounding context lines in `target` so it matches uniquely.",
                 match_count,
-                ctx.to_relative_display(&resolved)
+                ctx.to_relative_display(&resolved.read_path)
             ));
         }
 
@@ -99,16 +99,30 @@ impl Tool for EditFileTool {
         let replacement_lines = parsed.replacement.lines().count();
 
         let updated = original.replacen(&parsed.target, &parsed.replacement, 1);
-        if let Err(e) = tokio::fs::write(&resolved, &updated).await {
+
+        if let Some(parent) = resolved.write_path.parent() {
+            if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                return ToolOutput::error(format!(
+                    "Failed to create parent directories for '{}': {}",
+                    parsed.path, e
+                ));
+            }
+        }
+
+        if let Err(e) = tokio::fs::write(&resolved.write_path, &updated).await {
             return ToolOutput::error(format!("Failed to write '{}': {}", parsed.path, e));
         }
 
-        ToolOutput::success(format!(
+        let mut msg = format!(
             "Edited '{}' at line {} (-{} / +{} lines).",
-            ctx.to_relative_display(&resolved),
+            ctx.to_relative_display(&resolved.write_path),
             start_line,
             target_lines,
             replacement_lines
-        ))
+        );
+        if let Some(notice) = resolved.staged_notice {
+            msg.push_str(&format!(" {}", notice));
+        }
+        ToolOutput::success(msg)
     }
 }
