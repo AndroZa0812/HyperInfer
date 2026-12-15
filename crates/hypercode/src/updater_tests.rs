@@ -153,6 +153,32 @@ fn test_replace_binary_windows_rollback_on_write_failure() {
     assert_eq!(new_content, b"new bytes");
 }
 
+#[test]
+fn test_replace_binary_windows_rollback_failure_surfaces_location() {
+    // Double failure: the write op fails AND blocks the rollback by
+    // leaving a directory at the exe path, so neither the remove nor the
+    // restore rename can succeed. The error must still name where the
+    // previous binary survived instead of failing silently.
+    let tmp = tempfile::tempdir().unwrap();
+    let exe = tmp.path().join("hypercode.exe");
+    let original = b"original binary content";
+    std::fs::write(&exe, original).unwrap();
+
+    let result = replace_binary_windows(&exe, b"new bytes", |_, _| {
+        std::fs::create_dir(&exe).ok();
+        Err(UpdateError::Io("simulated write failure".to_string()))
+    });
+    let msg = result.expect_err("expected failure").to_string();
+    assert!(msg.contains("simulated write failure"), "{msg}");
+    assert!(
+        msg.contains(".exe.old"),
+        "error must name the backup location: {msg}"
+    );
+    // The previous binary survives at .exe.old.
+    let old = exe.with_extension("exe.old");
+    assert_eq!(std::fs::read(&old).unwrap(), original);
+}
+
 // --- GitHub release resolution (mock server) ---------------------------------
 
 async fn start_mock_server(router: axum::Router) -> std::net::SocketAddr {
