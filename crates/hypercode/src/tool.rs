@@ -387,7 +387,7 @@ impl ToolContext {
         let skills_dir = self.workspace_root.join(".hypercode/skills");
         let pending_dir = self.workspace_root.join(".hypercode/pending/skills");
 
-        let (target_dir, stem) = if let Ok(rel) = resolved.strip_prefix(&skills_dir) {
+        let (_target_dir, stem) = if let Ok(rel) = resolved.strip_prefix(&skills_dir) {
             (skills_dir.clone(), rel)
         } else if let Ok(rel) = resolved.strip_prefix(&pending_dir) {
             (pending_dir.clone(), rel)
@@ -431,20 +431,28 @@ impl ToolContext {
             ));
         }
 
-        // Symlink guard: ensure target dir doesn't escape workspace via symlink
-        if target_dir.exists() {
-            if let Ok(canon) = std::fs::canonicalize(&target_dir) {
-                if !canon.starts_with(&self.workspace_root) {
+        // Build pending path
+        let pending_path = pending_dir.join(stem);
+
+        // Symlink guard: ensure pending path doesn't escape workspace via symlink.
+        // If the pending directory exists, canonicalize it and check containment.
+        // If it doesn't exist, no symlink escape is possible (it will be created fresh).
+        if pending_dir.exists() {
+            if let Ok(canon_dir) = std::fs::canonicalize(&pending_dir) {
+                if !canon_dir.starts_with(&self.workspace_root) {
                     return Err(format!(
                         "Write denied: path '{}' resolves outside workspace root via symlink",
                         raw_path
                     ));
                 }
+            } else {
+                // Directory exists but canonicalize failed — fail closed
+                return Err(format!(
+                    "Write denied: path '{}' could not be canonicalized",
+                    raw_path
+                ));
             }
         }
-
-        // Build pending path
-        let pending_path = pending_dir.join(stem);
 
         // Determine read path: if pending file exists, read from it; otherwise read from live
         let read_path = if pending_path.exists() {
@@ -636,6 +644,59 @@ mod tests {
         let result = ctx.resolve_write_staged(".hypercode/skills/foo.md");
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("outside workspace"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_write_staged_pending_symlink_escape_denied() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let ctx = make_context(tmp.path());
+
+        // Create a REAL .hypercode/skills dir
+        std::fs::create_dir_all(tmp.path().join(".hypercode/skills")).unwrap();
+
+        // Create .hypercode/pending as a real dir
+        std::fs::create_dir_all(tmp.path().join(".hypercode/pending")).unwrap();
+
+        // Create a temp dir OUTSIDE the workspace
+        let outside = TempDir::new().unwrap();
+
+        // Symlink .hypercode/pending/skills to the outside temp dir
+        symlink(outside.path(), tmp.path().join(".hypercode/pending/skills")).unwrap();
+
+        // resolve_write_staged must Err because the destination escapes the workspace
+        let result = ctx.resolve_write_staged(".hypercode/skills/foo.md");
+        assert!(
+            result.is_err(),
+            "symlinked pending dir should be detected as escape"
+        );
+        assert!(
+            result.unwrap_err().contains("outside workspace"),
+            "error should mention outside workspace"
+        );
+    }
+
+    #[test]
+    fn test_resolve_write_staged_no_symlink_pending_not_yet_exists() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = make_context(tmp.path());
+
+        // Create .hypercode/skills but NOT .hypercode/pending/skills
+        std::fs::create_dir_all(tmp.path().join(".hypercode/skills")).unwrap();
+
+        // resolve_write_staged should succeed (guard passes when pending_path doesn't exist)
+        let result = ctx.resolve_write_staged(".hypercode/skills/foo.md");
+        assert!(
+            result.is_ok(),
+            "staging should proceed when pending dir doesn't exist yet"
+        );
+        let resolved = result.unwrap();
+        assert!(resolved.staged_notice.is_some());
+        assert!(resolved
+            .write_path
+            .ends_with(".hypercode/pending/skills/foo.md"));
     }
 
     #[test]

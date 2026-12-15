@@ -142,7 +142,7 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "skills",
         aliases: &[],
         description: "List available skills (built-in, user, project) or load one",
-        usage: "/skills [name]",
+        usage: "/skills [name|diff|approve|reject]",
     },
     SlashCommandSpec {
         name: "docs",

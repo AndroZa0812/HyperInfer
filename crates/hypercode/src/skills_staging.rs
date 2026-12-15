@@ -29,7 +29,16 @@ pub fn list_staged_skills(workspace_root: &Path) -> Result<Vec<String>, String> 
         if path.is_file() {
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 if let Some(id) = name.strip_suffix(".md") {
-                    skills.push(id.to_string());
+                    // Symlink guard for each staged file
+                    if verify_path_in_workspace(
+                        &path,
+                        workspace_root,
+                        &format!("staged skill '{}'", id),
+                    )
+                    .is_ok()
+                    {
+                        skills.push(id.to_string());
+                    }
                 }
             }
         }
@@ -65,6 +74,25 @@ fn validate_skill_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Shared symlink guard: verify a path resolves within the workspace root.
+///
+/// Returns Ok(()) if the path is safe, Err with a message if it escapes
+/// the workspace via symlink or cannot be canonicalized.
+fn verify_path_in_workspace(path: &Path, workspace_root: &Path, label: &str) -> Result<(), String> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if !canon.starts_with(workspace_root) {
+            return Err(format!(
+                "Path '{}' resolves outside workspace root via symlink",
+                label
+            ));
+        }
+    } else if path.exists() {
+        // File exists but canonicalize failed — fail closed
+        return Err(format!("Path '{}' could not be canonicalized", label));
+    }
+    Ok(())
+}
+
 /// Compute a unified diff between a staged skill and its live version.
 ///
 /// Returns the diff as a string. If no live version exists, shows the
@@ -83,6 +111,14 @@ pub fn diff_staged_skill(workspace_root: &Path, id: &str) -> Result<String, Stri
         return Err(format!("No staged skill found for '{}'{}", id, hint));
     }
 
+    // Symlink guard
+    verify_path_in_workspace(
+        &staged_path,
+        workspace_root,
+        &format!("staged skill '{}'", id),
+    )?;
+    verify_path_in_workspace(&live_path, workspace_root, &format!("live skill '{}'", id))?;
+
     let staged_content = fs::read_to_string(&staged_path)
         .map_err(|e| format!("Failed to read staged skill '{}': {}", id, e))?;
 
@@ -100,6 +136,11 @@ pub fn diff_staged_skill(workspace_root: &Path, id: &str) -> Result<String, Stri
 
     let live_content = fs::read_to_string(&live_path)
         .map_err(|e| format!("Failed to read live skill '{}': {}", id, e))?;
+
+    // If identical, report no changes
+    if live_content == staged_content {
+        return Ok("(no changes)".to_string());
+    }
 
     // Compute unified diff
     unified_line_diff(
@@ -121,23 +162,32 @@ pub fn approve_staged_skill(workspace_root: &Path, id: &str) -> Result<String, S
         return Err(format!("No staged skill found for '{}'", id));
     }
 
+    // Symlink guard
+    verify_path_in_workspace(
+        &staged_path,
+        workspace_root,
+        &format!("staged skill '{}'", id),
+    )?;
+    verify_path_in_workspace(&live_path, workspace_root, &format!("live skill '{}'", id))?;
+
     // Validate frontmatter before approving
     let content = fs::read_to_string(&staged_path)
         .map_err(|e| format!("Failed to read staged skill '{}': {}", id, e))?;
     let fm = parse_frontmatter(&content);
-    if !fm.fields.contains_key("name") {
-        return Err(format!(
-            "Staged skill '{}' missing required 'name' frontmatter field",
-            id
-        ));
-    }
-    if let Some(name) = fm.fields.get("name") {
-        if name != id {
+    match fm.fields.get("name") {
+        None => {
+            return Err(format!(
+                "Staged skill '{}' missing required 'name' frontmatter field",
+                id
+            ));
+        }
+        Some(name) if name != id => {
             return Err(format!(
                 "Staged skill '{}' frontmatter name '{}' does not match filename stem",
                 id, name
             ));
         }
+        _ => {}
     }
 
     // Ensure live skills directory exists
@@ -179,6 +229,13 @@ pub fn reject_staged_skill(workspace_root: &Path, id: &str) -> Result<String, St
         return Err(format!("No staged skill found for '{}'", id));
     }
 
+    // Symlink guard
+    verify_path_in_workspace(
+        &staged_path,
+        workspace_root,
+        &format!("staged skill '{}'", id),
+    )?;
+
     fs::remove_file(&staged_path).map_err(|e| format!("Failed to reject skill '{}': {}", id, e))?;
 
     Ok(format!("Skill '{}' rejected and removed from staging.", id))
@@ -187,14 +244,23 @@ pub fn reject_staged_skill(workspace_root: &Path, id: &str) -> Result<String, St
 /// Compute a unified line diff between two strings.
 ///
 /// Uses a simple LCS-based approach. Returns a unified diff format string.
+/// Caps input at 2000 lines each to avoid O(n*m) blowup on huge files.
 fn unified_line_diff(
     old_path: &str,
     new_path: &str,
     old_content: &str,
     new_content: &str,
 ) -> Result<String, String> {
-    let old_lines: Vec<&str> = old_content.lines().collect();
-    let new_lines: Vec<&str> = new_content.lines().collect();
+    const MAX_LINES: usize = 2000;
+    let mut old_lines: Vec<&str> = old_content.lines().collect();
+    let mut new_lines: Vec<&str> = new_content.lines().collect();
+
+    if old_lines.len() > MAX_LINES {
+        old_lines.truncate(MAX_LINES);
+    }
+    if new_lines.len() > MAX_LINES {
+        new_lines.truncate(MAX_LINES);
+    }
 
     // Compute LCS table
     let m = old_lines.len();
@@ -281,14 +347,15 @@ fn unified_line_diff(
     }
 
     if in_hunk {
-        // Insert hunk header at the right position
+        // Insert hunk header after the +++ line
         let header = format!(
             "@@ -{},{} +{},{} @@\n",
             old_start, old_count, new_start, new_count
         );
-        // Find the position after the +++ line
-        let pos = diff.find("\n").unwrap() + 1;
-        diff.insert_str(pos, &header);
+        // Find the position after the +++ line (second newline)
+        let first_newline = diff.find('\n').unwrap();
+        let second_newline = diff[first_newline + 1..].find('\n').unwrap() + first_newline + 1;
+        diff.insert_str(second_newline + 1, &header);
     }
 
     Ok(diff)
@@ -576,5 +643,97 @@ mod tests {
 
         // load_skill on the stem finds the live skill
         assert!(crate::conventions::load_skill(&root, "x").is_some());
+    }
+
+    #[test]
+    fn test_symlink_escape_detected() {
+        let (tmp, root) = setup_test_workspace();
+
+        // Create a target truly outside the workspace (not just a sibling dir)
+        let outside_tmp = TempDir::new().unwrap();
+        let outside = outside_tmp.path().join("secret.md");
+        fs::write(&outside, "secret\n").unwrap();
+
+        // Create a symlink inside pending that points outside the workspace
+        let link_path = root.join(".hypercode/pending/skills/escape.md");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&outside, &link_path).unwrap();
+
+        // diff should detect the escape
+        let result = diff_staged_skill(&root, "escape");
+        let err_msg = match result {
+            Ok(d) => panic!("symlink escape not detected, got diff: {}", d),
+            Err(e) => e,
+        };
+        assert!(
+            err_msg.contains("outside workspace root"),
+            "wrong error message: {}",
+            err_msg
+        );
+
+        // Clean up
+        drop(tmp);
+        drop(outside_tmp);
+    }
+
+    #[test]
+    fn test_diff_hunk_header_position() {
+        let result = unified_line_diff(
+            "a.txt",
+            "b.txt",
+            "line1\nold\nline3\n",
+            "line1\nnew\nline3\n",
+        )
+        .unwrap();
+        // @@ header must come after +++ line, not after first newline
+        let lines: Vec<&str> = result.lines().collect();
+        let plus_idx = lines.iter().position(|l| l.starts_with("+++")).unwrap();
+        let hunk_idx = lines.iter().position(|l| l.starts_with("@@")).unwrap();
+        assert!(
+            hunk_idx > plus_idx,
+            "hunk header must come after +++ line; got lines: {:?}",
+            lines
+        );
+    }
+
+    #[test]
+    fn test_diff_identical_no_changes() {
+        let (_tmp, root) = setup_test_workspace();
+        fs::write(root.join(".hypercode/skills/same.md"), "content\n").unwrap();
+        fs::write(root.join(".hypercode/pending/skills/same.md"), "content\n").unwrap();
+        let diff = diff_staged_skill(&root, "same").unwrap();
+        assert_eq!(diff, "(no changes)");
+    }
+
+    #[test]
+    fn test_diff_new_skill_footer() {
+        let (_tmp, root) = setup_test_workspace();
+        fs::write(
+            root.join(".hypercode/pending/skills/new.md"),
+            "---\nname: new\n---\nBody\n",
+        )
+        .unwrap();
+        let diff = diff_staged_skill(&root, "new").unwrap();
+        assert!(
+            diff.contains("(new skill)"),
+            "new skill diff should have footer: {}",
+            diff
+        );
+    }
+
+    #[test]
+    fn test_legacy_live_skills_still_load() {
+        let (_tmp, root) = setup_test_workspace();
+        // Create a live skill directly (not via staging)
+        fs::write(
+            root.join(".hypercode/skills/legacy.md"),
+            "---\nname: legacy\n---\nLegacy content\n",
+        )
+        .unwrap();
+        let skill = crate::conventions::load_skill(&root, "legacy");
+        assert!(skill.is_some(), "legacy live skill should still load");
+        assert_eq!(skill.unwrap().name, "legacy");
     }
 }
