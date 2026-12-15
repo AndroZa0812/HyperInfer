@@ -1,5 +1,7 @@
 //! Terminal UI, CLI argument parsing, interactive approval prompt, and REPL loop for `hypercode`.
 
+use std::io::IsTerminal;
+
 use crate::a2a::A2aServer;
 use crate::agent::{
     Agent, AgentConfig, AgentError, AgentEvent, ApprovalHandler, ApprovalMode, EventSink,
@@ -82,6 +84,122 @@ fn format_recent_session_line(session: &crate::session::PersistedSession) -> Str
     };
     let rel = relative_time_from(session.updated_at);
     format!("  {}  {}  {}  {}", id_prefix, title, session.model, rel)
+}
+
+/// Result of the interactive session picker.
+enum Picked {
+    /// User selected a session.
+    Session(String),
+    /// User wants a fresh session (Esc/q).
+    Fresh,
+    /// User aborted the picker (Ctrl-C).
+    Abort,
+}
+
+/// Interactive session picker for `--resume` with no explicit target.
+fn pick_session_interactive(sessions: &[crate::session::PersistedSession]) -> Option<Picked> {
+    use crate::session_picker::{PickerAction, SessionPicker};
+    use crossterm::event::{read, Event, KeyEventKind};
+    use std::io::Write;
+
+    if sessions.is_empty() {
+        return None;
+    }
+
+    // Build display rows using the shared formatter, truncated to terminal width
+    let term_width = crossterm::terminal::size()
+        .map(|(w, _)| w as usize)
+        .unwrap_or(80);
+    // Row prefix is "│   " (3 chars) + marker; leave margin for that
+    let row_width = term_width.saturating_sub(6);
+    let rows: Vec<String> = sessions
+        .iter()
+        .map(|s| {
+            let line = format_recent_session_line(s);
+            if line.chars().count() > row_width {
+                let mut out: String = line.chars().take(row_width.saturating_sub(1)).collect();
+                out.push('…');
+                out
+            } else {
+                line
+            }
+        })
+        .collect();
+
+    let mut picker = SessionPicker::new(rows);
+    let _raw = crate::tui::RawModeGuard::enter().ok()?;
+
+    let mut last_frame_lines = 0;
+
+    fn erase_frame(lines: usize) {
+        if lines == 0 {
+            return;
+        }
+        // Move cursor up to the start of the previous frame and clear each line
+        write!(std::io::stderr(), "\r\x1b[{}A", lines).ok();
+        for _ in 0..lines {
+            write!(std::io::stderr(), "\r\x1b[0K\n").ok();
+        }
+        // Move back up to the first cleared line
+        write!(std::io::stderr(), "\r\x1b[{}A", lines).ok();
+    }
+
+    let mut dirty = true;
+
+    loop {
+        if dirty {
+            // Erase previous frame before repainting
+            erase_frame(last_frame_lines);
+
+            let rendered = picker.render("Resume session — newest first", 10);
+            // Convert \n to \r\n for raw mode
+            let rendered = rendered.replace('\n', "\r\n");
+            write!(std::io::stderr(), "{}", rendered).ok();
+            std::io::stderr().flush().ok();
+
+            // Count lines in the rendered frame for next erase
+            last_frame_lines = rendered.matches('\n').count();
+            dirty = false;
+        }
+
+        let event = match read() {
+            Ok(e) => e,
+            Err(_) => {
+                // Read error → fresh session
+                erase_frame(last_frame_lines);
+                return Some(Picked::Fresh);
+            }
+        };
+
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                match picker.handle_key(key) {
+                    PickerAction::Select(i) => {
+                        erase_frame(last_frame_lines);
+                        return Some(Picked::Session(sessions[i].id.clone()));
+                    }
+                    PickerAction::Fresh => {
+                        erase_frame(last_frame_lines);
+                        return Some(Picked::Fresh);
+                    }
+                    PickerAction::Abort => {
+                        erase_frame(last_frame_lines);
+                        return Some(Picked::Abort);
+                    }
+                    PickerAction::Redraw => {
+                        dirty = true;
+                    }
+                    PickerAction::Continue => {
+                        // No repaint — just wait for next input
+                    }
+                }
+            }
+            Event::Resize(_, _) => {
+                dirty = true;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Format a relative time string from a UTC datetime.
@@ -2131,40 +2249,78 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
     if let Some(ref target) = opts.resume {
         if let Some(ref store) = store {
             let ws = agent.workspace_root().to_string_lossy().to_string();
-            let session = match store.find_by_prefix(target, Some(&ws)) {
-                Ok(Some(s)) => Some(s),
-                Ok(None) => match store.find_by_prefix(target, None) {
-                    Ok(Some(s)) => Some(s),
-                    Ok(None) => {
-                        eprintln!("No session found matching '{}'", target);
-                        // List recent sessions for this workspace
-                        if let Ok(recent) = store.list_workspace_sessions(&ws, 5) {
-                            if !recent.is_empty() {
-                                eprintln!("Recent sessions for this workspace:");
-                                for s in &recent {
-                                    eprintln!("{}", format_recent_session_line(s));
-                                }
+
+            // If target is "latest" (the default when --resume is given without an arg),
+            // and we're on an interactive TTY with workspace sessions, show the picker.
+            // Skip the picker for scripted (-p) or web/daemon modes.
+            let effective_target = if target == "latest"
+                && crate::tui::is_interactive_tty()
+                && opts.prompt.is_none()
+                && std::io::stderr().is_terminal()
+            {
+                match store.list_workspace_sessions(&ws, 10) {
+                    Ok(sessions) if !sessions.is_empty() => {
+                        match pick_session_interactive(&sessions) {
+                            Some(Picked::Session(id)) => Some(id),
+                            Some(Picked::Fresh) => {
+                                // User chose fresh session — skip resume entirely
+                                eprintln!("Starting fresh session (no resume).");
+                                None
+                            }
+                            Some(Picked::Abort) => {
+                                // Ctrl-C: exit cleanly before any session/agent work
+                                return Ok(());
+                            }
+                            None => {
+                                // Picker failed — fall back to latest
+                                Some(target.clone())
                             }
                         }
-                        // If the user explicitly passed an id/prefix (not the "latest" default),
-                        // return an error so they can read the list in their shell.
-                        if target != "latest" {
-                            return Err(format!(
-                                "No session found matching '{}'. Recent sessions for this workspace are listed above; re-run hypercode --resume <prefix>.",
-                                target
-                            ));
-                        }
-                        None
                     }
+                    _ => Some(target.clone()),
+                }
+            } else {
+                Some(target.clone())
+            };
+
+            let session = if let Some(et) = &effective_target {
+                match store.find_by_prefix(et, Some(&ws)) {
+                    Ok(Some(s)) => Some(s),
+                    Ok(None) => match store.find_by_prefix(et, None) {
+                        Ok(Some(s)) => Some(s),
+                        Ok(None) => {
+                            eprintln!("No session found matching '{}'", et);
+                            // List recent sessions for this workspace
+                            if let Ok(recent) = store.list_workspace_sessions(&ws, 5) {
+                                if !recent.is_empty() {
+                                    eprintln!("Recent sessions for this workspace:");
+                                    for s in &recent {
+                                        eprintln!("{}", format_recent_session_line(s));
+                                    }
+                                }
+                            }
+                            // If the user explicitly passed an id/prefix (not the "latest" default),
+                            // return an error so they can read the list in their shell.
+                            if et != "latest" {
+                                return Err(format!(
+                                    "No session found matching '{}'. Recent sessions for this workspace are listed above; re-run hypercode --resume <prefix>.",
+                                    et
+                                ));
+                            }
+                            None
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to find session: {}", e);
+                            None
+                        }
+                    },
                     Err(e) => {
                         eprintln!("Failed to find session: {}", e);
                         None
                     }
-                },
-                Err(e) => {
-                    eprintln!("Failed to find session: {}", e);
-                    None
                 }
+            } else {
+                None
             };
             if let Some(session) = session {
                 match agent.resume_from_store(store, &session.id) {
