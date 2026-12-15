@@ -473,7 +473,7 @@ impl ToolContext {
         };
 
         let staged_notice = Some(format!(
-            "staged to .hypercode/pending/skills/{} — user reviews via /skills diff|approve|reject",
+            "staged to .hypercode/pending/skills/{}.md — user reviews via /skills diff|approve|reject",
             stem_name
         ));
 

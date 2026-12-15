@@ -214,8 +214,9 @@ pub fn approve_staged_skill(workspace_root: &Path, id: &str) -> Result<String, S
 
     // Backup existing live skill if it exists (Windows-safe: rename over
     // an existing destination fails there, so copy+remove on windows).
-    if live_path.exists() {
-        let backup_path = live_path.with_extension("md.bak");
+    let backup_path = live_path.with_extension("md.bak");
+    let had_live = live_path.exists();
+    if had_live {
         #[cfg(windows)]
         {
             fs::copy(&live_path, &backup_path)
@@ -231,8 +232,12 @@ pub fn approve_staged_skill(workspace_root: &Path, id: &str) -> Result<String, S
     }
 
     // Move staged to live (atomic on unix; on windows the live slot is now free)
-    fs::rename(&staged_path, &live_path)
-        .map_err(|e| format!("Failed to approve skill '{}': {}", id, e))?;
+    if let Err(e) = fs::rename(&staged_path, &live_path) {
+        // Rollback: restore the live file from its backup so a failed
+        // rename never leaves the skill deleted (only its .bak behind).
+        let _ = fs::rename(&backup_path, &live_path);
+        return Err(format!("Failed to approve skill '{}': {}", id, e));
+    }
 
     Ok(format!("Skill '{}' approved and moved to live.", id))
 }
