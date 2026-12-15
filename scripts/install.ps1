@@ -111,7 +111,7 @@ try {
     # --- PATH guidance --------------------------------------------------------
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $pathEntries = if ($userPath) { $userPath.Split(';') } else { @() }
-    $alreadyOnPath = $pathEntries | Where-Object { $_.TrimEnd('\') -ieq $BinDir.TrimEnd('\') }
+    $alreadyOnPath = $pathEntries | Where-Object { $_.Trim().TrimEnd('\') -ieq $BinDir.Trim().TrimEnd('\') }
     if (-not $alreadyOnPath) {
         if ($AddToPath) {
             [Environment]::SetEnvironmentVariable("Path", "$userPath;$BinDir", "User")

@@ -119,24 +119,16 @@ fn test_write_cached_check_preserves_existing_dir_mode() {
 #[test]
 fn test_replace_binary_windows_rollback_on_write_failure() {
     // M7 regression: if writing the new binary fails after moving the old
-    // one aside, the original must be restored.
-    use std::sync::atomic::{AtomicBool, Ordering};
-
+    // one aside, the original must be restored; a subsequent successful
+    // write installs the new binary with no stale state.
     let tmp = tempfile::tempdir().unwrap();
     let exe = tmp.path().join("hypercode.exe");
     let original_bytes = b"original binary content";
     std::fs::write(&exe, original_bytes).unwrap();
 
-    let should_fail = Arc::new(AtomicBool::new(true));
-    let fail_flag = should_fail.clone();
-
-    // First attempt: write fails, expect rollback.
-    let result = replace_binary_windows(&exe, b"new bytes", move |p, _b| {
-        if fail_flag.load(Ordering::SeqCst) {
-            Err(UpdateError::Io("simulated write failure".to_string()))
-        } else {
-            std::fs::write(p, _b).map_err(|e| UpdateError::Io(e.to_string()))
-        }
+    // First attempt: the write op fails, expect rollback.
+    let result = replace_binary_windows(&exe, b"new bytes", |_, _| {
+        Err(UpdateError::Io("simulated write failure".to_string()))
     });
     assert!(result.is_err(), "expected write failure");
     // Original must be restored.
@@ -152,9 +144,8 @@ fn test_replace_binary_windows_rollback_on_write_failure() {
         ".exe.old should be cleaned up after rollback"
     );
 
-    // Second attempt: write succeeds.
-    should_fail.store(false, Ordering::SeqCst);
-    let result = replace_binary_windows(&exe, b"new bytes", move |p, b| {
+    // Second attempt: a succeeding write installs the new binary.
+    let result = replace_binary_windows(&exe, b"new bytes", |p, b| {
         std::fs::write(p, b).map_err(|e| UpdateError::Io(e.to_string()))
     });
     assert!(result.is_ok(), "expected success on second attempt");

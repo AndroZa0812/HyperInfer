@@ -98,8 +98,9 @@ pub fn read_cached_check(path: &Path, now: i64) -> Option<CachedUpdateCheck> {
 
 /// Persist a check result. Best-effort: failures are swallowed (the cache
 /// is an optimization, not a requirement). Creates the parent directory
-/// with 0o700 and the file with 0o600 like the other `~/.hypercode`
-/// state files.
+/// (with 0o700 only when this code created it — an existing directory
+/// keeps its user-chosen mode) and the file with 0o600 like the other
+/// `~/.hypercode` state files.
 pub fn write_cached_check(path: &Path, latest: &str, now: i64) {
     let write_result = (|| -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
@@ -554,9 +555,16 @@ where
     let _ = std::fs::remove_file(&old);
     std::fs::rename(current_exe, &old).map_err(io)?;
     if let Err(e) = write_fn(current_exe, new_bytes) {
-        // Rollback: restore the original binary.
+        // Rollback: restore the original binary. If the restore itself
+        // fails (e.g. an AV lock on Windows), say where the previous
+        // binary survived instead of failing silently.
         let _ = std::fs::remove_file(current_exe);
-        let _ = std::fs::rename(&old, current_exe);
+        if let Err(rb) = std::fs::rename(&old, current_exe) {
+            return Err(UpdateError::Io(format!(
+                "{e}; rollback also failed ({rb}) — the previous binary was left at {}",
+                old.display()
+            )));
+        }
         return Err(e);
     }
     let _ = std::fs::remove_file(&old);
