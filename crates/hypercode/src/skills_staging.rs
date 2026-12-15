@@ -79,16 +79,32 @@ fn validate_skill_id(id: &str) -> Result<(), String> {
 /// Returns Ok(()) if the path is safe, Err with a message if it escapes
 /// the workspace via symlink or cannot be canonicalized.
 fn verify_path_in_workspace(path: &Path, workspace_root: &Path, label: &str) -> Result<(), String> {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        if !canon.starts_with(workspace_root) {
-            return Err(format!(
-                "Path '{}' resolves outside workspace root via symlink",
-                label
-            ));
+    // Canonicalize the root once so the containment check is portable
+    // (macOS tmpdirs are not canonical until resolved).
+    let canon_root =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    // Ancestor walk: deepest EXISTING component governs — covers a
+    // symlinked .hypercode or .hypercode/skills even when the final file
+    // does not exist yet (approve/rename would follow the symlink).
+    let deepest = path
+        .ancestors()
+        .find(|a| a.exists())
+        .map(|a| a.to_path_buf());
+    if let Some(existing) = deepest {
+        match std::fs::canonicalize(&existing) {
+            Ok(canon) => {
+                if !canon.starts_with(&canon_root) {
+                    return Err(format!(
+                        "Path '{}' resolves outside workspace root via symlink",
+                        label
+                    ));
+                }
+            }
+            Err(_) => {
+                // Exists but canonicalize failed — fail closed
+                return Err(format!("Path '{}' could not be canonicalized", label));
+            }
         }
-    } else if path.exists() {
-        // File exists but canonicalize failed — fail closed
-        return Err(format!("Path '{}' could not be canonicalized", label));
     }
     Ok(())
 }
@@ -679,7 +695,10 @@ mod tests {
     }
 
     #[test]
-    fn test_diff_hunk_header_position() {
+    fn test_diff_hunk_header_exact_output() {
+        // Exact-output regression: the @@ header was once inserted between
+        // --- and +++ (malformed). This pins the full string so placement,
+        // counts, and body markers can never silently regress.
         let result = unified_line_diff(
             "a.txt",
             "b.txt",
@@ -687,15 +706,8 @@ mod tests {
             "line1\nnew\nline3\n",
         )
         .unwrap();
-        // @@ header must come after +++ line, not after first newline
-        let lines: Vec<&str> = result.lines().collect();
-        let plus_idx = lines.iter().position(|l| l.starts_with("+++")).unwrap();
-        let hunk_idx = lines.iter().position(|l| l.starts_with("@@")).unwrap();
-        assert!(
-            hunk_idx > plus_idx,
-            "hunk header must come after +++ line; got lines: {:?}",
-            lines
-        );
+        let expected = "--- a.txt\n+++ b.txt\n@@ -1,3 +1,3 @@\n line1\n-old\n+new\n line3\n";
+        assert_eq!(result, expected, "exact unified diff output");
     }
 
     #[test]
@@ -724,16 +736,23 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_live_skills_still_load() {
+    fn test_legacy_live_reserved_stem_still_lists_and_loads() {
+        // Reserved stems apply to WRITES only — a pre-existing live
+        // diff.md (created before the reservation) still lists and loads.
         let (_tmp, root) = setup_test_workspace();
-        // Create a live skill directly (not via staging)
         fs::write(
-            root.join(".hypercode/skills/legacy.md"),
-            "---\nname: legacy\n---\nLegacy content\n",
+            root.join(".hypercode/skills/diff.md"),
+            "---\nname: diff\n---\nA legacy skill shadowing nothing (the subcommand wins at parse time).\n",
         )
         .unwrap();
-        let skill = crate::conventions::load_skill(&root, "legacy");
-        assert!(skill.is_some(), "legacy live skill should still load");
-        assert_eq!(skill.unwrap().name, "legacy");
+        let listings = crate::conventions::list_skills(&root);
+        assert!(
+            listings.iter().any(|l| l.skill.name == "diff"),
+            "legacy reserved-stem skill must still list: {:?}",
+            listings.iter().map(|l| &l.skill.name).collect::<Vec<_>>()
+        );
+        let skill = crate::conventions::load_skill(&root, "diff");
+        assert!(skill.is_some(), "legacy diff.md should still load");
+        assert_eq!(skill.unwrap().name, "diff");
     }
 }

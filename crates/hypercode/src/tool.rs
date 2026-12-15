@@ -434,23 +434,34 @@ impl ToolContext {
         // Build pending path
         let pending_path = pending_dir.join(stem);
 
-        // Symlink guard: ensure pending path doesn't escape workspace via symlink.
-        // If the pending directory exists, canonicalize it and check containment.
-        // If it doesn't exist, no symlink escape is possible (it will be created fresh).
-        if pending_dir.exists() {
-            if let Ok(canon_dir) = std::fs::canonicalize(&pending_dir) {
-                if !canon_dir.starts_with(&self.workspace_root) {
-                    return Err(format!(
-                        "Write denied: path '{}' resolves outside workspace root via symlink",
-                        raw_path
-                    ));
+        // Symlink guard: the DESTINATION must stay inside the workspace.
+        // Walk pending_path's ancestors and canonicalize the deepest one
+        // that exists on disk — covers .hypercode or .hypercode/pending
+        // themselves being symlinks even before pending/skills is created
+        // (create_dir_all would otherwise write through the symlink).
+        // Fails closed on canonicalize errors of existing paths.
+        {
+            let deepest = pending_path
+                .ancestors()
+                .find(|a| a.exists())
+                .map(|a| a.to_path_buf());
+            if let Some(existing) = deepest {
+                match std::fs::canonicalize(&existing) {
+                    Ok(canon) => {
+                        if !canon.starts_with(&self.workspace_root) {
+                            return Err(format!(
+                                "Write denied: path '{}' resolves outside workspace root via symlink",
+                                raw_path
+                            ));
+                        }
+                    }
+                    Err(_) => {
+                        return Err(format!(
+                            "Write denied: path '{}' could not be canonicalized",
+                            raw_path
+                        ));
+                    }
                 }
-            } else {
-                // Directory exists but canonicalize failed — fail closed
-                return Err(format!(
-                    "Write denied: path '{}' could not be canonicalized",
-                    raw_path
-                ));
             }
         }
 
@@ -697,6 +708,29 @@ mod tests {
         assert!(resolved
             .write_path
             .ends_with(".hypercode/pending/skills/foo.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_write_staged_pending_parent_symlink_escape_denied() {
+        use std::os::unix::fs::symlink;
+
+        // Sibling config: .hypercode/pending symlinked to an outside dir that
+        // does NOT contain skills/ — the guard must walk the ancestors and
+        // catch it (create_dir_all would otherwise write through the symlink).
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = make_context(tmp.path());
+        let outside = tempfile::TempDir::new().unwrap();
+
+        std::fs::create_dir_all(tmp.path().join(".hypercode/skills")).unwrap();
+        symlink(outside.path(), tmp.path().join(".hypercode/pending")).unwrap();
+
+        let result = ctx.resolve_write_staged(".hypercode/skills/foo.md");
+        assert!(
+            result.is_err(),
+            "symlinked .hypercode/pending (without skills/) must be caught by the ancestor walk"
+        );
+        assert!(result.unwrap_err().contains("outside workspace"));
     }
 
     #[test]
