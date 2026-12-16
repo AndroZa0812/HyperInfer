@@ -11,6 +11,7 @@ pub mod gates;
 pub mod gateway;
 pub mod hooks;
 pub mod init;
+pub mod lsp;
 pub mod models;
 pub mod probe;
 pub mod session;
@@ -141,6 +142,10 @@ mod hooks_tests;
 
 #[cfg(test)]
 mod web_session_tests;
+
+#[cfg(test)]
+#[path = "lsp_tests.rs"]
+mod lsp_tests;
 
 #[cfg(test)]
 mod tests {
