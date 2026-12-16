@@ -33,6 +33,8 @@ pub struct ToolContext {
     /// Narrowly scoped override set by `Agent` only for a single explicitly approved
     /// tool call targeting a protected metadata path. Defaults to `false`.
     pub allow_protected_writes: bool,
+    /// Optional LSP manager for diagnostics.
+    pub lsp: Option<Arc<crate::lsp::LspManager>>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -55,6 +57,7 @@ impl ToolContext {
         let sandbox_policy = SandboxPolicy::restricted_for_workspace(&canonical);
         let protected_paths = vec![canonical.join(".git"), canonical.join(".hypercode")];
         Self {
+            lsp: None,
             workspace_root: canonical,
             command_timeout: Duration::from_secs(30),
             sandbox_policy,
@@ -192,6 +195,11 @@ impl ToolContext {
 
     pub fn with_allow_protected_writes(mut self, allow: bool) -> Self {
         self.allow_protected_writes = allow;
+        self
+    }
+
+    pub fn with_lsp(mut self, lsp: Arc<crate::lsp::LspManager>) -> Self {
+        self.lsp = Some(lsp);
         self
     }
 

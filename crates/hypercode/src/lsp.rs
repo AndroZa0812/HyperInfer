@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{timeout, Duration};
 
 /// Supported languages for LSP diagnostics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Language {
     Rust,
     Python,
@@ -591,6 +591,116 @@ pub async fn open_or_change(
     }
 }
 
+/// Collect diagnostics with a quiet period and hard cap.
+/// Returns None if no batch arrived (not checked).
+pub async fn collect_diagnostics(
+    server: &mut ServerHandle,
+    uri: &lsp_types::Uri,
+) -> Option<Vec<lsp_types::Diagnostic>> {
+    let quiet = Duration::from_millis(300);
+    let cap = Duration::from_millis(1500);
+    let start = tokio::time::Instant::now();
+    let mut last_batch: Option<Vec<lsp_types::Diagnostic>> = None;
+    let mut last_batch_time = start;
+
+    loop {
+        let elapsed = start.elapsed();
+        if elapsed >= cap {
+            break;
+        }
+        let remaining = cap - elapsed;
+        let wait = if last_batch.is_some() {
+            let quiet_remaining = last_batch_time.elapsed();
+            if quiet_remaining >= quiet {
+                break;
+            }
+            quiet - quiet_remaining
+        } else {
+            remaining
+        };
+        let timeout_dur = wait.min(remaining);
+        match tokio::time::timeout(timeout_dur, server.next_diagnostics()).await {
+            Ok(Some(params)) => {
+                // Only batches for the edited document count; a batch for
+                // another file must not reset this window's quiet period.
+                if params.uri != *uri {
+                    continue;
+                }
+                last_batch = Some(params.diagnostics);
+                last_batch_time = tokio::time::Instant::now();
+            }
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+
+    last_batch
+}
+
+/// Format diagnostics for display.
+pub fn format_diagnostics(
+    server_name: &str,
+    path: &Path,
+    diags: &[lsp_types::Diagnostic],
+) -> String {
+    // Filter to ERROR and WARNING only
+    let filtered: Vec<&lsp_types::Diagnostic> = diags
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.severity,
+                Some(lsp_types::DiagnosticSeverity::ERROR)
+                    | Some(lsp_types::DiagnosticSeverity::WARNING)
+            )
+        })
+        .collect();
+
+    if filtered.is_empty() {
+        return format!("lsp ({}): clean", server_name);
+    }
+
+    // Sort by severity (error first), then line
+    let mut sorted = filtered.clone();
+    sorted.sort_by(|a, b| {
+        let sev_a = a.severity.unwrap_or(lsp_types::DiagnosticSeverity::HINT);
+        let sev_b = b.severity.unwrap_or(lsp_types::DiagnosticSeverity::HINT);
+        sev_a
+            .cmp(&sev_b)
+            .then_with(|| a.range.start.line.cmp(&b.range.start.line))
+    });
+
+    let error_count = sorted
+        .iter()
+        .filter(|d| d.severity == Some(lsp_types::DiagnosticSeverity::ERROR))
+        .count();
+    let warning_count = sorted
+        .iter()
+        .filter(|d| d.severity == Some(lsp_types::DiagnosticSeverity::WARNING))
+        .count();
+
+    let mut lines = vec![format!(
+        "lsp ({}): {} errors, {} warnings",
+        server_name, error_count, warning_count
+    )];
+
+    let display = sorted.iter().take(10);
+    for d in display {
+        let sev = match d.severity {
+            Some(lsp_types::DiagnosticSeverity::ERROR) => "error",
+            Some(lsp_types::DiagnosticSeverity::WARNING) => "warning",
+            _ => "info",
+        };
+        let _line = d.range.start.line + 1; // 1-indexed display
+        lines.push(format!("  {}: {} ({})", sev, d.message, path.display()));
+    }
+
+    if sorted.len() > 10 {
+        lines.push(format!("  …and {} more", sorted.len() - 10));
+    }
+
+    lines.join("\n")
+}
+
 /// Close a document in the LSP server.
 pub async fn close_document(server: &ServerHandle, uri: &lsp_types::Uri) -> Result<(), String> {
     let params = DidCloseTextDocumentParams {
@@ -602,4 +712,240 @@ pub async fn close_document(server: &ServerHandle, uri: &lsp_types::Uri) -> Resu
             serde_json::to_value(params).unwrap(),
         )
         .await
+}
+
+// LspManager facade
+
+#[derive(Clone)]
+enum ServerState {
+    Warming,
+    Ready(Arc<tokio::sync::Mutex<ServerHandle>>),
+    Failed,
+    NotInstalled,
+}
+
+/// Per-session LSP manager that lazily spawns language servers.
+/// Per-instance mock server injection for tests: argv plus child-only env.
+#[cfg(test)]
+type TestCommand = (Vec<String>, Vec<(String, String)>);
+
+pub struct LspManager {
+    workspace_root: PathBuf,
+    servers: std::sync::Mutex<HashMap<Language, ServerState>>,
+    enabled: bool,
+    /// Test injection: per-language argv overrides
+    #[cfg(test)]
+    test_commands: std::sync::Mutex<HashMap<Language, TestCommand>>,
+}
+
+impl LspManager {
+    /// Create a new LspManager for the given workspace root.
+    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            servers: std::sync::Mutex::new(HashMap::new()),
+            enabled: Self::enabled(),
+            #[cfg(test)]
+            test_commands: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Check if LSP is enabled (not disabled by HYPERCODE_NO_LSP=1).
+    pub fn enabled() -> bool {
+        std::env::var("HYPERCODE_NO_LSP")
+            .map(|v| v != "1")
+            .unwrap_or(true)
+    }
+
+    /// Touch a file: spawn server if needed, never waits, never errors.
+    pub async fn touch(&self, path: &Path) {
+        if !self.enabled {
+            return;
+        }
+        let (lang, _lang_id) = match language_for_path(path) {
+            Some(x) => x,
+            None => return,
+        };
+        self.ensure_server(lang).await;
+    }
+
+    /// Get diagnostics for an edit. Returns None if not checked.
+    pub async fn diagnostics_for_edit(&self, path: &Path, new_text: &str) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let (lang, lang_id) = match language_for_path(path) {
+            Some(x) => x,
+            None => return None,
+        };
+        let uri = match file_uri(path) {
+            Some(u) => u,
+            None => return None,
+        };
+
+        // Ensure server is ready
+        let handle = match self.ensure_server(lang).await {
+            Some(h) => h,
+            None => return None,
+        };
+
+        let mut server = handle.lock().await;
+
+        // Open or change the document
+        let version = server.get_version(&uri).await;
+        if open_or_change(&mut server, &uri, lang_id, new_text, version)
+            .await
+            .is_err()
+        {
+            return None;
+        }
+
+        // Collect diagnostics
+        let diags = match collect_diagnostics(&mut server, &uri).await {
+            Some(d) => d,
+            None => return None,
+        };
+
+        // Format and return
+        let name = match lang {
+            Language::Rust => "rust-analyzer",
+            Language::Python => "pyright",
+            Language::TypeScript => "tsserver",
+            Language::Go => "gopls",
+        };
+        Some(format_diagnostics(name, path, &diags))
+    }
+
+    /// Shutdown all servers gracefully.
+    pub async fn shutdown(&self) {
+        // Snapshot the ready handles, then release the map guard BEFORE any
+        // await (a std MutexGuard must never be held across an await point).
+        let handles: Vec<Arc<tokio::sync::Mutex<ServerHandle>>> = {
+            let servers = self.servers.lock().unwrap();
+            servers
+                .values()
+                .filter_map(|state| match state {
+                    ServerState::Ready(handle) => Some(handle.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        for handle in handles {
+            let server = handle.lock().await;
+            let _ = server.request("shutdown", serde_json::Value::Null).await;
+            let _ = server.notify("exit", serde_json::Value::Null).await;
+        }
+    }
+
+    async fn ensure_server(&self, lang: Language) -> Option<Arc<tokio::sync::Mutex<ServerHandle>>> {
+        // Check current state
+        let state = {
+            let servers = self.servers.lock().unwrap();
+            servers
+                .get(&lang)
+                .cloned()
+                .unwrap_or(ServerState::NotInstalled)
+        };
+
+        match state {
+            ServerState::Ready(handle) => return Some(handle),
+            ServerState::Warming => return None, // Still warming up
+            ServerState::Failed | ServerState::NotInstalled => {}
+        }
+
+        // Mark as warming
+        {
+            let mut servers = self.servers.lock().unwrap();
+            servers.insert(lang, ServerState::Warming);
+        }
+
+        // Spawn server
+        #[cfg(test)]
+        let (binary, args, env) = {
+            let cmds = self.test_commands.lock().unwrap();
+            if let Some((argv, child_env)) = cmds.get(&lang) {
+                let binary = argv[0].clone();
+                let args = argv[1..].to_vec();
+                (binary, args, child_env.clone())
+            } else {
+                let binary = match lang {
+                    Language::Rust => "rust-analyzer".to_string(),
+                    Language::Python => "pyright-langserver".to_string(),
+                    Language::TypeScript => "typescript-language-server".to_string(),
+                    Language::Go => "gopls".to_string(),
+                };
+                let args = match lang {
+                    Language::Rust => vec![],
+                    Language::Python => vec!["--stdio".to_string()],
+                    Language::TypeScript => vec!["--stdio".to_string()],
+                    Language::Go => vec![],
+                };
+                (binary, args, vec![])
+            }
+        };
+
+        #[cfg(not(test))]
+        let (binary, args, env) = {
+            let binary = match lang {
+                Language::Rust => "rust-analyzer".to_string(),
+                Language::Python => "pyright-langserver".to_string(),
+                Language::TypeScript => "typescript-language-server".to_string(),
+                Language::Go => "gopls".to_string(),
+            };
+            let args = match lang {
+                Language::Rust => vec![],
+                Language::Python => vec!["--stdio".to_string()],
+                Language::TypeScript => vec!["--stdio".to_string()],
+                Language::Go => vec![],
+            };
+            (binary, args, vec![])
+        };
+
+        let opts = SpawnOptions {
+            binary: binary.into(),
+            args,
+            env,
+        };
+
+        match spawn_server_with(lang, &self.workspace_root, opts).await {
+            Ok(server) => {
+                let handle = Arc::new(tokio::sync::Mutex::new(server));
+                {
+                    let mut servers = self.servers.lock().unwrap();
+                    servers.insert(lang, ServerState::Ready(handle.clone()));
+                }
+                Some(handle)
+            }
+            Err(_) => {
+                {
+                    let mut servers = self.servers.lock().unwrap();
+                    servers.insert(lang, ServerState::Failed);
+                }
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl LspManager {
+    /// Test builder: override server command for a language.
+    pub fn with_server_command(
+        self,
+        lang: Language,
+        argv: Vec<String>,
+        child_env: Vec<(String, String)>,
+    ) -> Self {
+        self.test_commands
+            .lock()
+            .unwrap()
+            .insert(lang, (argv, child_env));
+        self
+    }
+
+    /// Test builder: override enabled state.
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
 }

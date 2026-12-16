@@ -2131,6 +2131,16 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         use_rtk: opts.use_rtk,
         ..Default::default()
     });
+    // LSP diagnostics loop: warm servers on first touch, feed diagnostics
+    // into edit/write results; HYPERCODE_NO_LSP=1 disables it entirely.
+    let lsp_manager = if crate::lsp::LspManager::enabled() {
+        Some(std::sync::Arc::new(crate::lsp::LspManager::new(
+            &ws_context.workspace_root,
+        )))
+    } else {
+        None
+    };
+
     let (tool_ctx, sandbox_label) = if let Some(ref sb_name) = opts.openshell_sandbox {
         (
             tool_ctx.with_command_runner(OpenShellRunner::new(sb_name.clone())),
@@ -2379,10 +2389,11 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
 
     // Single-shot mode (`hypercode -p "..."`)
     if let Some(prompt) = opts.prompt {
-        let outcome = agent
-            .run_turn(prompt)
-            .await
-            .map_err(|e| format!("Agent error: {}", e))?;
+        let outcome = agent.run_turn(prompt).await;
+        if let Some(manager) = &lsp_manager {
+            manager.shutdown().await;
+        }
+        let outcome = outcome.map_err(|e| format!("Agent error: {}", e))?;
         if !event_sink.take_streamed() {
             println!("\n{}", outcome.final_response);
         }
@@ -2525,6 +2536,9 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         }
     }
 
+    if let Some(manager) = &lsp_manager {
+        manager.shutdown().await;
+    }
     Ok(())
 }
 
