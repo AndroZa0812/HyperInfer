@@ -225,7 +225,9 @@ impl ServerHandle {
             .await
             .map_err(|e| format!("flush failed: {e}"))?;
 
-        // Wait for response with matching id
+        // Wait for a response with the matching id, but never forever: an
+        // unresponsive server must not hang the caller (e.g. CLI exit).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
             let response = self.response_rx.borrow().clone();
             if let Some(resp) = response {
@@ -235,6 +237,9 @@ impl ServerHandle {
                     }
                     return Ok(resp["result"].clone());
                 }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!("no response to request {id} within 2s"));
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -887,7 +892,7 @@ impl LspManager {
         // A post-shutdown edit must see Failed (silence), not a dead server.
         if let Ok(mut servers) = self.servers.lock() {
             for state in servers.values_mut() {
-                if matches!(state, ServerState::Ready(_)) {
+                if matches!(state, ServerState::Ready(_) | ServerState::Warming) {
                     *state = ServerState::Failed;
                 }
             }
@@ -928,6 +933,13 @@ impl LspManager {
         };
 
         // Spawn the handshake in the background: the caller never waits for it.
+        if tokio::runtime::Handle::try_current().is_err() {
+            // No runtime to spawn on: fail closed rather than leave Warming set.
+            if let Ok(mut state) = self.servers.lock() {
+                state.insert(lang, ServerState::Failed);
+            }
+            return None;
+        }
         let servers = self.servers.clone();
         let workspace_root = self.workspace_root.clone();
         tokio::spawn(async move {
@@ -955,10 +967,14 @@ impl LspManager {
             match spawn_server_with(lang, &workspace_root, opts).await {
                 Ok(server) => {
                     if let Ok(mut s) = servers.lock() {
-                        s.insert(
-                            lang,
-                            ServerState::Ready(Arc::new(tokio::sync::Mutex::new(server))),
-                        );
+                        // Only count if nobody settled the state meanwhile
+                        // (shutdown marks entries Failed).
+                        if matches!(s.get(&lang), Some(ServerState::Warming)) {
+                            s.insert(
+                                lang,
+                                ServerState::Ready(Arc::new(tokio::sync::Mutex::new(server))),
+                            );
+                        }
                     }
                 }
                 Err(_) => {
