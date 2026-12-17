@@ -512,16 +512,9 @@ pub async fn open_or_change(
     text: &str,
     version: i32,
 ) -> Result<(), String> {
-    // Drain stale diagnostics for this URI before sending
-    loop {
-        match tokio::time::timeout(Duration::from_millis(1), server.diagnostics_rx.recv()).await {
-            Ok(Some(params)) if params.uri == *uri => {
-                // Discard stale batch
-                continue;
-            }
-            _ => break,
-        }
-    }
+    // Drain queued diagnostics synchronously before sending: anything in the
+    // queue predates this sync, so it can only be stale.
+    while server.diagnostics_rx.try_recv().is_ok() {}
 
     // Check if this is the first sync for this URI (versions map doubles as opened-set)
     let already_opened = {
@@ -833,6 +826,11 @@ impl LspManager {
             .await
             .is_err()
         {
+            // The server is dead mid-session: settle the state now so later
+            // edits are silent immediately instead of retrying a dead handle.
+            if let Ok(mut servers) = self.servers.lock() {
+                servers.insert(lang, ServerState::Failed);
+            }
             return None;
         }
 

@@ -18,8 +18,8 @@ fn test_file_uri_encodes_spaces() {
 
 #[test]
 fn test_file_uri_rejects_relative() {
-    // file_uri panics on relative paths
-    let _ = std::panic::catch_unwind(|| file_uri(Path::new("relative.rs")));
+    // Relative paths cannot form a file URI: the result must be None.
+    assert!(file_uri(Path::new("relative.rs")).is_none());
 }
 
 #[tokio::test]
