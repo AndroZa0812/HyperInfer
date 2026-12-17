@@ -48,6 +48,7 @@ unicodeit = "0.2.2"
 unicode-width = "0.2"
 base64 = "0.21"
 url = "2"
+lsp-types = "0.97"
 uuid = { version = "1.23", features = ["v4", "serde"] }
 subtle = "2.5"
 rusqlite = { version = "0.32", features = ["bundled"] }

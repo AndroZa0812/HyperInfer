@@ -59,6 +59,12 @@ impl Tool for ReadFileTool {
             Err(e) => return ToolOutput::error(e),
         };
 
+        // LSP warm-up (Task 6): touch the file so the server knows about it.
+        // Never waits, never errors, never appends to output.
+        if let Some(lsp) = &ctx.lsp {
+            lsp.touch(&resolved).await;
+        }
+
         let raw = match tokio::fs::read_to_string(&resolved).await {
             Ok(s) => s,
             Err(e) => {
