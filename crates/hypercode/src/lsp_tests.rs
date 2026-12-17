@@ -44,10 +44,15 @@ async fn test_frame_partial_reads() {
 #[tokio::test]
 async fn test_frame_ignores_content_type_header() {
     let msg = serde_json::json!({"jsonrpc":"2.0","id":3});
-    let frame = encode_frame(&msg.to_string());
-    let mut reader = BufReader::new(Cursor::new(frame.as_bytes().to_vec()));
-    let body = read_frame(&mut reader).await.unwrap();
-    assert!(body.starts_with('{'));
+    let body = msg.to_string();
+    let frame = format!(
+        "Content-Length: {}\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let mut reader = BufReader::new(Cursor::new(frame.into_bytes()));
+    let decoded = read_frame(&mut reader).await.unwrap();
+    assert_eq!(decoded, body);
 }
 
 #[test]
@@ -82,6 +87,9 @@ fn mock_server_entry() {
             };
 
             if msg.get("method").and_then(|m| m.as_str()) == Some("initialize") {
+                if scenario == "slow_init" {
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                }
                 let id = msg["id"].clone();
                 let change_kind = if scenario == "incremental" { 2 } else { 1 };
                 let resp = serde_json::json!({
@@ -118,10 +126,42 @@ fn mock_server_entry() {
                     let frame = encode_frame(&req.to_string());
                     writer.write_all(frame.as_bytes()).await.unwrap();
                     writer.flush().await.unwrap();
+                    // Withhold diagnostics until the client answers: this is what
+                    // real servers (pyright, gopls) do, and what the test pins.
+                    loop {
+                        match read_frame(&mut reader).await {
+                            Ok(body) => {
+                                if let Ok(reply) = serde_json::from_str::<serde_json::Value>(&body) {
+                                    if reply.get("id").and_then(|v| v.as_i64()) == Some(999) {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => return,
+                        }
+                    }
                 }
 
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
 
+                if scenario == "stale_version" {
+                    let stale = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/publishDiagnostics",
+                        "params": {
+                            "uri": params["textDocument"]["uri"],
+                            "version": version.as_i64().map(|v| v - 1),
+                            "diagnostics": [{
+                                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                                "message": format!("stale {method}"),
+                                "severity": 1
+                            }]
+                        }
+                    });
+                    let frame = encode_frame(&stale.to_string());
+                    writer.write_all(frame.as_bytes()).await.unwrap();
+                    writer.flush().await.unwrap();
+                }
                 let diag = serde_json::json!({
                     "jsonrpc": "2.0",
                     "method": "textDocument/publishDiagnostics",
@@ -386,8 +426,13 @@ async fn test_stale_version_batch_discarded() {
     let diag = timeout(Duration::from_millis(500), handle.next_diagnostics())
         .await
         .unwrap();
-    assert!(diag.is_some());
-    assert_eq!(diag.unwrap().version, Some(2));
+    let batch = diag.expect("the fresh batch must arrive");
+    assert_eq!(batch.version, Some(2));
+    assert!(
+        !batch.diagnostics[0].message.starts_with("stale"),
+        "the version-1 batch must be discarded, not delivered: {:?}",
+        batch.diagnostics[0].message
+    );
 }
 
 #[tokio::test]
@@ -688,18 +733,49 @@ async fn test_touch_concurrent_no_double_spawn() {
 
 #[tokio::test]
 async fn test_unready_server_skips_diagnostics() {
-    let manager = LspManager::new("/tmp");
+    // slow_init: the handshake takes ~1s. While the language is Warming, an
+    // edit must be skipped immediately rather than waiting for the handshake.
+    let manager = LspManager::new("/tmp").with_server_command(
+        Language::Rust,
+        mock_argv(),
+        mock_env("slow_init"),
+    );
+    manager.touch(Path::new("/tmp/test.rs")).await;
+
+    let start = tokio::time::Instant::now();
     let result = manager
         .diagnostics_for_edit(Path::new("/tmp/test.rs"), "fn main() {}")
         .await;
-    assert!(result.is_none());
+    assert!(result.is_none(), "warming server must skip, not block");
+    assert!(
+        start.elapsed() < Duration::from_millis(300),
+        "unready-skip must be immediate; took {:?}",
+        start.elapsed()
+    );
 }
 
 #[tokio::test]
 async fn test_dead_server_marks_language_failed() {
-    let manager = LspManager::new("/tmp");
+    let manager = LspManager::new("/tmp").with_server_command(
+        Language::Rust,
+        vec!["/nonexistent/hypercode-lsp-binary".to_string()],
+        vec![],
+    );
     manager.touch(Path::new("/tmp/test.rs")).await;
-    manager.touch(Path::new("/tmp/test.rs")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Failed is cached for the session: later edits are silent and immediate
+    // (never another handshake attempt).
+    let start = tokio::time::Instant::now();
+    let result = manager
+        .diagnostics_for_edit(Path::new("/tmp/test.rs"), "fn main() {}")
+        .await;
+    assert!(result.is_none());
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "failed verdict must be cached; took {:?}",
+        start.elapsed()
+    );
 }
 
 #[tokio::test]
@@ -714,7 +790,18 @@ async fn test_with_enabled_false_is_inert() {
 
 #[test]
 fn test_kill_switch_env_parsing() {
-    let original = std::env::var("HYPERCODE_NO_LSP").ok();
+    // Drop-guarded restore: a panic must not leak the override. (LspManager::new
+    // no longer reads the env, so this is the suite's only reader.)
+    struct EnvGuard(Option<String>);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("HYPERCODE_NO_LSP", v),
+                None => std::env::remove_var("HYPERCODE_NO_LSP"),
+            }
+        }
+    }
+    let _guard = EnvGuard(std::env::var("HYPERCODE_NO_LSP").ok());
 
     std::env::remove_var("HYPERCODE_NO_LSP");
     assert!(LspManager::enabled());
@@ -724,11 +811,6 @@ fn test_kill_switch_env_parsing() {
 
     std::env::set_var("HYPERCODE_NO_LSP", "0");
     assert!(LspManager::enabled());
-
-    match original {
-        Some(val) => std::env::set_var("HYPERCODE_NO_LSP", val),
-        None => std::env::remove_var("HYPERCODE_NO_LSP"),
-    }
 }
 
 #[test]
@@ -776,7 +858,8 @@ async fn test_edit_appends_diagnostics_block() {
         mock_env("single"),
     );
 
-    let ctx = ToolContext::new("/tmp").with_lsp(std::sync::Arc::new(manager));
+    let manager = std::sync::Arc::new(manager);
+    let ctx = ToolContext::new("/tmp").with_lsp(manager.clone());
 
     // Create a test file
     let test_file = tmp.join("test_edit.py");
@@ -789,9 +872,17 @@ async fn test_edit_appends_diagnostics_block() {
         "replacement": "x = 2"
     });
 
+    manager.touch(&test_file).await;
+    assert!(
+        manager
+            .wait_until_ready(Language::Python, Duration::from_secs(5))
+            .await,
+        "mock server must warm up before the edit"
+    );
+
     let output = tool.execute(args, &ctx).await;
     assert!(!output.is_error);
-    assert!(output.content.contains("lsp ("));
+    assert!(output.content.contains("lsp ("), "{}", output.content);
     assert!(
         output.content.contains("didOpen"),
         "block quotes the server message: {}",
@@ -811,7 +902,8 @@ async fn test_write_clean_line() {
         mock_env("clean"),
     );
 
-    let ctx = ToolContext::new("/tmp").with_lsp(std::sync::Arc::new(manager));
+    let manager = std::sync::Arc::new(manager);
+    let ctx = ToolContext::new("/tmp").with_lsp(manager.clone());
 
     let test_file = tmp.join("test_write_clean.py");
     let tool = WriteFileTool;
@@ -820,10 +912,19 @@ async fn test_write_clean_line() {
         "content": "x = 1\n"
     });
 
+    manager.touch(&test_file).await;
+    assert!(
+        manager
+            .wait_until_ready(Language::Python, Duration::from_secs(5))
+            .await,
+        "mock server must warm up before the write"
+    );
+
     let output = tool.execute(args, &ctx).await;
     assert!(!output.is_error);
-    // Clean file should show the clean line (no diagnostics sent by mock for this)
-    assert!(output.content.contains("lsp ("));
+    // Clean file: the empty batch formats as the one-line clean verdict.
+    assert!(output.content.contains("lsp ("), "{}", output.content);
+    assert!(output.content.contains("clean"), "{}", output.content);
 }
 
 #[tokio::test]

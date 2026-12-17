@@ -2152,6 +2152,13 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             "Host (secret-env stripped)".to_string(),
         )
     };
+    // Thread the manager into every tool call's context (the context is
+    // cloned per call, so this one attach reaches edit/write/read).
+    let tool_ctx = if let Some(manager) = &lsp_manager {
+        tool_ctx.with_lsp(manager.clone())
+    } else {
+        tool_ctx
+    };
 
     let agent_config = AgentConfig {
         model: model.clone(),
@@ -2229,7 +2236,11 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
                 ..Default::default()
             },
         );
-        return server.serve_http(&bind_addr).await;
+        let result = server.serve_http(&bind_addr).await;
+        if let Some(manager) = &lsp_manager {
+            manager.shutdown().await;
+        }
+        return result;
     }
 
     let event_sink = TerminalEventSink::new();

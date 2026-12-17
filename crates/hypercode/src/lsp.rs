@@ -330,7 +330,8 @@ pub async fn spawn_server_with(
     let writer = Arc::new(tokio::sync::Mutex::new(tokio::io::BufWriter::new(stdin)));
     let reader = BufReader::new(stdout);
 
-    let request_id = AtomicI32::new(0);
+    // initialize hardcodes id 0; internal requests start above it.
+    let request_id = AtomicI32::new(1);
     let (request_tx, _request_rx) = mpsc::channel::<serde_json::Value>(64);
     let (response_tx, mut response_rx) = watch::channel::<Option<serde_json::Value>>(None);
     let response_tx_clone = response_tx.clone();
@@ -690,8 +691,14 @@ pub fn format_diagnostics(
             Some(lsp_types::DiagnosticSeverity::WARNING) => "warning",
             _ => "info",
         };
-        let _line = d.range.start.line + 1; // 1-indexed display
-        lines.push(format!("  {}: {} ({})", sev, d.message, path.display()));
+        let line = d.range.start.line + 1; // protocol is 0-based; display 1-based
+        lines.push(format!(
+            "  {}: {} ({}:{})",
+            sev,
+            d.message,
+            path.display(),
+            line
+        ));
     }
 
     if sorted.len() > 10 {
@@ -721,7 +728,26 @@ enum ServerState {
     Warming,
     Ready(Arc<tokio::sync::Mutex<ServerHandle>>),
     Failed,
-    NotInstalled,
+}
+
+/// Pinned server command per language. stdio is the default transport for
+/// rust-analyzer and gopls; pyright and typescript-language-server require
+/// the explicit --stdio flag.
+fn default_command(lang: Language) -> (String, Vec<String>, Vec<(String, String)>) {
+    match lang {
+        Language::Rust => ("rust-analyzer".to_string(), vec![], vec![]),
+        Language::Python => (
+            "pyright-langserver".to_string(),
+            vec!["--stdio".to_string()],
+            vec![],
+        ),
+        Language::TypeScript => (
+            "typescript-language-server".to_string(),
+            vec!["--stdio".to_string()],
+            vec![],
+        ),
+        Language::Go => ("gopls".to_string(), vec![], vec![]),
+    }
 }
 
 /// Per-session LSP manager that lazily spawns language servers.
@@ -731,11 +757,11 @@ type TestCommand = (Vec<String>, Vec<(String, String)>);
 
 pub struct LspManager {
     workspace_root: PathBuf,
-    servers: std::sync::Mutex<HashMap<Language, ServerState>>,
+    servers: Arc<std::sync::Mutex<HashMap<Language, ServerState>>>,
     enabled: bool,
     /// Test injection: per-language argv overrides
     #[cfg(test)]
-    test_commands: std::sync::Mutex<HashMap<Language, TestCommand>>,
+    test_commands: Arc<std::sync::Mutex<HashMap<Language, TestCommand>>>,
 }
 
 impl LspManager {
@@ -743,10 +769,12 @@ impl LspManager {
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
             workspace_root: workspace_root.into(),
-            servers: std::sync::Mutex::new(HashMap::new()),
-            enabled: Self::enabled(),
+            servers: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            // Env is checked by the caller via enabled(); reading it here would
+            // race parallel tests that flip HYPERCODE_NO_LSP.
+            enabled: true,
             #[cfg(test)]
-            test_commands: std::sync::Mutex::new(HashMap::new()),
+            test_commands: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -766,7 +794,8 @@ impl LspManager {
             Some(x) => x,
             None => return,
         };
-        self.ensure_server(lang).await;
+        // Non-blocking: ensure_server only kicks a background handshake off.
+        let _ = self.ensure_server(lang);
     }
 
     /// Get diagnostics for an edit. Returns None if not checked.
@@ -784,15 +813,17 @@ impl LspManager {
         };
 
         // Ensure server is ready
-        let handle = match self.ensure_server(lang).await {
+        let handle = match self.ensure_server(lang) {
             Some(h) => h,
             None => return None,
         };
 
         let mut server = handle.lock().await;
 
-        // Open or change the document
-        let version = server.get_version(&uri).await;
+        // Open or change the document. Versions must advance monotonically:
+        // the stale-batch filter discards v < current, so a repeated version
+        // would let an old batch through (LSP forbids regressions too).
+        let version = server.get_version(&uri).await + 1;
         if open_or_change(&mut server, &uri, lang_id, new_text, version)
             .await
             .is_err()
@@ -816,6 +847,24 @@ impl LspManager {
         Some(format_diagnostics(name, path, &diags))
     }
 
+    /// Test-only: wait until a language's server is Ready (or failed).
+    #[cfg(test)]
+    pub async fn wait_until_ready(&self, lang: Language, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            {
+                let servers = self.servers.lock().unwrap();
+                match servers.get(&lang) {
+                    Some(ServerState::Ready(_)) => return true,
+                    Some(ServerState::Failed) => return false,
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
     /// Shutdown all servers gracefully.
     pub async fn shutdown(&self) {
         // Snapshot the ready handles, then release the map guard BEFORE any
@@ -835,71 +884,42 @@ impl LspManager {
             let _ = server.request("shutdown", serde_json::Value::Null).await;
             let _ = server.notify("exit", serde_json::Value::Null).await;
         }
+        // A post-shutdown edit must see Failed (silence), not a dead server.
+        if let Ok(mut servers) = self.servers.lock() {
+            for state in servers.values_mut() {
+                if matches!(state, ServerState::Ready(_)) {
+                    *state = ServerState::Failed;
+                }
+            }
+        }
     }
 
-    async fn ensure_server(&self, lang: Language) -> Option<Arc<tokio::sync::Mutex<ServerHandle>>> {
-        // Check current state
-        let state = {
-            let servers = self.servers.lock().unwrap();
-            servers
-                .get(&lang)
-                .cloned()
-                .unwrap_or(ServerState::NotInstalled)
-        };
-
-        match state {
-            ServerState::Ready(handle) => return Some(handle),
-            ServerState::Warming => return None, // Still warming up
-            ServerState::Failed | ServerState::NotInstalled => {}
-        }
-
-        // Mark as warming
+    fn ensure_server(&self, lang: Language) -> Option<Arc<tokio::sync::Mutex<ServerHandle>>> {
+        // One atomic lock-check-insert: concurrent touches cannot double-spawn.
         {
             let mut servers = self.servers.lock().unwrap();
-            servers.insert(lang, ServerState::Warming);
+            match servers.get(&lang) {
+                Some(ServerState::Ready(handle)) => return Some(handle.clone()),
+                // Warming: in flight. Failed: cached for the session (no retry storms).
+                Some(ServerState::Warming) | Some(ServerState::Failed) => return None,
+                _ => {
+                    servers.insert(lang, ServerState::Warming);
+                }
+            }
         }
 
-        // Spawn server
+        // Build the command without touching the network or the child.
         #[cfg(test)]
         let (binary, args, env) = {
             let cmds = self.test_commands.lock().unwrap();
             if let Some((argv, child_env)) = cmds.get(&lang) {
-                let binary = argv[0].clone();
-                let args = argv[1..].to_vec();
-                (binary, args, child_env.clone())
+                (argv[0].clone(), argv[1..].to_vec(), child_env.clone())
             } else {
-                let binary = match lang {
-                    Language::Rust => "rust-analyzer".to_string(),
-                    Language::Python => "pyright-langserver".to_string(),
-                    Language::TypeScript => "typescript-language-server".to_string(),
-                    Language::Go => "gopls".to_string(),
-                };
-                let args = match lang {
-                    Language::Rust => vec![],
-                    Language::Python => vec!["--stdio".to_string()],
-                    Language::TypeScript => vec!["--stdio".to_string()],
-                    Language::Go => vec![],
-                };
-                (binary, args, vec![])
+                default_command(lang)
             }
         };
-
         #[cfg(not(test))]
-        let (binary, args, env) = {
-            let binary = match lang {
-                Language::Rust => "rust-analyzer".to_string(),
-                Language::Python => "pyright-langserver".to_string(),
-                Language::TypeScript => "typescript-language-server".to_string(),
-                Language::Go => "gopls".to_string(),
-            };
-            let args = match lang {
-                Language::Rust => vec![],
-                Language::Python => vec!["--stdio".to_string()],
-                Language::TypeScript => vec!["--stdio".to_string()],
-                Language::Go => vec![],
-            };
-            (binary, args, vec![])
-        };
+        let (binary, args, env) = default_command(lang);
 
         let opts = SpawnOptions {
             binary: binary.into(),
@@ -907,23 +927,49 @@ impl LspManager {
             env,
         };
 
-        match spawn_server_with(lang, &self.workspace_root, opts).await {
-            Ok(server) => {
-                let handle = Arc::new(tokio::sync::Mutex::new(server));
-                {
-                    let mut servers = self.servers.lock().unwrap();
-                    servers.insert(lang, ServerState::Ready(handle.clone()));
-                }
-                Some(handle)
+        // Spawn the handshake in the background: the caller never waits for it.
+        let servers = self.servers.clone();
+        let workspace_root = self.workspace_root.clone();
+        tokio::spawn(async move {
+            // If this task is cancelled or panics mid-handshake, the language
+            // must not stay "warming" forever: the guard records Failed.
+            struct WarmingGuard {
+                servers: Arc<std::sync::Mutex<HashMap<Language, ServerState>>>,
+                lang: Language,
+                settled: bool,
             }
-            Err(_) => {
-                {
-                    let mut servers = self.servers.lock().unwrap();
-                    servers.insert(lang, ServerState::Failed);
+            impl Drop for WarmingGuard {
+                fn drop(&mut self) {
+                    if !self.settled {
+                        if let Ok(mut s) = self.servers.lock() {
+                            s.insert(self.lang, ServerState::Failed);
+                        }
+                    }
                 }
-                None
             }
-        }
+            let mut guard = WarmingGuard {
+                servers: servers.clone(),
+                lang,
+                settled: false,
+            };
+            match spawn_server_with(lang, &workspace_root, opts).await {
+                Ok(server) => {
+                    if let Ok(mut s) = servers.lock() {
+                        s.insert(
+                            lang,
+                            ServerState::Ready(Arc::new(tokio::sync::Mutex::new(server))),
+                        );
+                    }
+                }
+                Err(_) => {
+                    if let Ok(mut s) = servers.lock() {
+                        s.insert(lang, ServerState::Failed);
+                    }
+                }
+            }
+            guard.settled = true;
+        });
+        None
     }
 }
 
