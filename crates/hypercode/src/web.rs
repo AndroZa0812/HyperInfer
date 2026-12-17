@@ -2508,6 +2508,38 @@ impl EventSink for WebEventSink {
             }
             AgentEvent::SteerApplied { .. } => {}
             AgentEvent::SteerDiscarded { .. } => {}
+            AgentEvent::SubagentStarted {
+                role,
+                profile,
+                model,
+                ..
+            } => {
+                self.tx
+                    .send(WebStreamEvent::SubagentUpdate {
+                        id: String::new(),
+                        role: role.clone(),
+                        status: "started".to_string(),
+                        summary: format!("{:?} on {}", profile, model),
+                    })
+                    .ok();
+            }
+            AgentEvent::SubagentCompleted {
+                role,
+                profile,
+                steps_taken,
+                is_error,
+                ..
+            } => {
+                let status = if *is_error { "failed" } else { "completed" };
+                self.tx
+                    .send(WebStreamEvent::SubagentUpdate {
+                        id: String::new(),
+                        role: role.clone(),
+                        status: status.to_string(),
+                        summary: format!("{:?} in {} steps", profile, steps_taken),
+                    })
+                    .ok();
+            }
         }
     }
 }

@@ -1093,6 +1093,30 @@ impl EventSink for TerminalEventSink {
             AgentEvent::SteerDiscarded { count } => {
                 println!("\x1b[90m↪ {} steering message(s) discarded\x1b[0m", count);
             }
+            AgentEvent::SubagentStarted {
+                role,
+                profile,
+                model,
+                ..
+            } => {
+                println!(
+                    "\x1b[90m🤖 Subagent started: {} ({:?}, {})\x1b[0m",
+                    role, profile, model
+                );
+            }
+            AgentEvent::SubagentCompleted {
+                role,
+                profile: _,
+                steps_taken,
+                is_error,
+                ..
+            } => {
+                let status = if *is_error { "failed" } else { "completed" };
+                println!(
+                    "\x1b[90m🤖 Subagent {} {}: {} steps\x1b[0m",
+                    role, status, steps_taken
+                );
+            }
         }
     }
 }

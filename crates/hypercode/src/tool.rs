@@ -308,6 +308,14 @@ impl ToolRegistry {
         registry
     }
 
+    /// Registry with all default coding tools plus the subagent delegation tool.
+    /// Used by root agents that should be able to spawn subagents.
+    pub fn with_default_agent_tools() -> Self {
+        let mut registry = Self::with_default_coding_tools();
+        registry.register(crate::tools::subagent::InvokeSubagentTool);
+        registry
+    }
+
     /// Create a registry with read-only tools only: `read_file`, `grep`, `list_files`.
     /// Used for `explore` subagents that should not mutate the workspace.
     pub fn with_read_only_tools() -> Self {

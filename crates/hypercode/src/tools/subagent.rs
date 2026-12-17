@@ -4,10 +4,15 @@
 //! profile-scoped child agents with isolated contexts. The tool itself lands
 //! in a later wave; this module owns what every wave shares.
 
-use crate::agent::{ApprovalHandler, ApprovalMode, ChatBackend, EventSink};
+use crate::agent::{
+    Agent, AgentConfig, AgentEvent, ApprovalHandler, ApprovalMode, ChatBackend, EventSink,
+};
 use crate::config::SubagentConfig;
+use crate::tool::{Tool, ToolContext, ToolOutput, ToolRegistry};
 use async_trait::async_trait;
+use hyperinfer_core::{ToolDefinition, Usage};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::sync::Arc;
 
 /// Subagent profile: what a child is allowed to do.
@@ -157,6 +162,251 @@ impl SubagentRuntime {
             usage: Arc::new(std::sync::Mutex::new(Vec::new())),
             depth,
             max_depth: 1,
+        }
+    }
+}
+
+/// The `invoke_subagent` tool.
+///
+/// Spawns a child agent with an isolated context to perform a focused task.
+/// `explore` is read-only and parallel-safe; `worker` is write-capable and
+/// approval-gated (its worktree lifecycle lands in a later wave).
+pub struct InvokeSubagentTool;
+
+fn profile_prompt(profile: SubagentProfile) -> &'static str {
+    match profile {
+        SubagentProfile::Explore => {
+            "You are a read-only research subagent working for a parent coding agent. \
+             Use read_file, grep, and list_files to answer the prompt accurately and \
+             concisely. Cite file paths and line numbers. Do not suggest edits you were \
+             not asked for."
+        }
+        SubagentProfile::Worker => {
+            "You are an implementation subagent working in an isolated workspace for a \
+             parent coding agent. Complete the assigned task, run relevant verification \
+             checks, and return a concise summary of what you changed and verified."
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for InvokeSubagentTool {
+    fn name(&self) -> &str {
+        "invoke_subagent"
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "invoke_subagent".to_string(),
+            description: "Delegate a focused task to a child subagent with an isolated context. 'explore' is read-only research (parallel-safe); 'worker' is write-capable (approval-gated).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "role": { "type": "string", "description": "Short 2-5 word role label (e.g. 'Auth Researcher')." },
+                    "prompt": { "type": "string", "description": "Self-contained task instructions and what the subagent should return." },
+                    "profile": { "type": "string", "enum": ["explore", "worker"], "default": "explore", "description": "'explore' is read-only; 'worker' has the full coding toolset." },
+                    "isolation": { "type": "string", "enum": ["inherit", "worktree"], "description": "Workspace isolation: defaults to 'inherit' for explore and 'worktree' for worker." },
+                    "max_steps": { "type": "integer", "minimum": 1, "maximum": 40, "description": "Optional step budget (defaults 15 explore / 25 worker; clamped 1..=40)." }
+                },
+                "required": ["role", "prompt"]
+            }),
+        }
+    }
+
+    fn call_requires_approval(&self, args: &serde_json::Value) -> bool {
+        args.get("profile")
+            .and_then(|v| v.as_str())
+            .unwrap_or("explore")
+            == "worker"
+    }
+
+    fn is_parallel_safe(&self, args: &serde_json::Value) -> bool {
+        !self.call_requires_approval(args)
+    }
+
+    async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
+        let role = match args.get("role").and_then(|v| v.as_str()) {
+            Some(r) if !r.trim().is_empty() => r.to_string(),
+            _ => return ToolOutput::error("role is required and must be non-empty"),
+        };
+        let prompt = match args.get("prompt").and_then(|v| v.as_str()) {
+            Some(p) if !p.trim().is_empty() => p.to_string(),
+            _ => return ToolOutput::error("prompt is required and must be non-empty"),
+        };
+        let profile = match args
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .unwrap_or("explore")
+        {
+            "explore" => SubagentProfile::Explore,
+            "worker" => SubagentProfile::Worker,
+            other => return ToolOutput::error(format!("invalid profile: {other}")),
+        };
+        let isolation_str =
+            args.get("isolation")
+                .and_then(|v| v.as_str())
+                .unwrap_or(match profile {
+                    SubagentProfile::Explore => "inherit",
+                    SubagentProfile::Worker => "worktree",
+                });
+        let isolation = match isolation_str {
+            "inherit" => SubagentIsolation::Inherit,
+            "worktree" => SubagentIsolation::Worktree,
+            other => return ToolOutput::error(format!("invalid isolation: {other}")),
+        };
+        if profile == SubagentProfile::Explore && isolation == SubagentIsolation::Worktree {
+            return ToolOutput::error("explore profile cannot use worktree isolation");
+        }
+        if profile == SubagentProfile::Worker && isolation == SubagentIsolation::Worktree {
+            return ToolOutput::error(
+                "worktree isolation for workers lands with the worker lifecycle",
+            );
+        }
+
+        let runtime = match &ctx.subagent_runtime {
+            Some(r) => r,
+            None => return ToolOutput::error("Nested subagents are not permitted"),
+        };
+        if runtime.depth >= runtime.max_depth {
+            return ToolOutput::error("Nested subagents are not permitted");
+        }
+
+        let (default_steps, timeout_secs) = match profile {
+            SubagentProfile::Explore => (
+                runtime.config.explore_max_steps,
+                runtime.config.explore_timeout_secs,
+            ),
+            SubagentProfile::Worker => (
+                runtime.config.worker_max_steps,
+                runtime.config.worker_timeout_secs,
+            ),
+        };
+        let max_steps = args
+            .get("max_steps")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).clamp(1, 40))
+            .unwrap_or(default_steps);
+
+        let permit = tokio::select! {
+            permit = runtime.semaphore.acquire() => match permit {
+                Ok(permit) => permit,
+                Err(_) => return ToolOutput::error("subagent concurrency limit closed"),
+            },
+            _ = ctx.cancel_token.cancelled() => {
+                return ToolOutput::error("cancelled while waiting for a subagent slot");
+            }
+        };
+
+        let subagent_id = uuid::Uuid::new_v4().to_string();
+        let model = runtime
+            .router
+            .select_model(&ModelRoutingContext {
+                task: &prompt,
+                role: &role,
+                profile,
+                parent_model: &runtime.parent_model,
+                editor_model: runtime.editor_model.as_deref(),
+                available_models: &[],
+            })
+            .await;
+
+        runtime.event_sink.on_event(&AgentEvent::SubagentStarted {
+            id: subagent_id.clone(),
+            role: role.clone(),
+            profile,
+            model: model.clone(),
+            isolation: isolation_str.to_string(),
+        });
+
+        let child_config = AgentConfig {
+            model: model.clone(),
+            api_key_id: runtime.api_key_id.clone(),
+            system_prompt: profile_prompt(profile).to_string(),
+            max_steps,
+            temperature: runtime.temperature,
+            max_tokens: runtime.max_tokens,
+            ..Default::default()
+        };
+
+        let child_cancel = ctx.cancel_token.child_token();
+        let child_ctx =
+            ToolContext::new(&ctx.workspace_root).with_cancel_token(child_cancel.clone());
+        let child_registry = match profile {
+            SubagentProfile::Explore => ToolRegistry::with_read_only_tools(),
+            SubagentProfile::Worker => ToolRegistry::with_default_coding_tools(),
+        };
+        let mut child = Agent::new_subagent(
+            child_config,
+            runtime.backend.clone(),
+            child_registry,
+            child_ctx,
+            runtime.depth + 1,
+        );
+
+        let run_token = child_cancel.clone();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            child.run_turn_with_cancel(&prompt, run_token),
+        )
+        .await;
+        if result.is_err() {
+            // Per-child timeout: cancel only this child, siblings continue.
+            child_cancel.cancel();
+        }
+        drop(permit);
+
+        let (steps_taken, is_error, output_text, usage) = match result {
+            Ok(Ok(outcome)) => (
+                outcome.steps_taken,
+                false,
+                outcome.final_response,
+                outcome.total_usage,
+            ),
+            Ok(Err(e)) => (0, true, format!("Error: {e}"), Usage::default()),
+            Err(_) => (
+                0,
+                true,
+                format!("Subagent '{role}' timed out after {timeout_secs}s"),
+                Usage::default(),
+            ),
+        };
+
+        runtime.record_usage(&model, usage.clone());
+        runtime.event_sink.on_event(&AgentEvent::SubagentCompleted {
+            id: subagent_id,
+            role: role.clone(),
+            profile,
+            model: model.clone(),
+            steps_taken,
+            usage: usage.clone(),
+            is_error,
+            worktree_branch: None,
+        });
+
+        // Cap the summary so a verbose child cannot blow up the parent context.
+        const MAX_OUTPUT: usize = 32 * 1024;
+        let (text, footer) = if output_text.len() > MAX_OUTPUT {
+            let mut cut = MAX_OUTPUT;
+            while cut > 0 && !output_text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            (
+                output_text[..cut].to_string(),
+                format!("\n... [truncated {} bytes]", output_text.len() - cut),
+            )
+        } else {
+            (output_text, String::new())
+        };
+
+        let header = format!(
+            "[subagent: {role} | profile: {profile:?} | model: {model} | steps: {steps_taken} | tokens: {}/{}]",
+            usage.input_tokens, usage.output_tokens
+        );
+        let body = format!("{header}\n{text}{footer}");
+        if is_error {
+            ToolOutput::error(body)
+        } else {
+            ToolOutput::success(body)
         }
     }
 }

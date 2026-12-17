@@ -282,6 +282,23 @@ pub enum AgentEvent {
     SteerDiscarded {
         count: usize,
     },
+    SubagentStarted {
+        id: String,
+        role: String,
+        profile: crate::tools::subagent::SubagentProfile,
+        model: String,
+        isolation: String,
+    },
+    SubagentCompleted {
+        id: String,
+        role: String,
+        profile: crate::tools::subagent::SubagentProfile,
+        model: String,
+        steps_taken: usize,
+        usage: Usage,
+        is_error: bool,
+        worktree_branch: Option<String>,
+    },
 }
 
 /// Trait for receiving real-time `AgentEvent` notifications.
@@ -366,6 +383,8 @@ pub struct AgentConfig {
     pub temperature: Option<f64>,
     pub max_tokens: Option<u32>,
     pub approval_mode: ApprovalMode,
+    /// Depth in the subagent hierarchy (0 = root agent).
+    pub subagent_depth: usize,
     pub compaction: CompactionConfig,
     pub hook_runner: Option<Arc<HookRunner>>,
     /// Optional maximum session cost in USD. When set, the agent checks cost
@@ -400,6 +419,7 @@ impl Default for AgentConfig {
             temperature: Some(0.0),
             max_tokens: Some(4096),
             approval_mode: ApprovalMode::SmartSandbox,
+            subagent_depth: 0,
             compaction: CompactionConfig::default(),
             hook_runner: None,
             max_cost_usd: None,
@@ -502,6 +522,47 @@ impl Agent {
             session_id: None,
             step_index: 0,
             hook_runner,
+            session_started: false,
+            checkpoints,
+            turn_counter: 0,
+            steer_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            approval_mode_slot: None,
+        }
+    }
+
+    /// Create a child subagent with an isolated context.
+    ///
+    /// Unlike `Agent::new`, this skips disk-based MCP loading, hook discovery,
+    /// session persistence, and checkpoint creation. The child inherits the
+    /// parent's backend and tool context but gets its own tool registry and
+    /// approval handler.
+    pub fn new_subagent(
+        config: AgentConfig,
+        backend: Arc<dyn ChatBackend>,
+        registry: ToolRegistry,
+        tool_ctx: ToolContext,
+        _depth: usize,
+    ) -> Self {
+        let mut history = Vec::new();
+        if !config.system_prompt.trim().is_empty() {
+            history.push(ChatMessage::system(config.system_prompt.clone()));
+        }
+        let checkpoints =
+            CheckpointManager::new(&tool_ctx.workspace_root, uuid::Uuid::new_v4().to_string());
+        Self {
+            config,
+            backend,
+            registry,
+            tool_ctx,
+            approval_handler: Arc::new(AutoApproveHandler),
+            event_sink: Arc::new(NoopEventSink),
+            history,
+            token_accounting: TokenAccounting::default(),
+            mcp_manager: Arc::new(McpManager::empty()),
+            session_store: None,
+            session_id: None,
+            step_index: 0,
+            hook_runner: None,
             session_started: false,
             checkpoints,
             turn_counter: 0,
