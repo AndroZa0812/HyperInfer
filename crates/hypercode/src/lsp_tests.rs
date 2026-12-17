@@ -157,6 +157,17 @@ fn mock_server_entry() {
                     }
                     continue;
                 }
+                if scenario == "clean" {
+                    let empty = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/publishDiagnostics",
+                        "params": {"uri": params["textDocument"]["uri"], "version": version, "diagnostics": []}
+                    });
+                    let frame = encode_frame(&empty.to_string());
+                    writer.write_all(frame.as_bytes()).await.unwrap();
+                    writer.flush().await.unwrap();
+                    continue;
+                }
                 if scenario == "silent" {
                     continue; // never publishes: pins the not-checked path
                 }
@@ -725,4 +736,347 @@ fn test_context_default_has_no_lsp() {
     use crate::tool::ToolContext;
     let ctx = ToolContext::new(std::env::temp_dir());
     assert!(ctx.lsp.is_none());
+}
+
+// Task 6: Tool integration tests
+
+/// Mock LSP server script that sends a diagnostic on document change.
+fn mock_argv() -> Vec<String> {
+    vec![
+        std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .to_string(),
+        "--exact".to_string(),
+        "lsp_tests::mock_server_entry".to_string(),
+        "--nocapture".to_string(),
+    ]
+}
+
+fn mock_env(scenario: &str) -> Vec<(String, String)> {
+    vec![
+        ("HYPERCODE_LSP_MOCK".to_string(), "1".to_string()),
+        (
+            "HYPERCODE_LSP_MOCK_SCENARIO".to_string(),
+            scenario.to_string(),
+        ),
+        ("HYPERCODE_LSP_MOCK_DELAY_MS".to_string(), "10".to_string()),
+    ]
+}
+
+#[tokio::test]
+async fn test_edit_appends_diagnostics_block() {
+    use crate::tool::{Tool, ToolContext};
+    use crate::tools::edit_file::EditFileTool;
+
+    let tmp = std::env::temp_dir();
+    let manager = LspManager::new("/tmp").with_server_command(
+        Language::Python,
+        mock_argv(),
+        mock_env("single"),
+    );
+
+    let ctx = ToolContext::new("/tmp").with_lsp(std::sync::Arc::new(manager));
+
+    // Create a test file
+    let test_file = tmp.join("test_edit.py");
+    std::fs::write(&test_file, "x = 1\n").unwrap();
+
+    let tool = EditFileTool;
+    let args = serde_json::json!({
+        "path": test_file.to_string_lossy().to_string(),
+        "target": "x = 1",
+        "replacement": "x = 2"
+    });
+
+    let output = tool.execute(args, &ctx).await;
+    assert!(!output.is_error);
+    assert!(output.content.contains("lsp ("));
+    assert!(
+        output.content.contains("didOpen"),
+        "block quotes the server message: {}",
+        output.content
+    );
+}
+
+#[tokio::test]
+async fn test_write_clean_line() {
+    use crate::tool::{Tool, ToolContext};
+    use crate::tools::write_file::WriteFileTool;
+
+    let tmp = std::env::temp_dir();
+    let manager = LspManager::new("/tmp").with_server_command(
+        Language::Python,
+        mock_argv(),
+        mock_env("clean"),
+    );
+
+    let ctx = ToolContext::new("/tmp").with_lsp(std::sync::Arc::new(manager));
+
+    let test_file = tmp.join("test_write_clean.py");
+    let tool = WriteFileTool;
+    let args = serde_json::json!({
+        "path": test_file.to_string_lossy().to_string(),
+        "content": "x = 1\n"
+    });
+
+    let output = tool.execute(args, &ctx).await;
+    assert!(!output.is_error);
+    // Clean file should show the clean line (no diagnostics sent by mock for this)
+    assert!(output.content.contains("lsp ("));
+}
+
+#[tokio::test]
+async fn test_no_server_output_unchanged() {
+    use crate::tool::{Tool, ToolContext};
+    use crate::tools::write_file::WriteFileTool;
+
+    let tmp = std::env::temp_dir();
+
+    // Manager with nonexistent binary
+    let manager = LspManager::new("/tmp").with_server_command(
+        Language::Python,
+        vec!["/nonexistent/mock_server".to_string()],
+        vec![],
+    );
+
+    let ctx_with_lsp = ToolContext::new("/tmp").with_lsp(std::sync::Arc::new(manager));
+    let ctx_without_lsp = ToolContext::new("/tmp");
+
+    let test_file = tmp.join("test_no_server.py");
+    let tool = WriteFileTool;
+    let args = serde_json::json!({
+        "path": test_file.to_string_lossy().to_string(),
+        "content": "x = 1\n"
+    });
+
+    let output_with = tool.execute(args.clone(), &ctx_with_lsp).await;
+    let output_without = tool.execute(args, &ctx_without_lsp).await;
+
+    assert!(!output_with.is_error);
+    assert!(!output_without.is_error);
+    // Output should be identical when server binary is missing
+    assert_eq!(output_with.content, output_without.content);
+}
+
+#[tokio::test]
+async fn test_staged_skills_write_untouched() {
+    use crate::tool::{Tool, ToolContext};
+    use crate::tools::write_file::WriteFileTool;
+
+    let tmp = std::env::temp_dir();
+    let manager = LspManager::new("/tmp").with_server_command(
+        Language::Python,
+        mock_argv(),
+        mock_env("single"),
+    );
+
+    let ctx = ToolContext::new("/tmp").with_lsp(std::sync::Arc::new(manager));
+
+    // Write a .md file (staged skills path)
+    let test_file = tmp.join("test_skill.md");
+    let tool = WriteFileTool;
+    let args = serde_json::json!({
+        "path": test_file.to_string_lossy().to_string(),
+        "content": "# Test Skill\n"
+    });
+
+    let output = tool.execute(args, &ctx).await;
+    assert!(!output.is_error);
+    // .md files should not trigger LSP diagnostics
+    assert!(!output.content.contains("lsp ("));
+}
+
+#[tokio::test]
+async fn test_read_triggers_warmup_only() {
+    use crate::tool::{Tool, ToolContext};
+    use crate::tools::read_file::ReadFileTool;
+
+    let tmp = std::env::temp_dir();
+    let manager = LspManager::new("/tmp").with_server_command(
+        Language::Rust,
+        mock_argv(),
+        mock_env("silent"),
+    );
+
+    let ctx = ToolContext::new("/tmp").with_lsp(std::sync::Arc::new(manager));
+
+    // Create a test file
+    let test_file = tmp.join("test_read.rs");
+    std::fs::write(&test_file, "fn main() {}\n").unwrap();
+
+    let tool = ReadFileTool;
+    let args = serde_json::json!({
+        "path": test_file.to_string_lossy().to_string()
+    });
+
+    let output = tool.execute(args, &ctx).await;
+    assert!(!output.is_error);
+    // Read should not include diagnostics in output
+    assert!(!output.content.contains("lsp ("));
+    assert!(output.content.contains("fn main()"));
+}
+
+// Task 7: Real-server integration tests (self-skip if binary not found)
+
+fn find_binary(name: &str) -> Option<std::path::PathBuf> {
+    let paths = std::env::var("PATH").ok()?;
+    for p in paths.split(':') {
+        let candidate = std::path::Path::new(p).join(name);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[tokio::test]
+#[ignore = "needs a real language server on PATH; run with --ignored"]
+async fn test_rust_analyzer_real_server() {
+    if find_binary("rust-analyzer").is_none() {
+        return; // Self-skip
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path();
+
+    // Create minimal Cargo.toml
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname = \"test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+
+    let src_dir = workspace.join("src");
+    std::fs::create_dir(&src_dir).unwrap();
+
+    // Create file with deliberate type error
+    std::fs::write(
+        src_dir.join("lib.rs"),
+        "fn main() {\n    let x: i32 = \"not an int\";\n}\n",
+    )
+    .unwrap();
+
+    let manager = LspManager::new(workspace.to_string_lossy().as_ref());
+    let lib_path = src_dir.join("lib.rs");
+
+    manager.touch(&lib_path).await;
+
+    // rust-analyzer indexes in the background; the manager deliberately skips
+    // (returns None) while a server is still warming. Poll until ready.
+    let text = "fn main() {\n    let x: i32 = \"not an int\";\n}\n";
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let mut result = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(r) = manager.diagnostics_for_edit(&lib_path, text).await {
+            result = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    assert!(result.is_some(), "Expected diagnostics from rust-analyzer");
+    let block = result.unwrap();
+    assert!(block.contains("error") || block.contains("Error"));
+}
+
+#[tokio::test]
+#[ignore = "needs a real language server on PATH; run with --ignored"]
+async fn test_pyright_real_server() {
+    if find_binary("pyright-langserver").is_none() {
+        return; // Self-skip
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path();
+
+    // Create file with deliberate type error
+    let test_file = workspace.join("test.py");
+    std::fs::write(&test_file, "x: int = \"not an int\"\n").unwrap();
+
+    let manager = LspManager::new(workspace.to_string_lossy().as_ref());
+
+    manager.touch(&test_file).await;
+
+    let result = manager
+        .diagnostics_for_edit(&test_file, "x: int = \"not an int\"\n")
+        .await;
+
+    assert!(result.is_some(), "Expected diagnostics from pyright");
+    let block = result.unwrap();
+    assert!(block.contains("error") || block.contains("Error"));
+}
+
+#[tokio::test]
+#[ignore = "needs a real language server on PATH; run with --ignored"]
+async fn test_typescript_real_server() {
+    if find_binary("typescript-language-server").is_none() {
+        return; // Self-skip
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path();
+
+    // Create tsconfig.json
+    std::fs::write(
+        workspace.join("tsconfig.json"),
+        "{\"compilerOptions\":{\"target\":\"ES2020\",\"module\":\"commonjs\"}}",
+    )
+    .unwrap();
+
+    // Create file with deliberate type error
+    let test_file = workspace.join("test.ts");
+    std::fs::write(&test_file, "let x: number = \"not a number\";\n").unwrap();
+
+    let manager = LspManager::new(workspace.to_string_lossy().as_ref());
+
+    manager.touch(&test_file).await;
+
+    let result = manager
+        .diagnostics_for_edit(&test_file, "let x: number = \"not a number\";\n")
+        .await;
+
+    assert!(
+        result.is_some(),
+        "Expected diagnostics from typescript-language-server"
+    );
+    let block = result.unwrap();
+    assert!(block.contains("error") || block.contains("Error"));
+}
+
+#[tokio::test]
+#[ignore = "needs a real language server on PATH; run with --ignored"]
+async fn test_gopls_real_server() {
+    if find_binary("gopls").is_none() {
+        return; // Self-skip
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path();
+
+    // Create go.mod
+    std::fs::write(workspace.join("go.mod"), "module test\n\ngo 1.21\n").unwrap();
+
+    // Create file with deliberate type error
+    let test_file = workspace.join("test.go");
+    std::fs::write(
+        &test_file,
+        "package main\n\nfunc main() {\n    var x int = \"not an int\"\n}\n",
+    )
+    .unwrap();
+
+    let manager = LspManager::new(workspace.to_string_lossy().as_ref());
+
+    manager.touch(&test_file).await;
+
+    let result = manager
+        .diagnostics_for_edit(
+            &test_file,
+            "package main\n\nfunc main() {\n    var x int = \"not an int\"\n}\n",
+        )
+        .await;
+
+    assert!(result.is_some(), "Expected diagnostics from gopls");
+    let block = result.unwrap();
+    assert!(block.contains("error") || block.contains("Error"));
 }

@@ -80,6 +80,18 @@ impl Tool for WriteFileTool {
         if let Some(notice) = resolved.staged_notice {
             msg.push_str(&format!(" {}", notice));
         }
+
+        // LSP diagnostics feedback loop (Task 6)
+        if let Some(lsp) = &ctx.lsp {
+            if let Some(block) = lsp
+                .diagnostics_for_edit(&resolved.write_path, &parsed.content)
+                .await
+            {
+                msg.push_str("\n\n");
+                msg.push_str(&block);
+            }
+        }
+
         ToolOutput::success(msg)
     }
 }
