@@ -2184,6 +2184,9 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         tool_ctx
     };
 
+    let subagents_config = ConfigStore::default_location()
+        .map(|store| store.load_settings().subagents)
+        .unwrap_or_default();
     let agent_config = AgentConfig {
         model: model.clone(),
         editor_model: eff.editor_model.clone(),
@@ -2191,6 +2194,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         max_steps: opts.max_steps,
         approval_mode: eff.approval_mode,
         max_cost_usd: opts.max_cost_usd,
+        subagents: subagents_config,
         ..Default::default()
     };
 
@@ -2252,7 +2256,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             url,
             agent_config,
             client,
-            ToolRegistry::with_default_coding_tools(),
+            ToolRegistry::with_default_agent_tools(),
             tool_ctx,
             ws_context,
             crate::a2a::A2aServerConfig {

@@ -116,8 +116,15 @@ impl ChatBackend for ScriptedBackend {
     }
 }
 
+/// A real temp workspace shared by tests that run child turns: children
+/// capture checkpoints, and a shared /tmp would walk and copy the world.
+fn shared_workspace() -> &'static std::path::Path {
+    static WS: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    WS.get_or_init(|| tempfile::TempDir::new().unwrap()).path()
+}
+
 fn context_with(runtime: SubagentRuntime) -> ToolContext {
-    ToolContext::new(std::env::temp_dir()).with_subagent_runtime(std::sync::Arc::new(runtime))
+    ToolContext::new(shared_workspace()).with_subagent_runtime(std::sync::Arc::new(runtime))
 }
 
 fn runtime_with(
@@ -221,7 +228,7 @@ async fn test_drain_usage() {
 
 #[test]
 fn test_context_default_has_no_runtime() {
-    let ctx = ToolContext::new(std::env::temp_dir());
+    let ctx = ToolContext::new(shared_workspace());
     assert!(ctx.subagent_runtime.is_none());
 }
 
@@ -271,7 +278,7 @@ async fn test_recursion_prevented() {
     assert!(out.content.contains("Nested subagents are not permitted"));
 
     // No runtime at all: same refusal.
-    let bare = ToolContext::new(std::env::temp_dir());
+    let bare = ToolContext::new(shared_workspace());
     let out = InvokeSubagentTool.execute(args("go"), &bare).await;
     assert!(out.is_error);
     assert!(out.content.contains("Nested subagents are not permitted"));
@@ -288,7 +295,7 @@ async fn test_isolated_context() {
     assert!(out.content.contains("the final summary"));
     assert!(out
         .content
-        .contains("[subagent: Researcher | profile: Explore"));
+        .contains("[subagent: Researcher | profile: explore"));
 
     // The child saw exactly its system prompt and the task: no parent history.
     let requests = backend.requests.lock().unwrap();
@@ -325,7 +332,7 @@ async fn test_parallel_explore_fan_out() {
         150,
     ));
     let runtime = Arc::new(runtime_with(backend.clone(), SubagentConfig::default()));
-    let ctx = ToolContext::new(std::env::temp_dir()).with_subagent_runtime(runtime);
+    let ctx = ToolContext::new(shared_workspace()).with_subagent_runtime(runtime);
 
     let start = tokio::time::Instant::now();
     let (a, b) = tokio::join!(
@@ -856,4 +863,43 @@ fn test_approval_matrix_planner_never() {
         !tool.call_requires_approval(&planner_args),
         "planner should never require approval"
     );
+}
+
+#[tokio::test]
+async fn test_dropped_worker_future_still_cleans_up() {
+    // The parent loop races cancellation against the tool future, so a Ctrl+C
+    // DROPS it mid-run. The worktree flow runs in a detached task; after the
+    // cancel, the worktree and branch must still be settled.
+    let dir = init_git_repo("");
+    let repo = repo_path(&dir, "");
+    let backend = Arc::new(
+        ScriptedBackend::new(vec![ScriptedBackend::text("slow")], 400)
+            .with_slow_marker("add a file"),
+    );
+    let ctx = ToolContext::new(&repo)
+        .with_subagent_runtime(Arc::new(runtime_with(backend, SubagentConfig::default())));
+
+    // Drop the tool future mid-run exactly like the agent loop does.
+    let dropped = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        InvokeSubagentTool.execute(worker_args(), &ctx),
+    )
+    .await;
+    assert!(
+        dropped.is_err(),
+        "the future must be dropped, not completed"
+    );
+
+    // Now cancel the parent and give the detached task time to settle.
+    ctx.cancel_token.cancel();
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+
+    assert!(
+        git_lines(&repo, &["branch", "--list", "hypercode/sub-*"])
+            .trim()
+            .is_empty(),
+        "a dropped worker future must not orphan its branch"
+    );
+    let wts = git_lines(&repo, &["worktree", "list"]);
+    assert_eq!(wts.lines().count(), 1, "no orphan worktree: {wts}");
 }

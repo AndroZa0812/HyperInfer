@@ -208,7 +208,8 @@ pub fn extract_tool_target(call: &ToolCall) -> String {
         return String::new();
     };
     let raw = val
-        .get("path")
+        .get("role")
+        .or_else(|| val.get("path"))
         .or_else(|| val.get("file_path"))
         .or_else(|| val.get("pattern"))
         .or_else(|| val.get("command"))
@@ -1129,6 +1130,25 @@ impl Agent {
         execute_tool_with_hooks_ref(&self.registry, self.hook_runner.as_deref(), tc, ctx).await
     }
 
+    /// Fold completed subagent usage into the turn totals and accounting.
+    fn drain_subagent_usage(&mut self, turn_tool_ctx: &ToolContext, total_usage: &mut Usage) {
+        if let Some(runtime) = &turn_tool_ctx.subagent_runtime {
+            for (model, usage) in runtime.drain_usage() {
+                total_usage.input_tokens += usage.input_tokens;
+                total_usage.output_tokens += usage.output_tokens;
+                if let Some(cr) = usage.cache_read_tokens {
+                    total_usage.cache_read_tokens =
+                        Some(total_usage.cache_read_tokens.unwrap_or(0) + cr);
+                }
+                if let Some(cc) = usage.cache_creation_tokens {
+                    total_usage.cache_creation_tokens =
+                        Some(total_usage.cache_creation_tokens.unwrap_or(0) + cc);
+                }
+                self.token_accounting.record_auxiliary_usage(&model, &usage);
+            }
+        }
+    }
+
     fn check_needs_approval(&self, call: &ToolCall) -> Option<String> {
         let tool = self.registry.get(&call.name)?;
         let args_value: serde_json::Value =
@@ -1181,7 +1201,7 @@ impl Agent {
                 Some("ApprovalMode::ChatOnly disables tool execution".to_string())
             }
             ApprovalMode::Plan => {
-                if tool.requires_approval() {
+                if tool.call_requires_approval(&args_value) {
                     Some(format!(
                         "Tool '{}' is mutating; blocked in Plan mode",
                         call.name
@@ -1588,22 +1608,8 @@ impl Agent {
                 // re-run through gates (spec §7); wrapper in
                 // `run_loop_with_cancel` is a no-op after this drain.
                 self.discard_remaining_steers();
-                // Drain subagent usage ledger into total_usage
-                if let Some(runtime) = &turn_tool_ctx.subagent_runtime {
-                    for (model, usage) in runtime.drain_usage() {
-                        total_usage.input_tokens += usage.input_tokens;
-                        total_usage.output_tokens += usage.output_tokens;
-                        if let Some(cr) = usage.cache_read_tokens {
-                            total_usage.cache_read_tokens =
-                                Some(total_usage.cache_read_tokens.unwrap_or(0) + cr);
-                        }
-                        if let Some(cc) = usage.cache_creation_tokens {
-                            total_usage.cache_creation_tokens =
-                                Some(total_usage.cache_creation_tokens.unwrap_or(0) + cc);
-                        }
-                        self.token_accounting.record_auxiliary_usage(&model, &usage);
-                    }
-                }
+                // Final sweep (each batch already drains; this catches the rest).
+                self.drain_subagent_usage(&turn_tool_ctx, &mut total_usage);
 
                 self.event_sink.on_event(&AgentEvent::PhaseChanged {
                     phase: AgentPhase::Idle,
@@ -1904,6 +1910,8 @@ impl Agent {
                     i += 1;
                 }
             }
+            // Drain after every batch so the next step sees child spend.
+            self.drain_subagent_usage(&turn_tool_ctx, &mut total_usage);
 
             // Track whether this step had file edits for next step's model selection
             last_step_had_edits = tool_calls
@@ -2567,6 +2575,45 @@ mod tests {
         agent.set_approval_mode(ApprovalMode::AutoApprove);
         assert_eq!(agent.approval_mode(), ApprovalMode::AutoApprove);
         assert_eq!(*slot.lock().unwrap(), ApprovalMode::AutoApprove);
+    }
+
+    #[test]
+    fn test_plan_mode_allows_explore_blocks_worker() {
+        let backend = Arc::new(SteerMockBackend::new(vec!["done"], None, None));
+        let mut agent = Agent::new(
+            AgentConfig::default(),
+            backend,
+            ToolRegistry::with_default_agent_tools(),
+            ToolContext::new(std::env::temp_dir()),
+        );
+        agent.set_approval_mode(ApprovalMode::Plan);
+
+        let call = |args: &str| hyperinfer_core::ToolCall {
+            id: "call-1".to_string(),
+            name: "invoke_subagent".to_string(),
+            arguments: args.to_string(),
+        };
+        // explore is read-only: allowed in Plan without approval.
+        assert!(agent
+            .check_needs_approval(&call(r#"{"role":"R","prompt":"find x"}"#))
+            .is_none());
+        // worker mutates: blocked in Plan (the gate inspects the ARGUMENTS).
+        assert!(agent
+            .check_needs_approval(&call(
+                r#"{"role":"W","prompt":"edit","profile":"worker","isolation":"inherit"}"#
+            ))
+            .is_some());
+    }
+
+    #[test]
+    fn test_agent_registry_contains_subagent_tool() {
+        let registry = ToolRegistry::with_default_agent_tools();
+        assert!(registry.get("invoke_subagent").is_some());
+        assert_eq!(
+            registry.definitions().len(),
+            7,
+            "6 base tools + invoke_subagent"
+        );
     }
 
     #[test]
