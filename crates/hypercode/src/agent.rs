@@ -208,7 +208,8 @@ pub fn extract_tool_target(call: &ToolCall) -> String {
         return String::new();
     };
     let raw = val
-        .get("path")
+        .get("role")
+        .or_else(|| val.get("path"))
         .or_else(|| val.get("file_path"))
         .or_else(|| val.get("pattern"))
         .or_else(|| val.get("command"))
@@ -281,6 +282,23 @@ pub enum AgentEvent {
     },
     SteerDiscarded {
         count: usize,
+    },
+    SubagentStarted {
+        id: String,
+        role: String,
+        profile: crate::tools::subagent::SubagentProfile,
+        model: String,
+        isolation: String,
+    },
+    SubagentCompleted {
+        id: String,
+        role: String,
+        profile: crate::tools::subagent::SubagentProfile,
+        model: String,
+        steps_taken: usize,
+        usage: Usage,
+        is_error: bool,
+        worktree_branch: Option<String>,
     },
 }
 
@@ -371,6 +389,8 @@ pub struct AgentConfig {
     /// Optional maximum session cost in USD. When set, the agent checks cost
     /// before each LLM call and halts if the limit is reached.
     pub max_cost_usd: Option<f64>,
+    /// Subagent delegation settings (`[subagents]`).
+    pub subagents: crate::config::SubagentConfig,
     /// Verification gates to run after file mutations. If empty, gates are
     /// loaded from the workspace's .hypercode/gates.toml.
     pub verification_gates: Vec<crate::gates::VerificationGate>,
@@ -390,6 +410,9 @@ impl Default for AgentConfig {
                 "Prefer `edit_file` over `write_file` when modifying existing files.\n",
                 "Batch independent `read_file`, `grep`, `glob`, and `edit_file` calls in parallel ",
                 "within the same turn instead of issuing them one at a time.\n",
+                "Use `invoke_subagent` with profile \"explore\" for broad multi-file research or ",
+                "parallel codebase questions to keep your context clean, and profile \"worker\" ",
+                "for independent implementation tasks in isolated git worktrees.\n",
                 "Always run relevant build, test, and lint checks after your edits and fix any ",
                 "reported errors before finishing.\n",
                 "You may use GitHub Flavored Markdown (tables, fenced code blocks), ",
@@ -403,6 +426,7 @@ impl Default for AgentConfig {
             compaction: CompactionConfig::default(),
             hook_runner: None,
             max_cost_usd: None,
+            subagents: crate::config::SubagentConfig::default(),
             verification_gates: Vec::new(),
         }
     }
@@ -441,6 +465,8 @@ pub struct TurnOutcome {
 /// Stateful coding agent that manages conversation history and executes the ReAct tool loop.
 pub struct Agent {
     config: AgentConfig,
+    /// Depth in the subagent hierarchy (0 = root); children cannot delegate.
+    subagent_depth: usize,
     backend: Arc<dyn ChatBackend>,
     registry: ToolRegistry,
     tool_ctx: ToolContext,
@@ -493,6 +519,7 @@ impl Agent {
             backend,
             registry,
             tool_ctx,
+            subagent_depth: 0,
             approval_handler: Arc::new(AutoApproveHandler),
             event_sink: Arc::new(NoopEventSink),
             history,
@@ -502,6 +529,48 @@ impl Agent {
             session_id: None,
             step_index: 0,
             hook_runner,
+            session_started: false,
+            checkpoints,
+            turn_counter: 0,
+            steer_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            approval_mode_slot: None,
+        }
+    }
+
+    /// Create a child subagent with an isolated context.
+    ///
+    /// Unlike `Agent::new`, this skips disk-based MCP loading, hook discovery,
+    /// session persistence, and checkpoint creation. The child inherits the
+    /// parent's backend and tool context but gets its own tool registry and
+    /// approval handler.
+    pub fn new_subagent(
+        config: AgentConfig,
+        backend: Arc<dyn ChatBackend>,
+        registry: ToolRegistry,
+        tool_ctx: ToolContext,
+        depth: usize,
+    ) -> Self {
+        let mut history = Vec::new();
+        if !config.system_prompt.trim().is_empty() {
+            history.push(ChatMessage::system(config.system_prompt.clone()));
+        }
+        let checkpoints =
+            CheckpointManager::new(&tool_ctx.workspace_root, uuid::Uuid::new_v4().to_string());
+        Self {
+            config,
+            backend,
+            registry,
+            tool_ctx,
+            subagent_depth: depth,
+            approval_handler: Arc::new(AutoApproveHandler),
+            event_sink: Arc::new(NoopEventSink),
+            history,
+            token_accounting: TokenAccounting::default(),
+            mcp_manager: Arc::new(McpManager::empty()),
+            session_store: None,
+            session_id: None,
+            step_index: 0,
+            hook_runner: None,
             session_started: false,
             checkpoints,
             turn_counter: 0,
@@ -1061,8 +1130,29 @@ impl Agent {
         execute_tool_with_hooks_ref(&self.registry, self.hook_runner.as_deref(), tc, ctx).await
     }
 
+    /// Fold completed subagent usage into the turn totals and accounting.
+    fn drain_subagent_usage(&mut self, turn_tool_ctx: &ToolContext, total_usage: &mut Usage) {
+        if let Some(runtime) = &turn_tool_ctx.subagent_runtime {
+            for (model, usage) in runtime.drain_usage() {
+                total_usage.input_tokens += usage.input_tokens;
+                total_usage.output_tokens += usage.output_tokens;
+                if let Some(cr) = usage.cache_read_tokens {
+                    total_usage.cache_read_tokens =
+                        Some(total_usage.cache_read_tokens.unwrap_or(0) + cr);
+                }
+                if let Some(cc) = usage.cache_creation_tokens {
+                    total_usage.cache_creation_tokens =
+                        Some(total_usage.cache_creation_tokens.unwrap_or(0) + cc);
+                }
+                self.token_accounting.record_auxiliary_usage(&model, &usage);
+            }
+        }
+    }
+
     fn check_needs_approval(&self, call: &ToolCall) -> Option<String> {
         let tool = self.registry.get(&call.name)?;
+        let args_value: serde_json::Value =
+            serde_json::from_str(&call.arguments).unwrap_or_default();
         let requested_bypass = call.name == "bash"
             && serde_json::from_str::<serde_json::Value>(&call.arguments)
                 .ok()
@@ -1088,14 +1178,14 @@ impl Agent {
                 call.name
             )),
             ApprovalMode::ApproveMutations => {
-                if tool.requires_approval() {
+                if tool.call_requires_approval(&args_value) {
                     Some(format!("Tool '{}' requires mutation approval", call.name))
                 } else {
                     None
                 }
             }
             ApprovalMode::SmartSandbox => {
-                if !tool.requires_approval() {
+                if !tool.call_requires_approval(&args_value) {
                     None
                 } else if call.name == "bash" && self.tool_ctx.command_runner.is_sandboxed() {
                     // Running inside an isolated sandbox (e.g. OpenShell) without bypass_sandbox
@@ -1111,7 +1201,7 @@ impl Agent {
                 Some("ApprovalMode::ChatOnly disables tool execution".to_string())
             }
             ApprovalMode::Plan => {
-                if tool.requires_approval() {
+                if tool.call_requires_approval(&args_value) {
                     Some(format!(
                         "Tool '{}' is mutating; blocked in Plan mode",
                         call.name
@@ -1285,7 +1375,41 @@ impl Agent {
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, AgentError> {
         // Build tool context with the cancellation token for this turn
-        let turn_tool_ctx = self.tool_ctx.clone().with_cancel_token(cancel.clone());
+        let mut turn_tool_ctx = self.tool_ctx.clone().with_cancel_token(cancel.clone());
+
+        // Attach SubagentRuntime for root agents (depth 0)
+        if self.subagent_depth == 0 {
+            let subagents = self.config.subagents.clone().clamped();
+            let remaining_budget = self.config.max_cost_usd.map(|cap| {
+                (cap - self.token_accounting.total_cost_usd(&self.config.model)).max(0.0)
+            });
+            let router: std::sync::Arc<dyn crate::tools::subagent::SubagentModelRouter> =
+                std::sync::Arc::new(crate::tools::subagent::ConfigModelRouter {
+                    config: subagents.clone(),
+                });
+            turn_tool_ctx.subagent_runtime = Some(std::sync::Arc::new(
+                crate::tools::subagent::SubagentRuntime {
+                    backend: self.backend.clone(),
+                    config: subagents.clone(),
+                    router,
+                    parent_model: self.config.model.clone(),
+                    editor_model: self.config.editor_model.clone(),
+                    api_key_id: self.config.api_key_id.clone(),
+                    temperature: self.config.temperature,
+                    max_tokens: self.config.max_tokens,
+                    parent_approval_mode: self.approval_mode(),
+                    approval_handler: self.approval_handler.clone(),
+                    event_sink: self.event_sink.clone(),
+                    max_cost_usd_remaining: remaining_budget,
+                    semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                        subagents.max_concurrent,
+                    )),
+                    usage: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                    depth: self.subagent_depth,
+                    max_depth: 1,
+                },
+            ));
+        }
 
         // tool_defs are computed per step inside the loop (see
         // tool_defs_for_current_mode) so mid-turn approval-mode switches
@@ -1484,6 +1608,9 @@ impl Agent {
                 // re-run through gates (spec §7); wrapper in
                 // `run_loop_with_cancel` is a no-op after this drain.
                 self.discard_remaining_steers();
+                // Final sweep (each batch already drains; this catches the rest).
+                self.drain_subagent_usage(&turn_tool_ctx, &mut total_usage);
+
                 self.event_sink.on_event(&AgentEvent::PhaseChanged {
                     phase: AgentPhase::Idle,
                     detail: None,
@@ -1522,35 +1649,103 @@ impl Agent {
                     return Err(AgentError::Cancelled);
                 }
 
-                // Find the start of a contiguous run of read-only, no-approval tool calls
+                // Find the start of a contiguous run of parallel-safe tool calls
                 let tc = &tool_calls[i];
-                let needs_approval = self.check_needs_approval(tc).is_some();
-                let is_read_only = self
+                let args_value: serde_json::Value =
+                    serde_json::from_str(&tc.arguments).unwrap_or_default();
+                let is_parallel = self
                     .registry
                     .get(&tc.name)
-                    .map(|t| !t.requires_approval())
+                    .map(|t| t.is_parallel_safe(&args_value))
                     .unwrap_or(false);
 
-                if !needs_approval && is_read_only {
-                    // Find the end of this contiguous run
+                if is_parallel {
+                    // Contiguous run of parallel-safe calls (approval no longer
+                    // breaks the run: gated calls are pre-approved below).
                     let mut j = i + 1;
                     while j < tool_calls.len() {
                         let tc_j = &tool_calls[j];
-                        let needs_approval_j = self.check_needs_approval(tc_j).is_some();
-                        let is_read_only_j = self
+                        let args_j: serde_json::Value =
+                            serde_json::from_str(&tc_j.arguments).unwrap_or_default();
+                        let is_parallel_j = self
                             .registry
                             .get(&tc_j.name)
-                            .map(|t| !t.requires_approval())
+                            .map(|t| t.is_parallel_safe(&args_j))
                             .unwrap_or(false);
-                        if needs_approval_j || !is_read_only_j {
+                        if !is_parallel_j {
                             break;
                         }
                         j += 1;
                     }
 
-                    // Execute the contiguous run concurrently while preserving original order
-                    let batch = &tool_calls[i..j];
-                    for tc in batch {
+                    // Phase 1: approvals strictly sequentially so prompts never
+                    // interleave; each slot records approved/denied/not-gated.
+                    let batch: Vec<ToolCall> = tool_calls[i..j].to_vec();
+                    let mut decisions: Vec<Option<bool>> = Vec::with_capacity(batch.len());
+                    for tc in &batch {
+                        if let Some(reason) = self.check_needs_approval(tc) {
+                            let target = extract_tool_target(tc);
+                            let tool_label = if target.is_empty() {
+                                tc.name.clone()
+                            } else {
+                                format!("{} ({})", tc.name, target)
+                            };
+                            self.event_sink.on_event(&AgentEvent::PhaseChanged {
+                                phase: AgentPhase::AwaitingApproval,
+                                detail: Some(tool_label.clone()),
+                            });
+                            if let (Some(store), Some(sid)) =
+                                (&self.session_store, &self.session_id)
+                            {
+                                let _ = store.park_approval(
+                                    sid,
+                                    &ParkedApproval {
+                                        approval_id: tc.id.clone(),
+                                        tool_call: tc.clone(),
+                                        reason: reason.clone(),
+                                        step_index: self.step_index + 1,
+                                        preview: tool_label.clone(),
+                                        diff: None,
+                                        file_path: None,
+                                        parked_at: Utc::now(),
+                                    },
+                                );
+                            }
+                            let approved = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                                res = self.approval_handler.approve(tc, &reason) => res,
+                            };
+                            if let (Some(store), Some(sid)) =
+                                (&self.session_store, &self.session_id)
+                            {
+                                let _ = store.clear_parked_approval(sid, SessionStatus::Active);
+                            }
+                            self.event_sink.on_event(&AgentEvent::ToolApprovalChecked {
+                                tool_call: tc.clone(),
+                                reason: reason.clone(),
+                                approved,
+                            });
+                            decisions.push(Some(approved));
+                        } else {
+                            decisions.push(None);
+                        }
+                    }
+
+                    // Phase 2: every approved call runs concurrently; denials fill
+                    // their original slots with the standard denial output.
+                    let mut slots: Vec<(usize, ToolCall, ToolOutput, bool)> = Vec::new();
+                    let mut approved_futures = Vec::new();
+                    for (idx, tc) in batch.iter().enumerate() {
+                        if decisions[idx] == Some(false) {
+                            slots.push((
+                                idx,
+                                tc.clone(),
+                                ToolOutput::error("Tool execution denied by user approval policy."),
+                                false,
+                            ));
+                            continue;
+                        }
                         let target = extract_tool_target(tc);
                         let label = if target.is_empty() {
                             tc.name.clone()
@@ -1565,24 +1760,30 @@ impl Agent {
                             phase: AgentPhase::RunningTool,
                             detail: Some(label),
                         });
-                    }
-                    let registry = &self.registry;
-                    let hook_runner = self.hook_runner.as_deref();
-                    let futures = batch.iter().map(|tc| {
-                        let ctx = turn_tool_ctx.clone();
-                        async move {
+                        let ctx = if self.protected_target_path(tc).is_some() {
+                            turn_tool_ctx.clone().with_allow_protected_writes(true)
+                        } else {
+                            turn_tool_ctx.clone()
+                        };
+                        let registry = &self.registry;
+                        let hook_runner = self.hook_runner.as_deref();
+                        let tc_owned = tc.clone();
+                        approved_futures.push(async move {
                             let (output, did_execute) =
-                                execute_tool_with_hooks_ref(registry, hook_runner, tc, &ctx).await;
-                            (tc.clone(), output, did_execute)
-                        }
-                    });
+                                execute_tool_with_hooks_ref(registry, hook_runner, &tc_owned, &ctx)
+                                    .await;
+                            (idx, tc_owned, output, did_execute)
+                        });
+                    }
                     let results = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err(AgentError::Cancelled),
-                        res = join_all(futures) => res,
+                        res = join_all(approved_futures) => res,
                     };
+                    slots.extend(results);
+                    slots.sort_by_key(|(idx, ..)| *idx);
 
-                    for (tc, output, did_execute) in results {
+                    for (_, tc, output, did_execute) in slots {
                         if did_execute {
                             tool_calls_executed += 1;
                             if (tc.name == "write_file" || tc.name == "edit_file")
@@ -1709,6 +1910,8 @@ impl Agent {
                     i += 1;
                 }
             }
+            // Drain after every batch so the next step sees child spend.
+            self.drain_subagent_usage(&turn_tool_ctx, &mut total_usage);
 
             // Track whether this step had file edits for next step's model selection
             last_step_had_edits = tool_calls
@@ -2372,6 +2575,45 @@ mod tests {
         agent.set_approval_mode(ApprovalMode::AutoApprove);
         assert_eq!(agent.approval_mode(), ApprovalMode::AutoApprove);
         assert_eq!(*slot.lock().unwrap(), ApprovalMode::AutoApprove);
+    }
+
+    #[test]
+    fn test_plan_mode_allows_explore_blocks_worker() {
+        let backend = Arc::new(SteerMockBackend::new(vec!["done"], None, None));
+        let mut agent = Agent::new(
+            AgentConfig::default(),
+            backend,
+            ToolRegistry::with_default_agent_tools(),
+            ToolContext::new(std::env::temp_dir()),
+        );
+        agent.set_approval_mode(ApprovalMode::Plan);
+
+        let call = |args: &str| hyperinfer_core::ToolCall {
+            id: "call-1".to_string(),
+            name: "invoke_subagent".to_string(),
+            arguments: args.to_string(),
+        };
+        // explore is read-only: allowed in Plan without approval.
+        assert!(agent
+            .check_needs_approval(&call(r#"{"role":"R","prompt":"find x"}"#))
+            .is_none());
+        // worker mutates: blocked in Plan (the gate inspects the ARGUMENTS).
+        assert!(agent
+            .check_needs_approval(&call(
+                r#"{"role":"W","prompt":"edit","profile":"worker","isolation":"inherit"}"#
+            ))
+            .is_some());
+    }
+
+    #[test]
+    fn test_agent_registry_contains_subagent_tool() {
+        let registry = ToolRegistry::with_default_agent_tools();
+        assert!(registry.get("invoke_subagent").is_some());
+        assert_eq!(
+            registry.definitions().len(),
+            7,
+            "6 base tools + invoke_subagent"
+        );
     }
 
     #[test]

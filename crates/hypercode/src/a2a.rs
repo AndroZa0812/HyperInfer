@@ -625,7 +625,9 @@ impl EventSink for A2aEventSink {
             | AgentEvent::CostLimitExceeded { .. }
             | AgentEvent::SteerApplied { .. }
             | AgentEvent::SteerDiscarded { .. }
-            | AgentEvent::VerificationGatesCompleted { .. } => return,
+            | AgentEvent::VerificationGatesCompleted { .. }
+            | AgentEvent::SubagentStarted { .. }
+            | AgentEvent::SubagentCompleted { .. } => return,
         };
 
         let tasks = self.tasks.clone();

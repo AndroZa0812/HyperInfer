@@ -38,6 +38,59 @@ pub fn config_dir() -> Result<PathBuf, String> {
     Err("Could not determine config directory: HOME not set".to_string())
 }
 
+/// Subagent configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SubagentConfig {
+    /// Maximum number of concurrent subagents (clamped to >= 1).
+    pub max_concurrent: usize,
+    /// Default step budget for explore subagents.
+    pub explore_max_steps: usize,
+    /// Default step budget for worker subagents.
+    pub worker_max_steps: usize,
+    /// Timeout for explore subagents in seconds.
+    pub explore_timeout_secs: u64,
+    /// Timeout for worker subagents in seconds.
+    pub worker_timeout_secs: u64,
+    /// Optional model override for all subagents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// Optional model override for explore subagents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explore_model: Option<String>,
+    /// Optional model override for worker subagents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_model: Option<String>,
+}
+
+impl Default for SubagentConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent: 4,
+            explore_max_steps: 15,
+            worker_max_steps: 25,
+            explore_timeout_secs: 120,
+            worker_timeout_secs: 300,
+            default_model: None,
+            explore_model: None,
+            worker_model: None,
+        }
+    }
+}
+
+impl SubagentConfig {
+    /// Clamp values into their documented ranges: concurrency and timeouts at
+    /// least 1, step budgets 1..=40.
+    pub fn clamped(mut self) -> Self {
+        self.max_concurrent = self.max_concurrent.max(1);
+        self.explore_max_steps = self.explore_max_steps.clamp(1, 40);
+        self.worker_max_steps = self.worker_max_steps.clamp(1, 40);
+        self.explore_timeout_secs = self.explore_timeout_secs.max(1);
+        self.worker_timeout_secs = self.worker_timeout_secs.max(1);
+        self
+    }
+}
+
 /// User-facing settings (non-secret).
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
@@ -62,6 +115,9 @@ pub struct HyperCodeSettings {
     /// The endpoint bare model ids route to (`providers use <name>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_endpoint: Option<String>,
+    /// Subagent configuration.
+    #[serde(default)]
+    pub subagents: SubagentConfig,
 }
 
 /// API keys and secrets.

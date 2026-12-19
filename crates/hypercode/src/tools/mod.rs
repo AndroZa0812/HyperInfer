@@ -5,6 +5,7 @@ pub mod edit_file;
 pub mod grep;
 pub mod list_files;
 pub mod read_file;
+pub mod subagent;
 pub mod write_file;
 
 pub use bash::BashTool;

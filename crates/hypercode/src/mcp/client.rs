@@ -21,6 +21,22 @@ pub struct McpManager {
 }
 
 impl McpManager {
+    /// Create an empty MCP manager with no servers configured.
+    /// Used for subagents that don't need MCP tools.
+    pub fn empty() -> Self {
+        Self {
+            workspace_root: PathBuf::from("."),
+            config: Arc::new(RwLock::new(McpFileConfig {
+                servers: Vec::new(),
+                catalog_mode: false,
+            })),
+            runtime: Arc::new(RwLock::new(HashMap::new())),
+            loaded_skills: Arc::new(RwLock::new(HashSet::new())),
+            http: reqwest::Client::new(),
+            timeout: Duration::from_secs(30),
+        }
+    }
+
     /// Load MCP configuration for a workspace.
     pub fn load_for_workspace(workspace_root: impl Into<PathBuf>) -> Self {
         let root = workspace_root.into();
