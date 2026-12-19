@@ -265,7 +265,20 @@ impl Tool for InvokeSubagentTool {
     }
 
     fn is_parallel_safe(&self, args: &serde_json::Value) -> bool {
-        !self.call_requires_approval(args)
+        // explore: parallel. worker in a worktree: parallel once approved.
+        // worker inherit: shares the live workspace, so always sequential.
+        let profile = args
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .unwrap_or("explore");
+        if profile == "worker" {
+            args.get("isolation")
+                .and_then(|v| v.as_str())
+                .unwrap_or("worktree")
+                == "worktree"
+        } else {
+            true
+        }
     }
 
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
@@ -308,6 +321,9 @@ impl Tool for InvokeSubagentTool {
         };
         if runtime.depth >= runtime.max_depth {
             return ToolOutput::error("Nested subagents are not permitted");
+        }
+        if runtime.max_cost_usd_remaining == Some(0.0) {
+            return ToolOutput::error("Cost budget exhausted");
         }
 
         let (default_steps, timeout_secs) = match profile {
@@ -364,6 +380,7 @@ impl Tool for InvokeSubagentTool {
             max_steps,
             temperature: runtime.temperature,
             max_tokens: runtime.max_tokens,
+            max_cost_usd: runtime.max_cost_usd_remaining,
             ..Default::default()
         };
 

@@ -4511,7 +4511,7 @@ mod tests {
                 ..Default::default()
             },
             backend.clone(),
-            ToolRegistry::with_default_coding_tools(),
+            ToolRegistry::with_default_agent_tools(),
             ToolContext::new(root),
             ws,
         )
@@ -4587,7 +4587,7 @@ mod tests {
                 ..Default::default()
             },
             backend,
-            ToolRegistry::with_default_coding_tools(),
+            ToolRegistry::with_default_agent_tools(),
             ToolContext::new(root),
             ws,
         )

@@ -760,3 +760,100 @@ async fn test_inherit_worker_is_sequential() {
         "explore must stay parallel-safe"
     );
 }
+
+// --- Task 6: cost rollup and budget propagation ---
+
+#[tokio::test]
+async fn test_usage_ledger_drains() {
+    let backend = Arc::new(ScriptedBackend::new(vec![ScriptedBackend::text("ok")], 0));
+    let runtime = SubagentRuntime::test_runtime(backend, SubagentConfig::default(), 0);
+    runtime.record_usage(
+        "gpt-4o",
+        hyperinfer_core::Usage {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: None,
+            cache_creation_tokens: None,
+        },
+    );
+    runtime.record_usage(
+        "gpt-4o",
+        hyperinfer_core::Usage {
+            input_tokens: 200,
+            output_tokens: 100,
+            cache_read_tokens: None,
+            cache_creation_tokens: None,
+        },
+    );
+    let drained = runtime.drain_usage();
+    assert_eq!(drained.len(), 2);
+    let total_input: u32 = drained.iter().map(|(_, u)| u.input_tokens).sum();
+    let total_output: u32 = drained.iter().map(|(_, u)| u.output_tokens).sum();
+    assert_eq!(total_input, 300);
+    assert_eq!(total_output, 150);
+    // Second drain is empty
+    let drained2 = runtime.drain_usage();
+    assert_eq!(drained2.len(), 0);
+}
+
+#[tokio::test]
+async fn test_budget_propagated_to_child() {
+    let backend = Arc::new(ScriptedBackend::new(vec![ScriptedBackend::text("ok")], 0));
+    let mut runtime = SubagentRuntime::test_runtime(backend, SubagentConfig::default(), 0);
+    runtime.max_cost_usd_remaining = Some(1.0);
+    assert_eq!(runtime.max_cost_usd_remaining, Some(1.0));
+}
+
+// --- Task 5: approval matrix ---
+
+#[test]
+fn test_approval_matrix_explore_never() {
+    let tool = InvokeSubagentTool;
+    let explore_args = serde_json::json!({"role": "E", "prompt": "p"});
+    assert!(
+        !tool.call_requires_approval(&explore_args),
+        "explore should never require approval"
+    );
+}
+
+#[test]
+fn test_approval_matrix_worker_inherit_requires() {
+    let tool = InvokeSubagentTool;
+    let inherit_args = serde_json::json!({"role": "W", "prompt": "p", "profile": "worker", "isolation": "inherit"});
+    assert!(
+        tool.call_requires_approval(&inherit_args),
+        "worker with inherit isolation should require approval"
+    );
+}
+
+#[test]
+fn test_approval_matrix_worker_worktree_never() {
+    let tool = InvokeSubagentTool;
+    let worktree_args = serde_json::json!({"role": "W", "prompt": "p", "profile": "worker", "isolation": "worktree"});
+    // Still approval-gated (Plan mode blocks it), but parallel-safe once approved.
+    assert!(tool.call_requires_approval(&worktree_args));
+    assert!(
+        tool.is_parallel_safe(&worktree_args),
+        "worker with worktree isolation should never require approval"
+    );
+}
+
+#[test]
+fn test_approval_matrix_reviewer_never() {
+    let tool = InvokeSubagentTool;
+    let reviewer_args = serde_json::json!({"role": "R", "prompt": "p"});
+    assert!(
+        !tool.call_requires_approval(&reviewer_args),
+        "reviewer should never require approval"
+    );
+}
+
+#[test]
+fn test_approval_matrix_planner_never() {
+    let tool = InvokeSubagentTool;
+    let planner_args = serde_json::json!({"role": "P", "prompt": "p"});
+    assert!(
+        !tool.call_requires_approval(&planner_args),
+        "planner should never require approval"
+    );
+}

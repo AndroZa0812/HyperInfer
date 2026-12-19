@@ -2199,7 +2199,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             "stdio://hypercode",
             agent_config,
             client,
-            ToolRegistry::with_default_coding_tools(),
+            ToolRegistry::with_default_agent_tools(),
             tool_ctx,
             ws_context,
         );
@@ -2221,7 +2221,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             },
             agent_config,
             client,
-            ToolRegistry::with_default_coding_tools(),
+            ToolRegistry::with_default_agent_tools(),
             tool_ctx,
             ws_context,
         )
@@ -2273,7 +2273,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
     let mut agent = Agent::new(
         agent_config,
         client,
-        ToolRegistry::with_default_coding_tools(),
+        ToolRegistry::with_default_agent_tools(),
         tool_ctx,
     )
     .with_discovered_context(&ws_context)
