@@ -9,6 +9,7 @@ use crate::agent::{
 };
 use crate::config::SubagentConfig;
 use crate::tool::{Tool, ToolContext, ToolOutput, ToolRegistry};
+use crate::worktree::WorktreeManager;
 use async_trait::async_trait;
 use hyperinfer_core::{ToolDefinition, Usage};
 use serde::{Deserialize, Serialize};
@@ -166,6 +167,11 @@ impl SubagentRuntime {
     }
 }
 
+/// Serializes git-mutating worktree operations: `git worktree add` and the
+/// commit/cleanup pass touch shared repo locks, so concurrent workers must
+/// not run them simultaneously (their child runs still overlap).
+static WORKTREE_GIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The `invoke_subagent` tool.
 ///
 /// Spawns a child agent with an isolated context to perform a focused task.
@@ -186,6 +192,44 @@ fn profile_prompt(profile: SubagentProfile) -> &'static str {
              parent coding agent. Complete the assigned task, run relevant verification \
              checks, and return a concise summary of what you changed and verified."
         }
+    }
+}
+
+/// Cap a child's final text at 32 KiB on a UTF-8 boundary.
+fn cap_output(text: String) -> (String, String) {
+    const MAX_OUTPUT: usize = 32 * 1024;
+    if text.len() > MAX_OUTPUT {
+        let mut cut = MAX_OUTPUT;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let footer = format!("\n... [truncated {} bytes]", text.len() - cut);
+        (text[..cut].to_string(), footer)
+    } else {
+        (text, String::new())
+    }
+}
+
+fn output_header(
+    role: &str,
+    profile: SubagentProfile,
+    model: &str,
+    steps: usize,
+    usage: &Usage,
+) -> String {
+    format!(
+        "[subagent: {role} | profile: {profile:?} | model: {model} | steps: {steps} | tokens: {}/{}]",
+        usage.input_tokens, usage.output_tokens
+    )
+}
+
+/// Adapts a shared `Arc<dyn ApprovalHandler>` to the by-value builder.
+struct SharedApprovalHandler(Arc<dyn ApprovalHandler>);
+
+#[async_trait]
+impl ApprovalHandler for SharedApprovalHandler {
+    async fn approve(&self, call: &hyperinfer_core::ToolCall, reason: &str) -> bool {
+        self.0.approve(call, reason).await
     }
 }
 
@@ -257,11 +301,6 @@ impl Tool for InvokeSubagentTool {
         if profile == SubagentProfile::Explore && isolation == SubagentIsolation::Worktree {
             return ToolOutput::error("explore profile cannot use worktree isolation");
         }
-        if profile == SubagentProfile::Worker && isolation == SubagentIsolation::Worktree {
-            return ToolOutput::error(
-                "worktree isolation for workers lands with the worker lifecycle",
-            );
-        }
 
         let runtime = match &ctx.subagent_runtime {
             Some(r) => r,
@@ -329,6 +368,133 @@ impl Tool for InvokeSubagentTool {
         };
 
         let child_cancel = ctx.cancel_token.child_token();
+
+        // Worker + worktree: isolated git worktree, parallel-safe once approved.
+        if profile == SubagentProfile::Worker && isolation == SubagentIsolation::Worktree {
+            let repo_root = ctx.workspace_root.clone();
+            let wt_name = format!("sub-{}", &subagent_id[..8]);
+            let create = {
+                let _git_guard = WORKTREE_GIT_LOCK.lock().await;
+                tokio::task::spawn_blocking(move || WorktreeManager::create(&repo_root, &wt_name))
+                    .await
+            };
+            let manager = match create {
+                Ok(Ok(m)) => m,
+                Ok(Err(crate::worktree::WorktreeError::NotAGitRepo(_))) => {
+                    drop(permit);
+                    return ToolOutput::error(
+                        "worktree isolation requires a git repository; use isolation: \"inherit\" instead",
+                    );
+                }
+                Ok(Err(e)) => {
+                    drop(permit);
+                    return ToolOutput::error(format!("worktree creation failed: {e}"));
+                }
+                Err(e) => {
+                    drop(permit);
+                    return ToolOutput::error(format!("worktree task failed: {e}"));
+                }
+            };
+            let wt_path = manager.worktree_path().to_path_buf();
+
+            let mut child_ctx = manager.confined_tool_context(ctx);
+            child_ctx.lsp = None;
+            child_ctx.subagent_runtime = None;
+            child_ctx.allow_protected_writes = false;
+            child_ctx = child_ctx.with_cancel_token(child_cancel.clone());
+
+            let mut child = Agent::new_subagent(
+                child_config,
+                runtime.backend.clone(),
+                ToolRegistry::with_default_coding_tools(),
+                child_ctx,
+                runtime.depth + 1,
+            );
+            child.set_approval_mode(ApprovalMode::AutoApprove);
+
+            let run_token = child_cancel.clone();
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(timeout_secs),
+                child.run_turn_with_cancel(&prompt, run_token),
+            )
+            .await;
+            if result.is_err() {
+                child_cancel.cancel();
+            }
+            drop(permit);
+
+            let (steps_taken, is_error, output_text, usage) = match result {
+                Ok(Ok(outcome)) => (
+                    outcome.steps_taken,
+                    false,
+                    outcome.final_response,
+                    outcome.total_usage,
+                ),
+                Ok(Err(e)) => (0, true, format!("Error: {e}"), Usage::default()),
+                Err(_) => (
+                    0,
+                    true,
+                    format!("Subagent '{role}' timed out after {timeout_secs}s"),
+                    Usage::default(),
+                ),
+            };
+
+            // Settle the worktree off the async workers; the cancellation
+            // check runs INSIDE the closure, right before committing.
+            let parent_cancel = ctx.cancel_token.clone();
+            let commit_role = role.clone();
+            let settle = {
+                let _git_guard = WORKTREE_GIT_LOCK.lock().await;
+                tokio::task::spawn_blocking(move || {
+                    if parent_cancel.is_cancelled() {
+                        let _ = manager.cleanup(true);
+                        return (None, false);
+                    }
+                    let committed = manager
+                        .commit_if_dirty(&format!("hypercode subagent: {commit_role}"))
+                        .unwrap_or(false);
+                    if committed {
+                        let diff = manager.diff_summary().unwrap_or_default();
+                        let branch = manager.info().branch.clone();
+                        (Some((branch, diff)), false)
+                    } else {
+                        let _ = manager.cleanup(true);
+                        (None, true)
+                    }
+                })
+                .await
+            };
+            let (worktree_info, cleaned) = settle.unwrap_or_default();
+
+            runtime.record_usage(&model, usage.clone());
+            runtime.event_sink.on_event(&AgentEvent::SubagentCompleted {
+                id: subagent_id,
+                role: role.clone(),
+                profile,
+                model: model.clone(),
+                steps_taken,
+                usage: usage.clone(),
+                is_error,
+                worktree_branch: worktree_info.as_ref().map(|(b, _)| b.clone()),
+            });
+
+            let header = output_header(&role, profile, &model, steps_taken, &usage);
+            let (text, footer) = cap_output(output_text);
+            let mut body = format!("{header}\n{text}{footer}");
+            match worktree_info {
+                Some((branch, diff)) => body.push_str(&format!(
+                    "\n[worktree: branch={branch} path={}]\n{diff}",
+                    wt_path.display()
+                )),
+                None if cleaned => body.push_str("\nchanges: none (worktree cleaned up)"),
+                None => body.push_str("\nworktree state unknown (cleanup failed)"),
+            }
+            return if is_error {
+                ToolOutput::error(body)
+            } else {
+                ToolOutput::success(body)
+            };
+        }
         let child_ctx =
             ToolContext::new(&ctx.workspace_root).with_cancel_token(child_cancel.clone());
         let child_registry = match profile {
@@ -342,6 +508,11 @@ impl Tool for InvokeSubagentTool {
             child_ctx,
             runtime.depth + 1,
         );
+        if profile == SubagentProfile::Worker {
+            child.set_approval_mode(ApprovalMode::AutoApprove);
+            child = child
+                .with_approval_handler(SharedApprovalHandler(runtime.approval_handler.clone()));
+        }
 
         let run_token = child_cancel.clone();
         let result = tokio::time::timeout(
@@ -355,7 +526,8 @@ impl Tool for InvokeSubagentTool {
         }
         drop(permit);
 
-        let (steps_taken, is_error, output_text, usage) = match result {
+        let (steps_taken, is_error, output_text, usage): (usize, bool, String, Usage) = match result
+        {
             Ok(Ok(outcome)) => (
                 outcome.steps_taken,
                 false,
@@ -384,24 +556,8 @@ impl Tool for InvokeSubagentTool {
         });
 
         // Cap the summary so a verbose child cannot blow up the parent context.
-        const MAX_OUTPUT: usize = 32 * 1024;
-        let (text, footer) = if output_text.len() > MAX_OUTPUT {
-            let mut cut = MAX_OUTPUT;
-            while cut > 0 && !output_text.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            (
-                output_text[..cut].to_string(),
-                format!("\n... [truncated {} bytes]", output_text.len() - cut),
-            )
-        } else {
-            (output_text, String::new())
-        };
-
-        let header = format!(
-            "[subagent: {role} | profile: {profile:?} | model: {model} | steps: {steps_taken} | tokens: {}/{}]",
-            usage.input_tokens, usage.output_tokens
-        );
+        let (text, footer) = cap_output(output_text);
+        let header = output_header(&role, profile, &model, steps_taken, &usage);
         let body = format!("{header}\n{text}{footer}");
         if is_error {
             ToolOutput::error(body)

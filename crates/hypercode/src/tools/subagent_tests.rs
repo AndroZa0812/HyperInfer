@@ -480,3 +480,283 @@ async fn test_queued_child_cancelled() {
         "the permit must be released, not leaked"
     );
 }
+
+// --- worker profile / worktree lifecycle (Wave C) ---
+
+/// A temp git repo with one initial commit.
+fn init_git_repo(name: &str) -> tempfile::TempDir {
+    let dir = tempfile::TempDir::new().unwrap();
+    // optionally nest under a subdir so the repo path itself contains spaces
+    let repo = if name.is_empty() {
+        dir.path().to_path_buf()
+    } else {
+        dir.path().join(name)
+    };
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_WORK_TREE")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@e.x")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@e.x")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("seed.txt"), "seed\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "seed", "--no-verify"]);
+    // hand back a TempDir rooted at the repo itself by leaking and re-creating
+    // is awkward; instead keep the outer dir and expose the repo path via a wrapper
+    dir
+}
+
+fn repo_path(dir: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
+    if name.is_empty() {
+        dir.path().to_path_buf()
+    } else {
+        dir.path().join(name)
+    }
+}
+
+fn worker_args() -> serde_json::Value {
+    serde_json::json!({"role": "Impl", "prompt": "add a file", "profile": "worker", "isolation": "worktree"})
+}
+
+fn git_lines(repo: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        // A pre-commit hook exports these; inheriting them would point git
+        // at the REAL repo instead of this tempdir (hook-safety rule).
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[tokio::test]
+async fn test_worktree_worker_commits_and_reports() {
+    let dir = init_git_repo("");
+    let repo = repo_path(&dir, "");
+    let backend = Arc::new(ScriptedBackend::new(
+        vec![
+            ScriptedBackend::tool_call(
+                "write_file",
+                &serde_json::json!({"path": "added.txt", "content": "hi"}).to_string(),
+            ),
+            ScriptedBackend::text("done"),
+        ],
+        0,
+    ));
+    let ctx = ToolContext::new(&repo)
+        .with_subagent_runtime(Arc::new(runtime_with(backend, SubagentConfig::default())));
+    let out = InvokeSubagentTool.execute(worker_args(), &ctx).await;
+
+    assert!(!out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("[worktree: branch=hypercode/sub-"),
+        "{}",
+        out.content
+    );
+    // the worker's branch carries the change; the main workspace does not
+    let branches = git_lines(&repo, &["branch", "--list", "hypercode/sub-*"]);
+    assert!(
+        !branches.trim().is_empty(),
+        "worker branch must exist: {branches}"
+    );
+    assert!(
+        !repo.join("added.txt").exists(),
+        "main workspace must stay untouched"
+    );
+}
+
+#[tokio::test]
+async fn test_noop_worker_cleans_up() {
+    let dir = init_git_repo("");
+    let repo = repo_path(&dir, "");
+    let backend = Arc::new(ScriptedBackend::new(
+        vec![ScriptedBackend::text("nothing to do")],
+        0,
+    ));
+    let ctx = ToolContext::new(&repo)
+        .with_subagent_runtime(Arc::new(runtime_with(backend, SubagentConfig::default())));
+    let out = InvokeSubagentTool.execute(worker_args(), &ctx).await;
+
+    assert!(!out.is_error);
+    assert!(
+        out.content.contains("changes: none (worktree cleaned up)"),
+        "{}",
+        out.content
+    );
+    assert!(git_lines(&repo, &["branch", "--list", "hypercode/sub-*"])
+        .trim()
+        .is_empty());
+    let wts = git_lines(&repo, &["worktree", "list"]);
+    assert_eq!(
+        wts.lines().count(),
+        1,
+        "only the main worktree may remain: {wts}"
+    );
+}
+
+#[tokio::test]
+async fn test_cancelled_worker_cleans_up() {
+    let dir = init_git_repo("");
+    let repo = repo_path(&dir, "");
+    let backend = Arc::new(
+        ScriptedBackend::new(vec![ScriptedBackend::text("slow")], 400)
+            .with_slow_marker("add a file"),
+    );
+    let ctx = ToolContext::new(&repo)
+        .with_subagent_runtime(Arc::new(runtime_with(backend, SubagentConfig::default())));
+    let cancel_ctx = ctx.clone();
+    let handle =
+        tokio::spawn(async move { InvokeSubagentTool.execute(worker_args(), &cancel_ctx).await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    ctx.cancel_token.cancel();
+    let _ = handle.await.unwrap();
+    // give the settle closure a moment
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        git_lines(&repo, &["branch", "--list", "hypercode/sub-*"])
+            .trim()
+            .is_empty(),
+        "a cancelled worker must leave no branch"
+    );
+}
+
+#[tokio::test]
+async fn test_non_git_worktree_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = Arc::new(ScriptedBackend::new(vec![ScriptedBackend::text("x")], 0));
+    let ctx = ToolContext::new(tmp.path())
+        .with_subagent_runtime(Arc::new(runtime_with(backend, SubagentConfig::default())));
+    let out = InvokeSubagentTool.execute(worker_args(), &ctx).await;
+    assert!(out.is_error);
+    assert!(out.content.contains("git repository"), "{}", out.content);
+}
+
+#[tokio::test]
+async fn test_two_workers_no_index_lock_race() {
+    let dir = init_git_repo("");
+    let repo = repo_path(&dir, "");
+    // One backend per worker so replies attribute unambiguously.
+    let backend_a = Arc::new(ScriptedBackend::new(
+        vec![
+            ScriptedBackend::tool_call(
+                "write_file",
+                &serde_json::json!({"path": "a.txt", "content": "a"}).to_string(),
+            ),
+            ScriptedBackend::text("done a"),
+        ],
+        30,
+    ));
+    let backend_b = Arc::new(ScriptedBackend::new(
+        vec![
+            ScriptedBackend::tool_call(
+                "write_file",
+                &serde_json::json!({"path": "b.txt", "content": "b"}).to_string(),
+            ),
+            ScriptedBackend::text("done b"),
+        ],
+        30,
+    ));
+    let ctx_a = ToolContext::new(&repo)
+        .with_subagent_runtime(Arc::new(runtime_with(backend_a, SubagentConfig::default())));
+    let ctx_b = ToolContext::new(&repo)
+        .with_subagent_runtime(Arc::new(runtime_with(backend_b, SubagentConfig::default())));
+    let (x, y) = tokio::join!(
+        InvokeSubagentTool.execute(worker_args(), &ctx_a),
+        InvokeSubagentTool.execute(worker_args(), &ctx_b),
+    );
+    assert!(!x.is_error, "{}", x.content);
+    assert!(!y.is_error, "{}", y.content);
+    let branches = git_lines(&repo, &["branch", "--list", "hypercode/sub-*"]);
+    assert_eq!(
+        branches.lines().count(),
+        2,
+        "both worker branches must exist: {branches}"
+    );
+}
+
+#[tokio::test]
+async fn test_repo_path_with_spaces() {
+    let dir = init_git_repo("my repo");
+    let repo = repo_path(&dir, "my repo");
+    let backend = Arc::new(ScriptedBackend::new(
+        vec![
+            ScriptedBackend::tool_call(
+                "write_file",
+                &serde_json::json!({"path": "spaced.txt", "content": "s"}).to_string(),
+            ),
+            ScriptedBackend::text("done"),
+        ],
+        0,
+    ));
+    let ctx = ToolContext::new(&repo)
+        .with_subagent_runtime(Arc::new(runtime_with(backend, SubagentConfig::default())));
+    let out = InvokeSubagentTool.execute(worker_args(), &ctx).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("[worktree: branch="),
+        "{}",
+        out.content
+    );
+}
+
+#[tokio::test]
+async fn test_error_with_changes_preserves_work() {
+    let dir = init_git_repo("");
+    let repo = repo_path(&dir, "");
+    // One step budget: the write happens, then the loop trips max steps -> error,
+    // but the change must still be committed and the branch kept.
+    let backend = Arc::new(ScriptedBackend::new(
+        vec![
+            ScriptedBackend::tool_call(
+                "write_file",
+                &serde_json::json!({"path": "kept.txt", "content": "k"}).to_string(),
+            ),
+            ScriptedBackend::text("never reached"),
+        ],
+        0,
+    ));
+    let config = SubagentConfig {
+        worker_max_steps: 1,
+        ..Default::default()
+    };
+    let ctx =
+        ToolContext::new(&repo).with_subagent_runtime(Arc::new(runtime_with(backend, config)));
+    let out = InvokeSubagentTool.execute(worker_args(), &ctx).await;
+    assert!(out.is_error, "max steps must surface as an error");
+    assert!(
+        out.content.contains("[worktree: branch="),
+        "work must be preserved: {}",
+        out.content
+    );
+    assert!(!git_lines(&repo, &["branch", "--list", "hypercode/sub-*"])
+        .trim()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn test_inherit_worker_is_sequential() {
+    let args = serde_json::json!({"role": "W", "prompt": "p", "profile": "worker", "isolation": "inherit"});
+    assert!(
+        !InvokeSubagentTool.is_parallel_safe(&args),
+        "inherit workers must be sequential"
+    );
+    let explore = serde_json::json!({"role": "E", "prompt": "p"});
+    assert!(
+        InvokeSubagentTool.is_parallel_safe(&explore),
+        "explore must stay parallel-safe"
+    );
+}
