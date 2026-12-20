@@ -238,6 +238,12 @@ impl AcpDispatcher {
         let method = match msg.get("method").and_then(|m| m.as_str()) {
             Some(m) => m.to_string(),
             None => {
+                // A message carrying result/error is a RESPONSE to a request we
+                // made (permission replies land here in HYP-130): never answer
+                // it with an error. Anything else is an invalid request.
+                if msg.get("result").is_some() || msg.get("error").is_some() {
+                    return None;
+                }
                 let id = msg.get("id").cloned().unwrap_or(Value::Null);
                 return Some(error_response(
                     id,
@@ -247,10 +253,12 @@ impl AcpDispatcher {
                 ));
             }
         };
+        // JSON-RPC: notifications (no id) never receive a response.
+        let is_request = msg.get("id").is_some();
         let id = msg.get("id").cloned().unwrap_or(Value::Null);
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        match method.as_str() {
+        let reply = match method.as_str() {
             "initialize" => Some(self.handle_initialize(id, params)),
             "session/new" => Some(self.handle_session_new(id, params)),
             "session/load" => self.handle_session_load(id, params, outbound).await,
@@ -266,6 +274,11 @@ impl AcpDispatcher {
                 &format!("unknown method: {method}"),
                 None,
             )),
+        };
+        if is_request {
+            reply
+        } else {
+            None
         }
     }
 
@@ -274,7 +287,7 @@ impl AcpDispatcher {
             id,
             json!({
                 "protocolVersion": ACP_PROTOCOL_VERSION,
-                "agentCapabilities": {"loadSession": true}
+                "agentCapabilities": {"loadSession": self.store.is_some()}
             }),
         )
     }
@@ -289,8 +302,25 @@ impl AcpDispatcher {
             Ok(p) => p,
             Err(msg) => return error_response(id, errors::INVALID_PARAMS, &msg, None),
         };
-        let agent = (self.factory)(cwd);
+        let mut agent = (self.factory)(cwd.clone());
         let session_id = uuid::Uuid::new_v4().to_string();
+        // Persist the session so it stays resumable (CLI and ACP alike).
+        if let Some(store) = &self.store {
+            let now = chrono::Utc::now();
+            let record = crate::session::PersistedSession {
+                id: session_id.clone(),
+                title: "ACP session".to_string(),
+                model: String::new(),
+                workspace: cwd.display().to_string(),
+                status: crate::session::SessionStatus::Active,
+                pending_approval: None,
+                ui_state_json: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let _ = store.upsert_session(&record);
+            agent.set_session_store(Some(store.clone()), Some(session_id.clone()));
+        }
         let session = Arc::new(AcpSession {
             agent: tokio::sync::Mutex::new(agent),
             turn: TurnHandle::new(),
@@ -383,7 +413,18 @@ impl AcpDispatcher {
 
         // Replay BEFORE the response: only user text and non-empty assistant
         // text; system prompts and raw tool payloads are never echoed.
-        if let Ok(steps) = store.list_steps(&session_id) {
+        let steps = match store.list_steps(&session_id) {
+            Ok(steps) => steps,
+            Err(e) => {
+                return Some(error_response(
+                    id,
+                    errors::INTERNAL_ERROR,
+                    &format!("failed to read session history: {e}"),
+                    None,
+                ))
+            }
+        };
+        {
             for step in steps {
                 for msg in step.messages {
                     let kind = match msg.role {
@@ -392,20 +433,46 @@ impl AcpDispatcher {
                         _ => continue,
                     };
                     let note = chunk_notification(&session_id, kind, &msg.content);
-                    let _ = outbound.send(note.to_string()).await;
+                    if outbound.send(note.to_string()).await.is_err() {
+                        return None; // the client went away
+                    }
                 }
             }
         }
 
-        let agent = (self.factory)(cwd);
-        let session = Arc::new(AcpSession {
-            agent: tokio::sync::Mutex::new(agent),
-            turn: TurnHandle::new(),
-        });
-        self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(session_id, session);
+        // Replaying to the CLIENT is not enough: the agent itself must carry
+        // the restored conversation or the next prompt starts from nothing.
+        let mut agent = (self.factory)(cwd);
+        agent.set_session_store(Some(store.clone()), Some(session_id.clone()));
+        if let Err(e) = agent.resume_from_store(store, &session_id) {
+            return Some(error_response(
+                id,
+                errors::INTERNAL_ERROR,
+                &format!("failed to resume session: {e}"),
+                None,
+            ));
+        }
+
+        // Re-check under the same lock as the insert: a prompt claimed during
+        // the replay must not be orphaned by a replacement handle.
+        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = sessions.get(&session_id) {
+            if existing.turn.is_busy() {
+                return Some(error_response(
+                    id,
+                    errors::SERVER_ERROR_BUSY,
+                    "session already has a running turn",
+                    None,
+                ));
+            }
+        }
+        sessions.insert(
+            session_id,
+            Arc::new(AcpSession {
+                agent: tokio::sync::Mutex::new(agent),
+                turn: TurnHandle::new(),
+            }),
+        );
         Some(response(id, json!({})))
     }
 
@@ -480,10 +547,18 @@ impl AcpDispatcher {
         // permission replies. The response is written from the task.
         let outbound = outbound.clone();
         tokio::spawn(async move {
+            // The guard releases busy and clears the token even if the turn
+            // panics: a session must never stay busy forever.
+            struct TurnGuard(Arc<AcpSession>);
+            impl Drop for TurnGuard {
+                fn drop(&mut self) {
+                    self.0.turn.end();
+                }
+            }
+            let _guard = TurnGuard(session.clone());
             let mut agent = session.agent.lock().await;
             let outcome = agent.run_turn_with_cancel(prompt, token).await;
             drop(agent);
-            session.turn.end();
             let reply = match outcome {
                 Ok(outcome) => response(
                     id,
@@ -510,7 +585,7 @@ impl AcpDispatcher {
                     errors::INTERNAL_ERROR,
                     "cost limit exceeded",
                     Some(
-                        json!({"kind": "cost_limit", "currentCostUsd": current_cost_usd, "maxCostUsd": max_cost_usd}),
+                        json!({"kind": "cost_limit", "message": format!("session cost ${current_cost_usd:.4} reached the ${max_cost_usd:.4} limit"), "currentCostUsd": current_cost_usd, "maxCostUsd": max_cost_usd}),
                     ),
                 ),
                 Err(e) => error_response(
@@ -598,6 +673,10 @@ fn registered_worktrees(root: &Path) -> Vec<PathBuf> {
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_PREFIX")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .output();
     let Ok(out) = output else {
         return Vec::new();
@@ -644,14 +723,21 @@ impl Default for StdioInbound<tokio::io::Stdin> {
 #[async_trait]
 impl<R: tokio::io::AsyncRead + Unpin + Send> AcpInbound for StdioInbound<R> {
     async fn recv(&mut self) -> Option<String> {
+        // Bytes, not read_line: invalid UTF-8 becomes a parse error downstream
+        // instead of ending the connection, and the cap bounds memory.
+        const MAX_LINE: usize = 16 * 1024 * 1024;
         loop {
-            let mut line = String::new();
-            match self.reader.read_line(&mut line).await {
+            let mut buf = Vec::new();
+            match self.reader.read_until(b'\n', &mut buf).await {
                 Ok(0) => return None, // EOF
                 Ok(_) => {
-                    let trimmed = line.trim().to_string();
+                    if buf.len() > MAX_LINE {
+                        buf.truncate(MAX_LINE);
+                    }
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.trim();
                     if !trimmed.is_empty() {
-                        return Some(trimmed);
+                        return Some(trimmed.to_string());
                     }
                 }
                 Err(e) => {

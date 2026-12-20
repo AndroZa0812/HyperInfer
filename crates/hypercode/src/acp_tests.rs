@@ -135,6 +135,13 @@ impl Harness {
         serde_json::from_str(&raw).expect("reply is JSON")
     }
 
+    /// Close the client end of the connection (serve loop ends, cancels turns).
+    fn close(&mut self) {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let old = std::mem::replace(&mut self.in_tx, tx);
+        drop(old);
+    }
+
     async fn new_session(&mut self) -> String {
         self.send(request(
             serde_json::json!(10),
@@ -488,4 +495,152 @@ async fn test_stdio_inbound_over_duplex() {
 
     drop(client); // EOF
     assert!(inbound.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn test_close_cancels_active_turns() {
+    let mut h = start(300).await;
+    let id = h.new_session().await;
+    h.send(request(
+        serde_json::json!(20),
+        "session/prompt",
+        serde_json::json!({"sessionId": id, "prompt": [{"type": "text", "text": "slow"}]}),
+    ))
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Closing the connection must cancel the in-flight turn.
+    h.close();
+    let reply = h.reply().await;
+    assert_eq!(reply["result"]["stopReason"], "cancelled");
+}
+
+#[tokio::test]
+async fn test_load_rejects_busy_session() {
+    let mut h = start(300).await;
+    let id = h.new_session().await;
+    h.send(request(
+        serde_json::json!(21),
+        "session/prompt",
+        serde_json::json!({"sessionId": id, "prompt": [{"type": "text", "text": "slow"}]}),
+    ))
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    h.send(request(
+        serde_json::json!(22),
+        "session/load",
+        serde_json::json!({"sessionId": id, "cwd": h.root().to_string_lossy(), "mcpServers": []}),
+    ))
+    .await;
+    let reply = h.reply().await;
+    assert_eq!(reply["error"]["code"], errors::SERVER_ERROR_BUSY);
+    // The running turn still completes.
+    let running = h.reply().await;
+    assert_eq!(running["result"]["stopReason"], "end_turn");
+}
+
+/// Backend that keeps asking for a tool call, so the step budget is what ends the turn.
+struct LoopingBackend;
+
+#[async_trait]
+impl ChatBackend for LoopingBackend {
+    async fn chat(
+        &self,
+        _key: &str,
+        _request: ChatRequest,
+    ) -> Result<ChatResponse, HyperInferError> {
+        Err(HyperInferError::Config(std::io::Error::other("unused")))
+    }
+
+    async fn chat_stream(
+        &self,
+        _key: &str,
+        _request: ChatRequest,
+    ) -> Result<ChatStream, HyperInferError> {
+        let chunk = ChatChunk {
+            id: "c1".to_string(),
+            model: "mock".to_string(),
+            delta: String::new(),
+            tool_calls: Some(vec![hyperinfer_core::ToolCall {
+                id: "call-1".to_string(),
+                name: "list_files".to_string(),
+                arguments: serde_json::json!({"path": "."}).to_string(),
+            }]),
+            finish_reason: Some("tool_calls".to_string()),
+            usage: None,
+        };
+        Ok(Box::pin(futures::stream::iter(vec![Ok(chunk)])))
+    }
+}
+
+#[tokio::test]
+async fn test_max_steps_maps_to_max_turn_requests() {
+    let workspace = tempfile::TempDir::new().unwrap();
+    let root = workspace.path().to_path_buf();
+    let backend: Arc<dyn ChatBackend> = Arc::new(LoopingBackend);
+    let factory: AgentFactory = Arc::new(move |_cwd: PathBuf| {
+        let config = AgentConfig {
+            model: "mock".to_string(),
+            api_key_id: "test-key".to_string(),
+            max_steps: 2,
+            approval_mode: ApprovalMode::AutoApprove,
+            ..Default::default()
+        };
+        Agent::new(
+            config,
+            backend.clone(),
+            ToolRegistry::with_read_only_tools(),
+            ToolContext::new(root.clone()),
+        )
+    });
+    let dispatcher = Arc::new(AcpDispatcher::new(
+        factory,
+        None,
+        workspace.path().to_path_buf(),
+    ));
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut inbound = ChannelInbound { rx: in_rx };
+        dispatcher
+            .serve(&mut inbound, AcpOutbound::new(out_tx))
+            .await;
+    });
+
+    in_tx
+        .send(
+            request(
+                serde_json::json!(23),
+                "session/new",
+                serde_json::json!({"cwd": workspace.path().to_string_lossy(), "mcpServers": []}),
+            )
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let raw = tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let created: Value = serde_json::from_str(&raw).unwrap();
+    let id = created["result"]["sessionId"].as_str().unwrap().to_string();
+
+    in_tx
+        .send(
+            request(
+                serde_json::json!(24),
+                "session/prompt",
+                serde_json::json!({"sessionId": id, "prompt": [{"type": "text", "text": "loop"}]}),
+            )
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let raw = tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let reply: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(reply["result"]["stopReason"], "max_turn_requests");
 }

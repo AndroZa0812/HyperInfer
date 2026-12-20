@@ -2221,13 +2221,23 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
     if opts.acp {
         let agent_config = agent_config.clone();
         let client = client.clone();
+        let acp_tool_ctx = tool_ctx.clone();
         let factory = Arc::new(move |cwd: PathBuf| {
+            // Keep the CLI's configured context (sandbox runner, LSP, output
+            // filters) and only re-root it at the (confined) session cwd.
+            let mut child_ctx = acp_tool_ctx.clone();
+            child_ctx.workspace_root = cwd.clone();
+            child_ctx.sandbox_policy =
+                crate::sandbox::SandboxPolicy::restricted_for_workspace(&cwd);
+            child_ctx.protected_paths = vec![cwd.join(".git"), cwd.join(".hypercode")];
+            let ws = WorkspaceContext::discover(&cwd);
             Agent::new(
                 agent_config.clone(),
                 client.clone(),
                 ToolRegistry::with_default_agent_tools(),
-                ToolContext::new(cwd),
+                child_ctx,
             )
+            .with_discovered_context(&ws)
         });
         let store = SessionStore::open_default().ok().map(Arc::new);
         let dispatcher = AcpDispatcher::new(factory, store, ws_context.workspace_root.clone());
