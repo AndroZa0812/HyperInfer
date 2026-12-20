@@ -1135,6 +1135,22 @@ impl Agent {
         execute_tool_with_hooks_ref(&self.registry, self.hook_runner.as_deref(), tc, ctx).await
     }
 
+    /// Fold any usage a detached task recorded after a previous turn's
+    /// final drain into accounting. Called at turn start so the cost budget
+    /// check reflects it immediately.
+    fn absorb_late_subagent_usage(&mut self) {
+        let pending: Vec<(String, Usage)> = {
+            let mut ledger = self
+                .subagent_usage
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *ledger)
+        };
+        for (model, usage) in pending {
+            self.token_accounting.record_auxiliary_usage(&model, &usage);
+        }
+    }
+
     /// Fold completed subagent usage into the turn totals and accounting.
     fn drain_subagent_usage(&mut self, turn_tool_ctx: &ToolContext, total_usage: &mut Usage) {
         if let Some(runtime) = &turn_tool_ctx.subagent_runtime {
@@ -1379,6 +1395,10 @@ impl Agent {
         &mut self,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, AgentError> {
+        // Late usage from a previous turn's detached tasks must be visible
+        // to this turn's budget check.
+        self.absorb_late_subagent_usage();
+
         // Build tool context with the cancellation token for this turn
         let mut turn_tool_ctx = self.tool_ctx.clone().with_cancel_token(cancel.clone());
 
@@ -2558,6 +2578,29 @@ mod tests {
         history
             .iter()
             .any(|m| m.role == hyperinfer_core::MessageRole::User && m.content == text)
+    }
+
+    #[tokio::test]
+    async fn test_late_usage_absorbed_before_budget() {
+        let backend = Arc::new(SteerMockBackend::new(vec!["done"], None, None));
+        let mut agent = Agent::new(
+            AgentConfig::default(),
+            backend,
+            ToolRegistry::new(),
+            ToolContext::new(std::env::temp_dir()),
+        );
+        agent.subagent_usage.lock().unwrap().push((
+            "late".to_string(),
+            hyperinfer_core::Usage {
+                input_tokens: 4,
+                output_tokens: 2,
+                ..Default::default()
+            },
+        ));
+        agent.absorb_late_subagent_usage();
+        assert_eq!(agent.token_accounting().input_tokens, 4);
+        assert_eq!(agent.token_accounting().output_tokens, 2);
+        assert!(agent.subagent_usage.lock().unwrap().is_empty());
     }
 
     #[test]
