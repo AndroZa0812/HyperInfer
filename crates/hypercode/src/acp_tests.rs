@@ -452,3 +452,40 @@ fn test_resource_blocks_flattened() {
     // An unsupported block never rejects the prompt.
     assert!(!flat.contains("xxx"));
 }
+
+// --- Task 4: stdio adapter ---
+
+#[test]
+fn test_cli_parses_acp_flag() {
+    let opts = crate::cli::CliOptions::parse_from(["--acp"]).unwrap();
+    assert!(opts.acp, "--acp must set the flag");
+    let default = crate::cli::CliOptions::parse_from([] as [&str; 0]).unwrap();
+    assert!(!default.acp, "the flag is off by default");
+}
+
+#[tokio::test]
+async fn test_stdio_inbound_over_duplex() {
+    use tokio::io::AsyncWriteExt;
+
+    // The same line-oriented adapter the real stdin uses, over a duplex pipe.
+    let (client, server) = tokio::io::duplex(1024);
+    let mut inbound = StdioInbound::from_reader(server);
+
+    let mut client = client;
+    client
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n")
+        .await
+        .unwrap();
+    client
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\"}\n")
+        .await
+        .unwrap();
+
+    let first = inbound.recv().await.unwrap();
+    assert!(first.contains("\"initialize\""));
+    let second = inbound.recv().await.unwrap();
+    assert!(second.contains("session/new"));
+
+    drop(client); // EOF
+    assert!(inbound.recv().await.is_none());
+}

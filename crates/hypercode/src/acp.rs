@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -609,4 +610,77 @@ fn registered_worktrees(root: &Path) -> Vec<PathBuf> {
         .filter_map(|line| line.strip_prefix("worktree "))
         .filter_map(|p| Path::new(p).canonicalize().ok())
         .collect()
+}
+
+/// Stdio-based ACP inbound adapter: reads JSON-RPC frames from stdin.
+pub struct StdioInbound<R = tokio::io::Stdin> {
+    reader: BufReader<R>,
+}
+
+impl StdioInbound<tokio::io::Stdin> {
+    /// Read newline-delimited JSON-RPC from the process stdin.
+    pub fn new() -> Self {
+        Self {
+            reader: BufReader::new(tokio::io::stdin()),
+        }
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin + Send> StdioInbound<R> {
+    /// Same line-oriented adapter over any reader (tests use a duplex pipe).
+    pub fn from_reader(reader: R) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+        }
+    }
+}
+
+impl Default for StdioInbound<tokio::io::Stdin> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl<R: tokio::io::AsyncRead + Unpin + Send> AcpInbound for StdioInbound<R> {
+    async fn recv(&mut self) -> Option<String> {
+        loop {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line).await {
+                Ok(0) => return None, // EOF
+                Ok(_) => {
+                    let trimmed = line.trim().to_string();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ACP stdio read error: {}", e);
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Spawn a task that drains an mpsc channel and writes JSON-RPC frames to stdout.
+/// Returns the outbound sender. This is the ONLY thing that may write to stdout under --acp.
+pub fn spawn_stdio_writer() -> AcpOutbound {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+    tokio::spawn(async move {
+        let stdout = tokio::io::stdout();
+        let mut writer = BufWriter::new(stdout);
+        while let Some(frame) = rx.recv().await {
+            let line = format!("{}\n", frame);
+            if let Err(e) = writer.write_all(line.as_bytes()).await {
+                eprintln!("ACP stdio write error: {}", e);
+                break;
+            }
+            if let Err(e) = writer.flush().await {
+                eprintln!("ACP stdio flush error: {}", e);
+                break;
+            }
+        }
+    });
+    AcpOutbound::new(tx)
 }
