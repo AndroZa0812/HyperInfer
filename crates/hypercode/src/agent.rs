@@ -467,6 +467,10 @@ pub struct Agent {
     config: AgentConfig,
     /// Depth in the subagent hierarchy (0 = root); children cannot delegate.
     subagent_depth: usize,
+    /// Usage ledger shared across turns: a detached worktree task may record
+    /// after the turn's final drain, and the next turn's drain picks it up
+    /// instead of losing it with the per-turn runtime.
+    subagent_usage: std::sync::Arc<std::sync::Mutex<Vec<(String, Usage)>>>,
     backend: Arc<dyn ChatBackend>,
     registry: ToolRegistry,
     tool_ctx: ToolContext,
@@ -520,6 +524,7 @@ impl Agent {
             registry,
             tool_ctx,
             subagent_depth: 0,
+            subagent_usage: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             approval_handler: Arc::new(AutoApproveHandler),
             event_sink: Arc::new(NoopEventSink),
             history,
@@ -561,6 +566,7 @@ impl Agent {
             registry,
             tool_ctx,
             subagent_depth: depth,
+            subagent_usage: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             approval_handler: Arc::new(AutoApproveHandler),
             event_sink: Arc::new(NoopEventSink),
             history,
@@ -1403,7 +1409,7 @@ impl Agent {
                     semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
                         subagents.max_concurrent,
                     )),
-                    usage: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                    usage: self.subagent_usage.clone(),
                     depth: self.subagent_depth,
                     max_depth: 1,
                 },
