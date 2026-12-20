@@ -2978,6 +2978,30 @@ impl UiLoopState {
                     format!("{} steering message(s) discarded", count),
                 );
             }
+            AgentEvent::SubagentStarted {
+                role,
+                profile,
+                model,
+                ..
+            } => {
+                viewport.push_entry(
+                    TranscriptKind::System,
+                    format!("🤖 Subagent started: {} ({:?}, {})", role, profile, model),
+                );
+            }
+            AgentEvent::SubagentCompleted {
+                role,
+                profile: _,
+                steps_taken,
+                is_error,
+                ..
+            } => {
+                let status = if is_error { "failed" } else { "completed" };
+                viewport.push_entry(
+                    TranscriptKind::System,
+                    format!("🤖 Subagent {} {}: {} steps", role, status, steps_taken),
+                );
+            }
         }
     }
 }

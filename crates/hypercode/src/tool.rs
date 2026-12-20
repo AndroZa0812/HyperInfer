@@ -35,6 +35,8 @@ pub struct ToolContext {
     pub allow_protected_writes: bool,
     /// Optional LSP manager for diagnostics.
     pub lsp: Option<Arc<crate::lsp::LspManager>>,
+    /// Optional subagent runtime for parallel delegation.
+    pub subagent_runtime: Option<Arc<crate::tools::subagent::SubagentRuntime>>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -58,6 +60,7 @@ impl ToolContext {
         let protected_paths = vec![canonical.join(".git"), canonical.join(".hypercode")];
         Self {
             lsp: None,
+            subagent_runtime: None,
             workspace_root: canonical,
             command_timeout: Duration::from_secs(30),
             sandbox_policy,
@@ -203,6 +206,15 @@ impl ToolContext {
         self
     }
 
+    /// Attach the subagent runtime (root agents only; children never get one).
+    pub fn with_subagent_runtime(
+        mut self,
+        runtime: Arc<crate::tools::subagent::SubagentRuntime>,
+    ) -> Self {
+        self.subagent_runtime = Some(runtime);
+        self
+    }
+
     /// Resolve a path for writing, rejecting protected metadata directories
     /// unless `allow_protected_writes` was explicitly granted for this call.
     pub fn resolve_writable_path(&self, raw_path: &str) -> Result<PathBuf, String> {
@@ -258,6 +270,19 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Whether this specific tool call requires approval, based on its arguments.
+    /// Defaults to the static `requires_approval()` for backward compatibility.
+    fn call_requires_approval(&self, _args: &serde_json::Value) -> bool {
+        self.requires_approval()
+    }
+
+    /// Whether this tool call is safe to run in parallel with other tool calls.
+    /// Defaults to the inverse of `call_requires_approval` (approval-gated calls
+    /// are considered not parallel-safe).
+    fn is_parallel_safe(&self, args: &serde_json::Value) -> bool {
+        !self.call_requires_approval(args)
+    }
+
     /// Execute the tool with parsed JSON arguments.
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput;
 }
@@ -280,6 +305,24 @@ impl ToolRegistry {
     pub fn with_default_coding_tools() -> Self {
         let mut registry = Self::new();
         crate::tools::register_default_tools(&mut registry);
+        registry
+    }
+
+    /// Registry with all default coding tools plus the subagent delegation tool.
+    /// Used by root agents that should be able to spawn subagents.
+    pub fn with_default_agent_tools() -> Self {
+        let mut registry = Self::with_default_coding_tools();
+        registry.register(crate::tools::subagent::InvokeSubagentTool);
+        registry
+    }
+
+    /// Create a registry with read-only tools only: `read_file`, `grep`, `list_files`.
+    /// Used for `explore` subagents that should not mutate the workspace.
+    pub fn with_read_only_tools() -> Self {
+        let mut registry = Self::new();
+        registry.register(crate::tools::ReadFileTool);
+        registry.register(crate::tools::GrepTool);
+        registry.register(crate::tools::ListFilesTool);
         registry
     }
 
@@ -496,7 +539,76 @@ impl ToolContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::{BashTool, ReadFileTool};
     use tempfile::TempDir;
+
+    // --- Task 1: argument-aware approval and parallel-safety hooks ---
+
+    /// A test tool that requires approval only for "write" mode.
+    struct ArgAwareTool;
+    #[async_trait]
+    impl Tool for ArgAwareTool {
+        fn name(&self) -> &str {
+            "arg_aware"
+        }
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "arg_aware".to_string(),
+                description: "Test tool".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string" }
+                    }
+                }),
+            }
+        }
+        fn call_requires_approval(&self, args: &serde_json::Value) -> bool {
+            args.get("mode")
+                .and_then(|v| v.as_str())
+                .map(|m| m == "write")
+                .unwrap_or(false)
+        }
+        async fn execute(&self, _args: serde_json::Value, _ctx: &ToolContext) -> ToolOutput {
+            ToolOutput::success("ok")
+        }
+    }
+
+    #[tokio::test]
+    async fn test_call_requires_approval_defaults_to_static() {
+        // A bare tool with no override keeps its requires_approval() answer for any args.
+        let tool = BashTool;
+        let args = serde_json::json!({ "command": "echo hi" });
+        assert!(tool.call_requires_approval(&args));
+    }
+
+    #[tokio::test]
+    async fn test_arg_aware_tool_overrides() {
+        let tool = ArgAwareTool;
+        let read_args = serde_json::json!({ "mode": "read" });
+        let write_args = serde_json::json!({ "mode": "write" });
+        assert!(!tool.call_requires_approval(&read_args));
+        assert!(tool.call_requires_approval(&write_args));
+    }
+
+    #[tokio::test]
+    async fn test_is_parallel_safe_defaults_inverse() {
+        // Default: parallel-safe iff not approval-gated.
+        let tool = BashTool;
+        let args = serde_json::json!({ "command": "echo hi" });
+        assert!(!tool.is_parallel_safe(&args));
+
+        let read_tool = ReadFileTool;
+        let read_args = serde_json::json!({ "path": "foo.txt" });
+        assert!(read_tool.is_parallel_safe(&read_args));
+    }
+
+    #[test]
+    fn test_read_only_registry_has_three_tools() {
+        let registry = ToolRegistry::with_read_only_tools();
+        let names = registry.available_tool_names();
+        assert_eq!(names, vec!["grep", "list_files", "read_file"]);
+    }
 
     fn make_context(tmp: &std::path::Path) -> ToolContext {
         ToolContext::new(tmp)

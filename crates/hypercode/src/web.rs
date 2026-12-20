@@ -2508,6 +2508,40 @@ impl EventSink for WebEventSink {
             }
             AgentEvent::SteerApplied { .. } => {}
             AgentEvent::SteerDiscarded { .. } => {}
+            AgentEvent::SubagentStarted {
+                id,
+                role,
+                profile,
+                model,
+                ..
+            } => {
+                self.tx
+                    .send(WebStreamEvent::SubagentUpdate {
+                        id: id.clone(),
+                        role: role.clone(),
+                        status: "started".to_string(),
+                        summary: format!("{:?} on {}", profile, model),
+                    })
+                    .ok();
+            }
+            AgentEvent::SubagentCompleted {
+                id,
+                role,
+                profile,
+                steps_taken,
+                is_error,
+                ..
+            } => {
+                let status = if *is_error { "failed" } else { "completed" };
+                self.tx
+                    .send(WebStreamEvent::SubagentUpdate {
+                        id: id.clone(),
+                        role: role.clone(),
+                        status: status.to_string(),
+                        summary: format!("{:?} in {} steps", profile, steps_taken),
+                    })
+                    .ok();
+            }
         }
     }
 }
@@ -4479,7 +4513,7 @@ mod tests {
                 ..Default::default()
             },
             backend.clone(),
-            ToolRegistry::with_default_coding_tools(),
+            ToolRegistry::with_default_agent_tools(),
             ToolContext::new(root),
             ws,
         )
@@ -4555,7 +4589,7 @@ mod tests {
                 ..Default::default()
             },
             backend,
-            ToolRegistry::with_default_coding_tools(),
+            ToolRegistry::with_default_agent_tools(),
             ToolContext::new(root),
             ws,
         )

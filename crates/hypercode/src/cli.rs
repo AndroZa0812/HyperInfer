@@ -1093,6 +1093,30 @@ impl EventSink for TerminalEventSink {
             AgentEvent::SteerDiscarded { count } => {
                 println!("\x1b[90m↪ {} steering message(s) discarded\x1b[0m", count);
             }
+            AgentEvent::SubagentStarted {
+                role,
+                profile,
+                model,
+                ..
+            } => {
+                println!(
+                    "\x1b[90m🤖 Subagent started: {} ({:?}, {})\x1b[0m",
+                    role, profile, model
+                );
+            }
+            AgentEvent::SubagentCompleted {
+                role,
+                profile: _,
+                steps_taken,
+                is_error,
+                ..
+            } => {
+                let status = if *is_error { "failed" } else { "completed" };
+                println!(
+                    "\x1b[90m🤖 Subagent {} {}: {} steps\x1b[0m",
+                    role, status, steps_taken
+                );
+            }
         }
     }
 }
@@ -2160,6 +2184,9 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         tool_ctx
     };
 
+    let subagents_config = ConfigStore::default_location()
+        .map(|store| store.load_settings().subagents)
+        .unwrap_or_default();
     let agent_config = AgentConfig {
         model: model.clone(),
         editor_model: eff.editor_model.clone(),
@@ -2167,6 +2194,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         max_steps: opts.max_steps,
         approval_mode: eff.approval_mode,
         max_cost_usd: opts.max_cost_usd,
+        subagents: subagents_config,
         ..Default::default()
     };
 
@@ -2175,7 +2203,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             "stdio://hypercode",
             agent_config,
             client,
-            ToolRegistry::with_default_coding_tools(),
+            ToolRegistry::with_default_agent_tools(),
             tool_ctx,
             ws_context,
         );
@@ -2197,7 +2225,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             },
             agent_config,
             client,
-            ToolRegistry::with_default_coding_tools(),
+            ToolRegistry::with_default_agent_tools(),
             tool_ctx,
             ws_context,
         )
@@ -2228,7 +2256,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             url,
             agent_config,
             client,
-            ToolRegistry::with_default_coding_tools(),
+            ToolRegistry::with_default_agent_tools(),
             tool_ctx,
             ws_context,
             crate::a2a::A2aServerConfig {
@@ -2249,7 +2277,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
     let mut agent = Agent::new(
         agent_config,
         client,
-        ToolRegistry::with_default_coding_tools(),
+        ToolRegistry::with_default_agent_tools(),
         tool_ctx,
     )
     .with_discovered_context(&ws_context)
