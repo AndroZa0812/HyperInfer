@@ -155,6 +155,9 @@ impl CheckpointManager {
         self.checkpoints.last()
     }
     pub fn truncate_from(&mut self, turn_index: usize) {
+        if !self.enabled {
+            return;
+        }
         self.checkpoints.retain(|c| c.turn_index < turn_index);
     }
     pub fn clone_up_to(&self, new_session_id: impl Into<String>, max_turn: usize) -> Self {
@@ -311,6 +314,9 @@ impl CheckpointManager {
     }
 
     pub fn restore_files(&self, turn_index: usize) -> Result<(Vec<String>, Vec<String>), String> {
+        if !self.enabled {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let cp = self
             .get(turn_index)
             .ok_or_else(|| format!("no checkpoint for turn {}", turn_index))?;

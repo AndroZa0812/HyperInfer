@@ -549,8 +549,10 @@ impl Tool for InvokeSubagentTool {
             .map(|n| (n as usize).clamp(1, 40))
             .unwrap_or(default_steps);
 
+        // One owned permit for the whole call: the worktree branch moves it
+        // into the detached task, every other path drops it after the run.
         let permit = tokio::select! {
-            permit = runtime.semaphore.acquire() => match permit {
+            permit = runtime.semaphore.clone().acquire_owned() => match permit {
                 Ok(permit) => permit,
                 Err(_) => return ToolOutput::error("subagent concurrency limit closed"),
             },
@@ -598,13 +600,6 @@ impl Tool for InvokeSubagentTool {
         if profile == SubagentProfile::Worker && isolation == SubagentIsolation::Worktree {
             // The permit travels INTO the task: post-cancel settling stays
             // bounded by max_concurrent even after this future is dropped.
-            let owned_permit = runtime
-                .semaphore
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("semaphore never closes");
-            drop(permit);
             let task = tokio::spawn(run_worktree_worker(
                 runtime.clone(),
                 ctx.clone(),
@@ -616,7 +611,7 @@ impl Tool for InvokeSubagentTool {
                 model.clone(),
                 child_config.clone(),
                 timeout_secs,
-                owned_permit,
+                permit,
             ));
             let output = tokio::select! {
                 out = task => out.unwrap_or_else(|e| {
