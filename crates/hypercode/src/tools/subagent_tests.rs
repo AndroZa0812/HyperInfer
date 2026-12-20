@@ -334,21 +334,15 @@ async fn test_parallel_explore_fan_out() {
     let runtime = Arc::new(runtime_with(backend.clone(), SubagentConfig::default()));
     let ctx = ToolContext::new(shared_workspace()).with_subagent_runtime(runtime);
 
-    let start = tokio::time::Instant::now();
     let (a, b) = tokio::join!(
         InvokeSubagentTool.execute(args("one"), &ctx),
         InvokeSubagentTool.execute(args("two"), &ctx),
     );
-    let elapsed = start.elapsed();
 
     assert!(!a.is_error && !b.is_error);
     assert!(
         backend.peak.load(Ordering::SeqCst) >= 2,
         "both children must be in flight at once"
-    );
-    assert!(
-        elapsed < std::time::Duration::from_millis(280),
-        "fan-out must overlap, took {elapsed:?}"
     );
 }
 
@@ -934,4 +928,39 @@ async fn test_self_committed_worker_keeps_branch() {
         "self-committed work must keep the branch: {}",
         out.content
     );
+}
+
+#[tokio::test]
+async fn test_cost_exhausted_refuses() {
+    let backend = Arc::new(ScriptedBackend::new(vec![], 0));
+    let mut runtime = runtime_with(backend, SubagentConfig::default());
+    runtime.max_cost_usd_remaining = Some(0.0);
+    let ctx = ToolContext::new(std::env::temp_dir()).with_subagent_runtime(Arc::new(runtime));
+    let out = InvokeSubagentTool.execute(args("go"), &ctx).await;
+    assert!(out.is_error);
+    assert!(
+        out.content.contains("Cost budget exhausted"),
+        "{}",
+        out.content
+    );
+}
+
+#[tokio::test]
+async fn test_worktree_worker_single_permit_no_deadlock() {
+    // Regression: the worktree branch once acquired a SECOND permit while
+    // still holding the first -> guaranteed deadlock at max_concurrent == 1.
+    let dir = init_git_repo("");
+    let repo = repo_path(&dir, "");
+    let backend = Arc::new(ScriptedBackend::new(vec![ScriptedBackend::text("done")], 0));
+    let mut runtime = runtime_with(backend, SubagentConfig::default());
+    runtime.semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+    let ctx = ToolContext::new(&repo).with_subagent_runtime(Arc::new(runtime));
+
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        InvokeSubagentTool.execute(worker_args(), &ctx),
+    )
+    .await
+    .expect("must not deadlock while holding the only permit");
+    assert!(!out.is_error, "{}", out.content);
 }

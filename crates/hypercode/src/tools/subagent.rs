@@ -125,7 +125,9 @@ impl SubagentRuntime {
     /// Take the completed children's usage so the parent can fold it into
     /// its own accounting.
     pub fn drain_usage(&self) -> Vec<(String, hyperinfer_core::Usage)> {
-        let mut usage = self.usage.lock().unwrap();
+        // Poison-tolerant like record_usage: a panicked holder must not make
+        // every later drain panic too.
+        let mut usage = self.usage.lock().unwrap_or_else(|p| p.into_inner());
         std::mem::take(&mut *usage)
     }
 
@@ -214,7 +216,7 @@ fn output_header(
     role: &str,
     profile: SubagentProfile,
     model: &str,
-    steps: usize,
+    steps: Option<usize>,
     usage: &Usage,
 ) -> String {
     let profile = match profile {
@@ -222,8 +224,12 @@ fn output_header(
         SubagentProfile::Worker => "worker",
     };
     format!(
-        "[subagent: {role} | profile: {profile} | model: {model} | steps: {steps} | tokens: {}/{}]",
-        usage.input_tokens, usage.output_tokens
+        "[subagent: {role} | profile: {profile} | model: {model} | steps: {} | tokens: {}/{}]",
+        steps
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "?".to_string()),
+        usage.input_tokens,
+        usage.output_tokens
     )
 }
 
@@ -275,6 +281,7 @@ async fn run_worktree_worker(
     model: String,
     child_config: AgentConfig,
     timeout_secs: u64,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 ) -> ToolOutput {
     let child_cancel = parent_ctx.cancel_token.child_token();
     let repo_root = parent_ctx.workspace_root.clone();
@@ -409,7 +416,13 @@ async fn run_worktree_worker(
         worktree_branch: worktree_info.as_ref().map(|(b, _)| b.clone()),
     });
 
-    let header = output_header(&role, profile, &model, steps_taken, &usage);
+    let header = output_header(
+        &role,
+        profile,
+        &model,
+        (!is_error).then_some(steps_taken),
+        &usage,
+    );
     let (text, footer) = cap_output(output_text);
     let mut body = format!("{header}\n{text}{footer}");
     match worktree_info {
@@ -536,8 +549,10 @@ impl Tool for InvokeSubagentTool {
             .map(|n| (n as usize).clamp(1, 40))
             .unwrap_or(default_steps);
 
+        // One owned permit for the whole call: the worktree branch moves it
+        // into the detached task, every other path drops it after the run.
         let permit = tokio::select! {
-            permit = runtime.semaphore.acquire() => match permit {
+            permit = runtime.semaphore.clone().acquire_owned() => match permit {
                 Ok(permit) => permit,
                 Err(_) => return ToolOutput::error("subagent concurrency limit closed"),
             },
@@ -583,6 +598,8 @@ impl Tool for InvokeSubagentTool {
         // Worker + worktree: the whole flow runs in a detached task, so a
         // parent cancellation drops only our await, never the cleanup.
         if profile == SubagentProfile::Worker && isolation == SubagentIsolation::Worktree {
+            // The permit travels INTO the task: post-cancel settling stays
+            // bounded by max_concurrent even after this future is dropped.
             let task = tokio::spawn(run_worktree_worker(
                 runtime.clone(),
                 ctx.clone(),
@@ -594,6 +611,7 @@ impl Tool for InvokeSubagentTool {
                 model.clone(),
                 child_config.clone(),
                 timeout_secs,
+                permit,
             ));
             let output = tokio::select! {
                 out = task => out.unwrap_or_else(|e| {
@@ -603,7 +621,6 @@ impl Tool for InvokeSubagentTool {
                     "Subagent '{role}' cancelled; its worktree is settled in the background"
                 )),
             };
-            drop(permit);
             return output;
         }
         // Keep the parent's execution context (sandbox command runner, output
@@ -677,7 +694,13 @@ impl Tool for InvokeSubagentTool {
 
         // Cap the summary so a verbose child cannot blow up the parent context.
         let (text, footer) = cap_output(output_text);
-        let header = output_header(&role, profile, &model, steps_taken, &usage);
+        let header = output_header(
+            &role,
+            profile,
+            &model,
+            (!is_error).then_some(steps_taken),
+            &usage,
+        );
         let body = format!("{header}\n{text}{footer}");
         if is_error {
             ToolOutput::error(body)

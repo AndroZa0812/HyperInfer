@@ -98,6 +98,8 @@ pub struct CheckpointManager {
     session_id: String,
     is_git_repo: bool,
     checkpoints: Vec<TurnCheckpoint>,
+    /// False for subagents: they must never snapshot or restore the workspace.
+    enabled: bool,
 }
 
 impl CheckpointManager {
@@ -118,6 +120,19 @@ impl CheckpointManager {
             session_id,
             is_git_repo,
             checkpoints: Vec::new(),
+            enabled: true,
+        }
+    }
+
+    /// A manager for child agents: every operation is a no-op, so subagent
+    /// turns never snapshot or restore the workspace.
+    pub fn disabled(workspace_root: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            session_id: String::new(),
+            is_git_repo: false,
+            checkpoints: Vec::new(),
+            enabled: false,
         }
     }
 
@@ -140,6 +155,9 @@ impl CheckpointManager {
         self.checkpoints.last()
     }
     pub fn truncate_from(&mut self, turn_index: usize) {
+        if !self.enabled {
+            return;
+        }
         self.checkpoints.retain(|c| c.turn_index < turn_index);
     }
     pub fn clone_up_to(&self, new_session_id: impl Into<String>, max_turn: usize) -> Self {
@@ -155,6 +173,7 @@ impl CheckpointManager {
             session_id: new_session_id,
             is_git_repo: self.is_git_repo,
             checkpoints,
+            enabled: self.enabled,
         }
     }
     pub fn format_list(&self) -> String {
@@ -193,6 +212,17 @@ impl CheckpointManager {
         history_len: usize,
         prompt_preview: Option<String>,
     ) -> Result<TurnCheckpoint, String> {
+        if !self.enabled {
+            return Ok(TurnCheckpoint {
+                turn_index,
+                timestamp: Utc::now(),
+                tree_sha: None,
+                backup_dir: None,
+                history_len,
+                modified_files: Vec::new(),
+                prompt_preview,
+            });
+        }
         if !self.is_git_repo {
             return self.capture_before_turn_non_git(turn_index, history_len, prompt_preview);
         }
@@ -211,6 +241,9 @@ impl CheckpointManager {
     }
 
     pub fn finalize_turn(&mut self, turn_index: usize) {
+        if !self.enabled {
+            return;
+        }
         if !self.is_git_repo {
             self.finalize_turn_non_git(turn_index);
             return;
@@ -281,6 +314,9 @@ impl CheckpointManager {
     }
 
     pub fn restore_files(&self, turn_index: usize) -> Result<(Vec<String>, Vec<String>), String> {
+        if !self.enabled {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let cp = self
             .get(turn_index)
             .ok_or_else(|| format!("no checkpoint for turn {}", turn_index))?;

@@ -554,8 +554,7 @@ impl Agent {
         if !config.system_prompt.trim().is_empty() {
             history.push(ChatMessage::system(config.system_prompt.clone()));
         }
-        let checkpoints =
-            CheckpointManager::new(&tool_ctx.workspace_root, uuid::Uuid::new_v4().to_string());
+        let checkpoints = CheckpointManager::disabled(&tool_ctx.workspace_root);
         Self {
             config,
             backend,
@@ -2575,6 +2574,134 @@ mod tests {
         agent.set_approval_mode(ApprovalMode::AutoApprove);
         assert_eq!(agent.approval_mode(), ApprovalMode::AutoApprove);
         assert_eq!(*slot.lock().unwrap(), ApprovalMode::AutoApprove);
+    }
+
+    #[tokio::test]
+    async fn test_usage_rolls_into_parent() {
+        let backend = Arc::new(SteerMockBackend::new(vec!["done"], None, None));
+        let mut agent = Agent::new(
+            AgentConfig::default(),
+            backend,
+            ToolRegistry::with_default_coding_tools(),
+            ToolContext::new(std::env::temp_dir()),
+        );
+        let sub_backend: Arc<dyn ChatBackend> = Arc::new(SteerMockBackend::new(vec![], None, None));
+        let runtime = crate::tools::subagent::SubagentRuntime::test_runtime(
+            sub_backend,
+            crate::config::SubagentConfig::default(),
+            0,
+        );
+        runtime.record_usage(
+            "child-model",
+            hyperinfer_core::Usage {
+                input_tokens: 7,
+                output_tokens: 3,
+                ..Default::default()
+            },
+        );
+        let ctx = ToolContext::new(std::env::temp_dir()).with_subagent_runtime(Arc::new(runtime));
+        let mut total = hyperinfer_core::Usage::default();
+        agent.drain_subagent_usage(&ctx, &mut total);
+
+        assert_eq!(total.input_tokens, 7);
+        assert_eq!(total.output_tokens, 3);
+        assert_eq!(agent.token_accounting().input_tokens, 7);
+        assert_eq!(agent.token_accounting().output_tokens, 3);
+        // Second drain: the ledger is empty, nothing double counts.
+        let mut again = hyperinfer_core::Usage::default();
+        agent.drain_subagent_usage(&ctx, &mut again);
+        assert_eq!(again.input_tokens, 0);
+        assert_eq!(agent.token_accounting().input_tokens, 7);
+    }
+
+    /// Backend that emits one invoke_subagent tool call, then a final text.
+    struct ToolCallBackend {
+        requests: Arc<Mutex<Vec<Vec<ChatMessage>>>>,
+        call: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatBackend for ToolCallBackend {
+        async fn chat(
+            &self,
+            _api_key_id: &str,
+            _request: ChatRequest,
+        ) -> Result<ChatResponse, HyperInferError> {
+            Err(HyperInferError::Config(std::io::Error::other(
+                "chat() not implemented",
+            )))
+        }
+
+        async fn chat_stream(
+            &self,
+            _api_key_id: &str,
+            request: ChatRequest,
+        ) -> Result<ChatStream, HyperInferError> {
+            let idx = {
+                let mut call = self.call.lock().unwrap();
+                let idx = *call;
+                *call += 1;
+                idx
+            };
+            self.requests.lock().unwrap().push(request.messages.clone());
+            let chunk = if idx == 0 {
+                ChatChunk {
+                    id: "chunk-1".to_string(),
+                    model: "mock-model".to_string(),
+                    delta: String::new(),
+                    tool_calls: Some(vec![hyperinfer_core::ToolCall {
+                        id: "call-1".to_string(),
+                        name: "invoke_subagent".to_string(),
+                        arguments:
+                            r#"{"role":"W","prompt":"edit","profile":"worker","isolation":"inherit"}"#
+                                .to_string(),
+                    }]),
+                    finish_reason: Some("tool_calls".to_string()),
+                    usage: None,
+                }
+            } else {
+                ChatChunk {
+                    id: "chunk-2".to_string(),
+                    model: "mock-model".to_string(),
+                    delta: "done".to_string(),
+                    tool_calls: None,
+                    finish_reason: Some("stop".to_string()),
+                    usage: None,
+                }
+            };
+            Ok(Box::pin(futures::stream::iter(vec![Ok(chunk)])))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_denied_worker_never_spawns() {
+        let backend = Arc::new(ToolCallBackend {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            call: Mutex::new(0),
+        });
+        let mut agent = Agent::new(
+            AgentConfig::default(),
+            backend.clone(),
+            ToolRegistry::with_default_agent_tools(),
+            ToolContext::new(std::env::temp_dir()),
+        )
+        .with_approval_handler(RejectAllHandler)
+        .with_approval_mode_slot(Arc::new(Mutex::new(ApprovalMode::ApproveAll)));
+
+        agent.run_turn("do it").await.unwrap();
+
+        let requests = backend.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "one tool-call round, then the final answer (a spawn would add requests)"
+        );
+        assert!(
+            requests[1].iter().any(|m| {
+                m.role == hyperinfer_core::MessageRole::Tool && m.content.contains("denied")
+            }),
+            "the denial must be fed back as the tool result"
+        );
     }
 
     #[test]
