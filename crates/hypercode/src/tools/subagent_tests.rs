@@ -963,6 +963,9 @@ async fn test_worktree_worker_single_permit_no_deadlock() {
     .await
     .expect("must not deadlock while holding the only permit");
     assert!(!out.is_error, "{}", out.content);
+}
+
+#[tokio::test]
 async fn test_usage_ledger_survives_runtime_turns() {
     // A detached worktree task can record usage AFTER its turn's final drain.
     // The ledger lives on the Agent, so the next turn still sees it.
