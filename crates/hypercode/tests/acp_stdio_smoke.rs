@@ -15,11 +15,17 @@ fn acp_stdio_smoke() {
         .spawn()
         .expect("spawn hypercode --acp");
 
-    // Watchdog: never let a regression hang the suite.
+    // Watchdog: never let a regression hang the suite. It records whether it
+    // actually had to kill, so a hang fails loudly instead of being skipped.
+    let killed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let killed_wd = killed.clone();
     let pid = child.id();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(30));
-        let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        let status = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        if status.map(|s| s.success()).unwrap_or(false) {
+            killed_wd.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     });
 
     let mut stdin = child.stdin.take().unwrap();
@@ -33,10 +39,14 @@ fn acp_stdio_smoke() {
     let mut reader = BufReader::new(stdout);
     let mut first = String::new();
     if reader.read_line(&mut first).unwrap() == 0 {
+        let status = child.wait().unwrap();
+        assert!(
+            !killed.load(std::sync::atomic::Ordering::SeqCst),
+            "hypercode --acp hung before its first response (killed by the watchdog)"
+        );
         // The binary exited before serving (e.g. no provider configured on
         // this machine): skip rather than fail a clean checkout.
-        eprintln!("skipping acp_stdio_smoke: hypercode --acp exited before serving");
-        let _ = child.wait();
+        eprintln!("skipping acp_stdio_smoke: hypercode --acp exited before serving ({status})");
         return;
     }
 
@@ -56,10 +66,11 @@ fn acp_stdio_smoke() {
     let status = child.wait().unwrap();
     assert!(status.success(), "clean exit expected after stdin close");
 
-    // EVERY stdout line is valid JSON-RPC (a banner anywhere would fail).
+    // EVERY stdout line is a JSON-RPC message (a banner anywhere would fail).
     for line in &all {
-        serde_json::from_str::<serde_json::Value>(line)
+        let v: serde_json::Value = serde_json::from_str(line)
             .unwrap_or_else(|e| panic!("non JSON-RPC line on stdout ({e}): {line:?}"));
+        assert_eq!(v["jsonrpc"], "2.0", "every line is JSON-RPC: {line:?}");
     }
 
     let reply: serde_json::Value = serde_json::from_str(&all[0]).unwrap();

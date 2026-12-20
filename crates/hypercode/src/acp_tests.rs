@@ -29,6 +29,7 @@ impl AcpInbound for ChannelInbound {
 struct MockBackend {
     delay_ms: u64,
     calls: AtomicUsize,
+    requests: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
 }
 
 #[async_trait]
@@ -44,9 +45,10 @@ impl ChatBackend for MockBackend {
     async fn chat_stream(
         &self,
         _key: &str,
-        _request: ChatRequest,
+        request: ChatRequest,
     ) -> Result<ChatStream, HyperInferError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.requests.lock().unwrap().push(request.messages.clone());
         if self.delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
         }
@@ -68,6 +70,7 @@ struct Harness {
     out_rx: tokio::sync::mpsc::Receiver<String>,
     store: Arc<SessionStore>,
     workspace: tempfile::TempDir,
+    backend: Arc<MockBackend>,
 }
 
 async fn start(delay_ms: u64) -> Harness {
@@ -76,6 +79,7 @@ async fn start(delay_ms: u64) -> Harness {
     let backend = Arc::new(MockBackend {
         delay_ms,
         calls: AtomicUsize::new(0),
+        requests: std::sync::Mutex::new(Vec::new()),
     });
     let store = Arc::new(SessionStore::in_memory().unwrap());
 
@@ -115,6 +119,7 @@ async fn start(delay_ms: u64) -> Harness {
         out_rx,
         store,
         workspace,
+        backend,
     }
 }
 
@@ -643,4 +648,211 @@ async fn test_max_steps_maps_to_max_turn_requests() {
         .unwrap();
     let reply: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(reply["result"]["stopReason"], "max_turn_requests");
+}
+
+#[tokio::test]
+async fn test_load_then_prompt_carries_history() {
+    let mut h = start(0).await;
+    h.store.upsert_session(&persisted("s-9")).unwrap();
+    h.store
+        .append_step(&step(
+            "s-9",
+            0,
+            vec![
+                ChatMessage::user("remember 42"),
+                ChatMessage::assistant("ok"),
+            ],
+        ))
+        .unwrap();
+
+    h.send(request(
+        serde_json::json!(30),
+        "session/load",
+        serde_json::json!({"sessionId": "s-9", "cwd": h.root().to_string_lossy(), "mcpServers": []}),
+    ))
+    .await;
+    // Drain the replay notifications, then the response.
+    loop {
+        let msg = h.reply().await;
+        if msg.get("result").is_some() {
+            break;
+        }
+    }
+
+    h.send(request(
+        serde_json::json!(31),
+        "session/prompt",
+        serde_json::json!({"sessionId": "s-9", "prompt": [{"type": "text", "text": "what number?"}]}),
+    ))
+    .await;
+    let reply = h.reply().await;
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+
+    // The child prompt must have carried the resumed history.
+    let requests = h.backend.requests.lock().unwrap();
+    assert!(
+        requests[0]
+            .iter()
+            .any(|m| m.content.contains("remember 42")),
+        "resumed history must reach the model: {:?}",
+        requests[0].iter().map(|m| &m.content).collect::<Vec<_>>()
+    );
+}
+
+/// Panics on the first call, answers on the second.
+struct PanicOnceBackend {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl ChatBackend for PanicOnceBackend {
+    async fn chat(
+        &self,
+        _key: &str,
+        _request: ChatRequest,
+    ) -> Result<ChatResponse, HyperInferError> {
+        Err(HyperInferError::Config(std::io::Error::other("unused")))
+    }
+
+    async fn chat_stream(
+        &self,
+        _key: &str,
+        _request: ChatRequest,
+    ) -> Result<ChatStream, HyperInferError> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            panic!("boom in the detached turn");
+        }
+        let chunk = ChatChunk {
+            id: "c".to_string(),
+            model: "mock".to_string(),
+            delta: "recovered".to_string(),
+            tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            usage: None,
+        };
+        Ok(Box::pin(futures::stream::iter(vec![Ok(chunk)])))
+    }
+}
+
+#[tokio::test]
+async fn test_busy_released_after_panicking_turn() {
+    let workspace = tempfile::TempDir::new().unwrap();
+    let root = workspace.path().to_path_buf();
+    let backend: Arc<dyn ChatBackend> = Arc::new(PanicOnceBackend {
+        calls: AtomicUsize::new(0),
+    });
+    let factory: AgentFactory = Arc::new(move |_cwd: PathBuf| {
+        let config = AgentConfig {
+            model: "mock".to_string(),
+            api_key_id: "k".to_string(),
+            max_steps: 5,
+            approval_mode: ApprovalMode::AutoApprove,
+            ..Default::default()
+        };
+        Agent::new(
+            config,
+            backend.clone(),
+            ToolRegistry::with_read_only_tools(),
+            ToolContext::new(root.clone()),
+        )
+    });
+    let dispatcher = Arc::new(AcpDispatcher::new(
+        factory,
+        None,
+        workspace.path().to_path_buf(),
+    ));
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut inbound = ChannelInbound { rx: in_rx };
+        dispatcher
+            .serve(&mut inbound, AcpOutbound::new(out_tx))
+            .await;
+    });
+
+    in_tx
+        .send(
+            request(
+                serde_json::json!(40),
+                "session/new",
+                serde_json::json!({"cwd": workspace.path().to_string_lossy(), "mcpServers": []}),
+            )
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let raw = tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let created: Value = serde_json::from_str(&raw).unwrap();
+    let id = created["result"]["sessionId"].as_str().unwrap().to_string();
+
+    // First prompt panics inside the detached turn (no response).
+    in_tx
+        .send(
+            request(
+                serde_json::json!(41),
+                "session/prompt",
+                serde_json::json!({"sessionId": id, "prompt": [{"type": "text", "text": "boom"}]}),
+            )
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // The guard must have released the session: this prompt is accepted.
+    in_tx
+        .send(
+            request(
+                serde_json::json!(42),
+                "session/prompt",
+                serde_json::json!({"sessionId": id, "prompt": [{"type": "text", "text": "again"}]}),
+            )
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let raw = tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let reply: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        reply["result"]["stopReason"], "end_turn",
+        "a panicked turn must not leave the session busy: {reply}"
+    );
+}
+
+#[tokio::test]
+async fn test_cancel_racing_completion_is_exactly_one_response() {
+    // Cancel arrives just as the turn is finishing: exactly one response.
+    let mut h = start(10).await;
+    let id = h.new_session().await;
+    h.send(request(
+        serde_json::json!(50),
+        "session/prompt",
+        serde_json::json!({"sessionId": id, "prompt": [{"type": "text", "text": "quick"}]}),
+    ))
+    .await;
+    h.send(notification(
+        "session/cancel",
+        serde_json::json!({"sessionId": id}),
+    ))
+    .await;
+
+    let reply = h.reply().await;
+    let stop = &reply["result"]["stopReason"];
+    assert!(
+        stop == "end_turn" || stop == "cancelled",
+        "exactly one of the two outcomes: {reply}"
+    );
+    // No second response may ever follow.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), h.out_rx.recv())
+            .await
+            .is_err(),
+        "a turn must answer exactly once"
+    );
 }

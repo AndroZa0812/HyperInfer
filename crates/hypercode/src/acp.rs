@@ -262,7 +262,10 @@ impl AcpDispatcher {
             "initialize" => Some(self.handle_initialize(id, params)),
             "session/new" => Some(self.handle_session_new(id, params)),
             "session/load" => self.handle_session_load(id, params, outbound).await,
-            "session/prompt" => self.handle_session_prompt(id, params, outbound).await,
+            "session/prompt" => {
+                self.handle_session_prompt(id, params, outbound, is_request)
+                    .await
+            }
             // session/cancel is a NOTIFICATION: no response is written.
             "session/cancel" => {
                 self.handle_session_cancel(params);
@@ -411,35 +414,6 @@ impl AcpDispatcher {
             }
         }
 
-        // Replay BEFORE the response: only user text and non-empty assistant
-        // text; system prompts and raw tool payloads are never echoed.
-        let steps = match store.list_steps(&session_id) {
-            Ok(steps) => steps,
-            Err(e) => {
-                return Some(error_response(
-                    id,
-                    errors::INTERNAL_ERROR,
-                    &format!("failed to read session history: {e}"),
-                    None,
-                ))
-            }
-        };
-        {
-            for step in steps {
-                for msg in step.messages {
-                    let kind = match msg.role {
-                        MessageRole::User => "user_message_chunk",
-                        MessageRole::Assistant if !msg.content.is_empty() => "agent_message_chunk",
-                        _ => continue,
-                    };
-                    let note = chunk_notification(&session_id, kind, &msg.content);
-                    if outbound.send(note.to_string()).await.is_err() {
-                        return None; // the client went away
-                    }
-                }
-            }
-        }
-
         // Replaying to the CLIENT is not enough: the agent itself must carry
         // the restored conversation or the next prompt starts from nothing.
         let mut agent = (self.factory)(cwd);
@@ -455,24 +429,59 @@ impl AcpDispatcher {
 
         // Re-check under the same lock as the insert: a prompt claimed during
         // the replay must not be orphaned by a replacement handle.
-        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(existing) = sessions.get(&session_id) {
-            if existing.turn.is_busy() {
+        {
+            // Scoped so the map guard is lexically gone before the replay awaits.
+            let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = sessions.get(&session_id) {
+                if existing.turn.is_busy() {
+                    return Some(error_response(
+                        id,
+                        errors::SERVER_ERROR_BUSY,
+                        "session already has a running turn",
+                        None,
+                    ));
+                }
+            }
+            sessions.insert(
+                session_id.clone(),
+                Arc::new(AcpSession {
+                    agent: tokio::sync::Mutex::new(agent),
+                    turn: TurnHandle::new(),
+                }),
+            );
+        }
+        // Replay BEFORE the response, from the LATEST step snapshot only:
+        // step records store the cumulative history, so replaying every step
+        // would stream the whole conversation once per step. Only user text
+        // and non-empty assistant text; system prompts and tool payloads are
+        // never echoed.
+        match store.list_steps(&session_id) {
+            Ok(steps) => {
+                if let Some(step) = steps.last() {
+                    for msg in &step.messages {
+                        let kind = match msg.role {
+                            MessageRole::User => "user_message_chunk",
+                            MessageRole::Assistant if !msg.content.is_empty() => {
+                                "agent_message_chunk"
+                            }
+                            _ => continue,
+                        };
+                        let note = chunk_notification(&session_id, kind, &msg.content);
+                        if outbound.send(note.to_string()).await.is_err() {
+                            return None; // the client went away
+                        }
+                    }
+                }
+            }
+            Err(e) => {
                 return Some(error_response(
                     id,
-                    errors::SERVER_ERROR_BUSY,
-                    "session already has a running turn",
+                    errors::INTERNAL_ERROR,
+                    &format!("failed to read session history: {e}"),
                     None,
-                ));
+                ))
             }
         }
-        sessions.insert(
-            session_id,
-            Arc::new(AcpSession {
-                agent: tokio::sync::Mutex::new(agent),
-                turn: TurnHandle::new(),
-            }),
-        );
         Some(response(id, json!({})))
     }
 
@@ -496,6 +505,7 @@ impl AcpDispatcher {
         id: Value,
         params: Value,
         outbound: &AcpOutbound,
+        is_request: bool,
     ) -> Option<Value> {
         let session_id = match params.get("sessionId").and_then(|v| v.as_str()) {
             Some(s) => s.to_string(),
@@ -595,7 +605,9 @@ impl AcpDispatcher {
                     Some(json!({"kind": "model_error", "message": e.to_string()})),
                 ),
             };
-            let _ = outbound.send(reply.to_string()).await;
+            if is_request {
+                let _ = outbound.send(reply.to_string()).await;
+            }
         });
         None
     }
@@ -727,23 +739,47 @@ impl<R: tokio::io::AsyncRead + Unpin + Send> AcpInbound for StdioInbound<R> {
         // instead of ending the connection, and the cap bounds memory.
         const MAX_LINE: usize = 16 * 1024 * 1024;
         loop {
-            let mut buf = Vec::new();
-            match self.reader.read_until(b'\n', &mut buf).await {
-                Ok(0) => return None, // EOF
-                Ok(_) => {
-                    if buf.len() > MAX_LINE {
-                        buf.truncate(MAX_LINE);
+            // fill_buf/consume so an oversized frame never allocates past the
+            // cap: we stop copying at MAX_LINE and discard the remainder.
+            let mut buf: Vec<u8> = Vec::new();
+            let mut overflow = false;
+            loop {
+                let available = match self.reader.fill_buf().await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("ACP stdio read error: {}", e);
+                        return None;
                     }
-                    let line = String::from_utf8_lossy(&buf);
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        return Some(trimmed.to_string());
+                };
+                if available.is_empty() {
+                    if buf.is_empty() {
+                        return None; // EOF
                     }
+                    break;
                 }
-                Err(e) => {
-                    eprintln!("ACP stdio read error: {}", e);
-                    return None;
+                let newline = available.iter().position(|&b| b == b'\n');
+                let take = newline.map(|pos| pos + 1).unwrap_or(available.len());
+                if buf.len() < MAX_LINE {
+                    let room = MAX_LINE - buf.len();
+                    buf.extend_from_slice(&available[..take.min(room)]);
+                    if take > room {
+                        overflow = true;
+                    }
+                } else {
+                    overflow = true;
                 }
+                self.reader.consume(take);
+                if newline.is_some() {
+                    break;
+                }
+            }
+            if overflow {
+                eprintln!("ACP stdio: oversized frame truncated at {MAX_LINE} bytes");
+            }
+            let line = String::from_utf8_lossy(&buf);
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
     }
