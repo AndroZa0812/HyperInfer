@@ -787,10 +787,13 @@ impl<R: tokio::io::AsyncRead + Unpin + Send> AcpInbound for StdioInbound<R> {
 }
 
 /// Spawn a task that drains an mpsc channel and writes JSON-RPC frames to stdout.
-/// Returns the outbound sender. This is the ONLY thing that may write to stdout under --acp.
-pub fn spawn_stdio_writer() -> AcpOutbound {
+/// Returns the outbound sender and the writer's join handle: on shutdown the
+/// caller drops every sender and awaits the handle so a queued final reply can
+/// never race process exit before its flush. This is the ONLY thing that may
+/// write to stdout under --acp.
+pub fn spawn_stdio_writer() -> (AcpOutbound, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let stdout = tokio::io::stdout();
         let mut writer = BufWriter::new(stdout);
         while let Some(frame) = rx.recv().await {
@@ -805,5 +808,5 @@ pub fn spawn_stdio_writer() -> AcpOutbound {
             }
         }
     });
-    AcpOutbound::new(tx)
+    (AcpOutbound::new(tx), handle)
 }

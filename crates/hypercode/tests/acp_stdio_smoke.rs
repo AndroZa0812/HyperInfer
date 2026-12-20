@@ -22,7 +22,15 @@ fn acp_stdio_smoke() {
     let pid = child.id();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(30));
+        #[cfg(unix)]
         let status = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        #[cfg(windows)]
+        let status = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .status();
+        #[cfg(not(any(unix, windows)))]
+        let status: Result<std::process::ExitStatus, std::io::Error> =
+            Err(std::io::Error::other("no watchdog kill on this platform"));
         if status.map(|s| s.success()).unwrap_or(false) {
             killed_wd.store(true, std::sync::atomic::Ordering::SeqCst);
         }

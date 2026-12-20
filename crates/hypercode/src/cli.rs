@@ -2222,6 +2222,8 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         let agent_config = agent_config.clone();
         let client = client.clone();
         let acp_tool_ctx = tool_ctx.clone();
+        let acp_root = ws_context.workspace_root.clone();
+        let factory_root = acp_root.clone();
         let factory = Arc::new(move |cwd: PathBuf| {
             // Keep the CLI's configured context (sandbox runner, LSP, output
             // filters) and only re-root it at the (confined) session cwd.
@@ -2230,6 +2232,10 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             child_ctx.sandbox_policy =
                 crate::sandbox::SandboxPolicy::restricted_for_workspace(&cwd);
             child_ctx.protected_paths = vec![cwd.join(".git"), cwd.join(".hypercode")];
+            if cwd != factory_root {
+                // A worktree session must not drive the main workspace's LSP.
+                child_ctx.lsp = None;
+            }
             let ws = WorkspaceContext::discover(&cwd);
             Agent::new(
                 agent_config.clone(),
@@ -2242,8 +2248,11 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         let store = SessionStore::open_default().ok().map(Arc::new);
         let dispatcher = AcpDispatcher::new(factory, store, ws_context.workspace_root.clone());
         let mut inbound = StdioInbound::new();
-        let outbound = spawn_stdio_writer();
+        let (outbound, writer) = spawn_stdio_writer();
         dispatcher.serve(&mut inbound, outbound).await;
+        // Every sender is gone once the turns cancelled at close finish, so the
+        // writer drains and flushes before we exit.
+        let _ = writer.await;
         return Ok(());
     }
 
