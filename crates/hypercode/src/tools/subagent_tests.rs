@@ -964,3 +964,36 @@ async fn test_worktree_worker_single_permit_no_deadlock() {
     .expect("must not deadlock while holding the only permit");
     assert!(!out.is_error, "{}", out.content);
 }
+
+#[tokio::test]
+async fn test_usage_ledger_survives_runtime_turns() {
+    // A detached worktree task can record usage AFTER its turn's final drain.
+    // The ledger lives on the Agent, so the next turn still sees it.
+    let ledger: Arc<std::sync::Mutex<Vec<(String, hyperinfer_core::Usage)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let backend: Arc<dyn ChatBackend> = Arc::new(StubBackend);
+    let mut first = SubagentRuntime::test_runtime(backend, SubagentConfig::default(), 0);
+    first.usage = ledger.clone();
+    first.record_usage(
+        "late-model",
+        hyperinfer_core::Usage {
+            input_tokens: 5,
+            output_tokens: 1,
+            ..Default::default()
+        },
+    );
+    drop(first); // the turn ends and its runtime dies
+
+    let mut next =
+        SubagentRuntime::test_runtime(Arc::new(StubBackend), SubagentConfig::default(), 0);
+    next.usage = ledger.clone();
+    let drained = next.drain_usage();
+    assert_eq!(
+        drained.len(),
+        1,
+        "late usage must survive into the next turn"
+    );
+    assert_eq!(drained[0].0, "late-model");
+    assert_eq!(drained[0].1.input_tokens, 5);
+}
