@@ -427,8 +427,9 @@ impl AcpDispatcher {
             ));
         }
 
-        // Re-check under the same lock as the insert: a prompt claimed during
-        // the replay must not be orphaned by a replacement handle.
+        // Re-check under the same lock as the insert: a prompt claimed between
+        // the advisory check above and here must not be orphaned by a
+        // replacement handle.
         {
             // Scoped so the map guard is lexically gone before the replay awaits.
             let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
