@@ -279,6 +279,13 @@ impl WorktreeManager {
 
     /// Stage all changes and commit with `--no-verify` only when the worktree is dirty.
     /// Returns `Ok(true)` if a commit was made, `Ok(false)` if the worktree was clean.
+    /// Whether the worktree's branch is ahead of the base commit (e.g. the
+    /// worker committed through bash rather than the settle path).
+    pub fn has_commits_ahead(&self) -> Result<bool, WorktreeError> {
+        let head = git_output(&self.info.worktree_path, &["rev-parse", "HEAD"])?;
+        Ok(head.trim() != self.info.base_commit.trim())
+    }
+
     pub fn commit_if_dirty(&self, message: &str) -> Result<bool, WorktreeError> {
         let porcelain = git_output_optional(&self.info.worktree_path, &["status", "--porcelain"])?;
         if porcelain.as_ref().map(|p| p.is_empty()).unwrap_or(true) {

@@ -903,3 +903,35 @@ async fn test_dropped_worker_future_still_cleans_up() {
     let wts = git_lines(&repo, &["worktree", "list"]);
     assert_eq!(wts.lines().count(), 1, "no orphan worktree: {wts}");
 }
+
+#[tokio::test]
+async fn test_self_committed_worker_keeps_branch() {
+    // A worker may commit through bash: the tree ends clean, so commit_if_dirty
+    // reports false, but the branch is ahead of base and must be kept.
+    let dir = init_git_repo("");
+    let repo = repo_path(&dir, "");
+    let backend = Arc::new(ScriptedBackend::new(
+        vec![
+            ScriptedBackend::tool_call(
+                "write_file",
+                &serde_json::json!({"path": "self.txt", "content": "s"}).to_string(),
+            ),
+            ScriptedBackend::tool_call(
+                "bash",
+                &serde_json::json!({"command": "env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE git add -A && env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE git -c user.name=t -c user.email=t@e.x commit --no-verify -m self-commit"}).to_string(),
+            ),
+            ScriptedBackend::text("committed myself"),
+        ],
+        0,
+    ));
+    let ctx = ToolContext::new(&repo)
+        .with_subagent_runtime(Arc::new(runtime_with(backend, SubagentConfig::default())));
+    let out = InvokeSubagentTool.execute(worker_args(), &ctx).await;
+
+    assert!(!out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("[worktree: branch="),
+        "self-committed work must keep the branch: {}",
+        out.content
+    );
+}

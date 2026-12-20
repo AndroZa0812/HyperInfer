@@ -237,6 +237,29 @@ impl ApprovalHandler for SharedApprovalHandler {
     }
 }
 
+/// Emit the completing half of a started subagent when setup fails, so the
+/// UI never shows a dangling "started" state.
+fn subagent_setup_failed(
+    runtime: &SubagentRuntime,
+    id: &str,
+    role: &str,
+    profile: SubagentProfile,
+    model: &str,
+    message: String,
+) -> ToolOutput {
+    runtime.event_sink.on_event(&AgentEvent::SubagentCompleted {
+        id: id.to_string(),
+        role: role.to_string(),
+        profile,
+        model: model.to_string(),
+        steps_taken: 0,
+        usage: Usage::default(),
+        is_error: true,
+        worktree_branch: None,
+    });
+    ToolOutput::error(message)
+}
+
 /// The full worktree-worker flow, run inside a detached task: dropping the
 /// tool future (parent Ctrl+C) must never orphan the worktree, so the
 /// create -> run -> settle sequence owns its own lifetime.
@@ -263,15 +286,35 @@ async fn run_worktree_worker(
     let manager = match create {
         Ok(Ok(m)) => m,
         Ok(Err(crate::worktree::WorktreeError::NotAGitRepo(_))) => {
-            return ToolOutput::error(
-                "worktree isolation requires a git repository; use isolation: \"inherit\" instead",
+            return subagent_setup_failed(
+                &runtime,
+                &subagent_id,
+                &role,
+                profile,
+                &model,
+                "worktree isolation requires a git repository; use isolation: \"inherit\" instead"
+                    .to_string(),
             );
         }
         Ok(Err(e)) => {
-            return ToolOutput::error(format!("worktree creation failed: {e}"));
+            return subagent_setup_failed(
+                &runtime,
+                &subagent_id,
+                &role,
+                profile,
+                &model,
+                format!("worktree creation failed: {e}"),
+            );
         }
         Err(e) => {
-            return ToolOutput::error(format!("worktree task failed: {e}"));
+            return subagent_setup_failed(
+                &runtime,
+                &subagent_id,
+                &role,
+                profile,
+                &model,
+                format!("worktree task failed: {e}"),
+            );
         }
     };
     let wt_path = manager.worktree_path().to_path_buf();
@@ -332,9 +375,17 @@ async fn run_worktree_worker(
             }
             let committed = manager
                 .commit_if_dirty(&format!("hypercode subagent: {commit_role}"))
-                .unwrap_or(false);
-            if committed {
-                let diff = manager.diff_summary().unwrap_or_default();
+                .is_ok_and(|c| c);
+            // A worker may have committed through bash: the tree is clean but
+            // the branch is ahead of base. diff_summary() diffs against the base
+            // commit, so it sees those commits; on error, keep the worktree
+            // rather than risk deleting work.
+            let diff = manager
+                .diff_summary()
+                .unwrap_or_else(|_| "diff unavailable".to_string());
+            // Fail-safe: if we cannot tell, keep the worktree.
+            let has_commits_ahead = manager.has_commits_ahead().unwrap_or(true);
+            if committed || has_commits_ahead {
                 let branch = manager.info().branch.clone();
                 (Some((branch, diff)), false)
             } else {
