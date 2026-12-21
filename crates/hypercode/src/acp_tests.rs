@@ -445,7 +445,7 @@ async fn test_followup_prompt_after_cancel_works() {
         serde_json::json!({"sessionId": id}),
     ))
     .await;
-    let cancelled = h.reply().await;
+    let cancelled = h.next_response().await;
     assert_eq!(cancelled["result"]["stopReason"], "cancelled");
 
     h.send(request(
@@ -927,12 +927,9 @@ impl ChatBackend for DeltaBackend {
 }
 
 /// Mock backend that emits a tool call.
-#[allow(dead_code)]
 struct ToolCallBackend {
     tool_name: String,
     tool_args: String,
-    tool_output: String,
-    tool_error: bool,
 }
 
 #[async_trait]
@@ -1073,8 +1070,6 @@ async fn test_tool_events_streamed() {
     let backend = Arc::new(ToolCallBackend {
         tool_name: "read_file".to_string(),
         tool_args: "{\"path\":\"Cargo.toml\"}".to_string(),
-        tool_output: "file content".to_string(),
-        tool_error: false,
     });
     let h = start_with_backend(move |_cwd| {
         let config = AgentConfig {
@@ -1131,17 +1126,12 @@ async fn test_tool_events_streamed() {
 
 #[tokio::test]
 async fn test_tool_output_truncated_utf8() {
-    // Create a tool output > 4096 bytes of multi-byte UTF-8 text.
-    let mut big_output = String::new();
-    for _ in 0..2000 {
-        big_output.push('🚀'); // 4 bytes each = 8000 bytes
-    }
+    // 3-byte chars: 4096 is NOT a char boundary, so a naive byte cut would
+    // panic or split a character - the truncation must walk back.
 
     let backend = Arc::new(ToolCallBackend {
         tool_name: "read_file".to_string(),
         tool_args: "{\"path\":\"big.txt\"}".to_string(),
-        tool_output: big_output,
-        tool_error: false,
     });
     let h = start_with_backend(move |_cwd| {
         let config = AgentConfig {
@@ -1160,7 +1150,7 @@ async fn test_tool_output_truncated_utf8() {
     });
 
     let mut h = h;
-    std::fs::write(h.root().join("big.txt"), "🚀".repeat(2000)).unwrap();
+    std::fs::write(h.root().join("big.txt"), "€".repeat(2000)).unwrap();
     let id = h.new_session().await;
     h.send(request(
         serde_json::json!(102),
@@ -1341,8 +1331,6 @@ fn permission_setup(
         tool_name: "write_file".to_string(),
         tool_args: serde_json::json!({"path": target.to_string_lossy(), "content": "hi"})
             .to_string(),
-        tool_output: String::new(),
-        tool_error: false,
     });
     let factory_root = root.clone();
     let factory: AgentFactory = Arc::new(move |_cwd| {
@@ -1462,7 +1450,9 @@ async fn test_permission_timeout_denies() {
 
 #[tokio::test]
 async fn test_permission_wrong_id_ignored() {
-    let (_d, tx, mut rx, ws) = permission_setup(50);
+    // Long timeout: the wrong-id reply is guaranteed to be processed while the
+    // request is still pending (with 50ms the timeout could win the race).
+    let (_d, tx, mut rx, ws) = permission_setup(1_000);
     let session = create_session(&tx, &mut rx, ws.path()).await;
     tx.send(prompt(5, &session)).await.unwrap();
 
@@ -1513,4 +1503,8 @@ async fn test_permission_disconnect_denies() {
         .expect("the turn must settle on disconnect");
     let stop = &resp["result"]["stopReason"];
     assert!(stop == "cancelled" || stop == "end_turn", "{resp}");
+    assert!(
+        !ws.path().join("written.txt").exists(),
+        "a disconnect must never allow the pending write"
+    );
 }

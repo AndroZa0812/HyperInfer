@@ -2250,8 +2250,10 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         let mut inbound = StdioInbound::new();
         let (outbound, writer) = spawn_stdio_writer();
         dispatcher.serve(&mut inbound, outbound).await;
-        // Every sender is gone once the turns cancelled at close finish, so the
-        // writer drains and flushes before we exit.
+        // Sessions hold sink/handler clones of the outbound sender: the
+        // dispatcher must be dropped or the writer never sees the channel
+        // close and this await would hang.
+        drop(dispatcher);
         let _ = writer.await;
         return Ok(());
     }

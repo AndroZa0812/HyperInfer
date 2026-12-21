@@ -3,8 +3,8 @@
 //! `AcpDispatcher` speaks ACP v1 JSON-RPC over a transport pair
 //! (`AcpInbound` / `AcpOutbound`): stdio for editors, WebSocket for the
 //! HyperCode UI (HYP-131). This module owns the protocol envelope, the
-//! session lifecycle, and the turn dispatch. Streaming `session/update`
-//! mapping and permission requests land in HYP-130.
+//! session lifecycle, and the turn dispatch, streamed `session/update`
+//! mapping, and permission requests (HYP-129/130).
 //!
 //! Design: docs/superpowers/specs/2026-12-20-acp-server-mode-design.md
 
@@ -88,6 +88,10 @@ impl AcpOutbound {
 pub struct AcpEventSink {
     outbound: AcpOutbound,
     session_id: String,
+    /// Tool-call ids already announced: a denied call emits ToolExecuted
+    /// without ToolStarted, and ACP tool_call_update may only update an
+    /// existing tool call.
+    started: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl AcpEventSink {
@@ -95,6 +99,7 @@ impl AcpEventSink {
         Self {
             outbound,
             session_id,
+            started: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 }
@@ -107,6 +112,9 @@ impl crate::agent::EventSink for AcpEventSink {
                 let _ = self.outbound.try_send(msg.to_string());
             }
             crate::agent::AgentEvent::ToolStarted { tool_call, target } => {
+                if let Ok(mut started) = self.started.lock() {
+                    started.insert(tool_call.id.clone());
+                }
                 let title = if target.is_empty() {
                     tool_call.name.clone()
                 } else {
@@ -127,6 +135,33 @@ impl crate::agent::EventSink for AcpEventSink {
                 let _ = self.outbound.try_send(msg.to_string());
             }
             crate::agent::AgentEvent::ToolExecuted { tool_call, output } => {
+                let announced = self
+                    .started
+                    .lock()
+                    .map(|mut started| started.remove(&tool_call.id))
+                    .unwrap_or(true);
+                if !announced {
+                    // Never emit an update for a tool call the client has not
+                    // seen: announce the (denied) call first.
+                    let status = if output.is_error {
+                        "failed"
+                    } else {
+                        "completed"
+                    };
+                    let announce = notification(
+                        "session/update",
+                        json!({
+                            "sessionId": self.session_id,
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": tool_call.id,
+                                "title": tool_call.name,
+                                "status": status
+                            }
+                        }),
+                    );
+                    let _ = self.outbound.try_send(announce.to_string());
+                }
                 let status = if output.is_error {
                     "failed"
                 } else {
@@ -358,8 +393,13 @@ impl crate::agent::ApprovalHandler for AcpApprovalHandler {
             "session/request_permission",
             params,
         );
-        if self.outbound.send(msg.to_string()).await.is_err() {
-            // Connection closed; deny immediately.
+        // Bound the send too: a connected-but-not-reading client must not
+        // block the approval forever (the wait below has its own timeout).
+        if !matches!(
+            tokio::time::timeout(self.timeout, self.outbound.send(msg.to_string())).await,
+            Ok(Ok(()))
+        ) {
+            // Connection closed or stuck; deny immediately.
             return false;
         }
 
@@ -484,7 +524,8 @@ impl AcpDispatcher {
                         if let Some(id) = id_val.as_i64() {
                             let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
                             if let Some(tx) = map.remove(&id) {
-                                // Deliver the result to the waiting approval handler.
+                                // Deliver the result; an error reply resolves as
+                                // Null, which the handler treats as deny.
                                 let result = msg.get("result").cloned().unwrap_or(Value::Null);
                                 let _ = tx.send(result);
                             }
