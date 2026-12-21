@@ -7,8 +7,11 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn acp_stdio_smoke() {
+    // Keep the child's session store out of the developer's real data dir.
+    let data_home = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_hypercode"))
         .arg("--acp")
+        .env("XDG_DATA_HOME", data_home.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -57,6 +60,20 @@ fn acp_stdio_smoke() {
         eprintln!("skipping acp_stdio_smoke: hypercode --acp exited before serving ({status})");
         return;
     }
+
+    // Create a session: its sink/handler hold outbound senders, so this is
+    // exactly the state in which shutdown used to hang.
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let new_session = serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "session/new",
+        "params": {"cwd": cwd.to_string_lossy(), "mcpServers": []}
+    });
+    writeln!(stdin, "{new_session}").unwrap();
+    stdin.flush().unwrap();
+    let mut session_reply = String::new();
+    reader.read_line(&mut session_reply).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&session_reply).unwrap();
+    assert!(v["result"]["sessionId"].is_string(), "session created: {v}");
 
     // Close stdin: the serve loop ends and the process must exit cleanly.
     drop(stdin);

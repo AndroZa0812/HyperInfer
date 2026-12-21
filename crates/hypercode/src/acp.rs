@@ -3,20 +3,21 @@
 //! `AcpDispatcher` speaks ACP v1 JSON-RPC over a transport pair
 //! (`AcpInbound` / `AcpOutbound`): stdio for editors, WebSocket for the
 //! HyperCode UI (HYP-131). This module owns the protocol envelope, the
-//! session lifecycle, and the turn dispatch. Streaming `session/update`
-//! mapping and permission requests land in HYP-130.
+//! session lifecycle, and the turn dispatch, streamed `session/update`
+//! mapping, and permission requests (HYP-129/130).
 //!
 //! Design: docs/superpowers/specs/2026-12-20-acp-server-mode-design.md
 
 use crate::agent::Agent;
 use crate::session::SessionStore;
 use async_trait::async_trait;
-use hyperinfer_core::MessageRole;
+use hyperinfer_core::{MessageRole, ToolCall};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -68,6 +69,154 @@ impl AcpOutbound {
             .await
             .map_err(|e| format!("outbound closed: {e}"))
     }
+
+    /// Non-blocking send for the event-sink path: a slow client must never
+    /// stall the agent loop. If the channel is full or closed, the chunk is
+    /// dropped (the client simply misses it).
+    pub fn try_send(&self, msg: String) -> Result<(), String> {
+        self.tx.try_send(msg).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => {
+                "outbound channel full (chunk dropped)".to_string()
+            }
+            mpsc::error::TrySendError::Closed(_) => "outbound channel closed".to_string(),
+        })
+    }
+}
+
+/// Event sink that forwards agent events to the ACP client as `session/update`
+/// notifications. Uses `try_send` so a slow client never blocks the agent loop.
+pub struct AcpEventSink {
+    outbound: AcpOutbound,
+    session_id: String,
+    /// Tool-call ids already announced: a denied call emits ToolExecuted
+    /// without ToolStarted, and ACP tool_call_update may only update an
+    /// existing tool call.
+    started: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl AcpEventSink {
+    pub fn new(outbound: AcpOutbound, session_id: String) -> Self {
+        Self {
+            outbound,
+            session_id,
+            started: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+}
+
+impl crate::agent::EventSink for AcpEventSink {
+    fn on_event(&self, event: &crate::agent::AgentEvent) {
+        match event {
+            crate::agent::AgentEvent::AssistantDelta { text } => {
+                let msg = chunk_notification(&self.session_id, "agent_message_chunk", text);
+                let _ = self.outbound.try_send(msg.to_string());
+            }
+            crate::agent::AgentEvent::ToolStarted { tool_call, target } => {
+                let title = if target.is_empty() {
+                    tool_call.name.clone()
+                } else {
+                    format!("{} ({})", tool_call.name, target)
+                };
+                let msg = notification(
+                    "session/update",
+                    json!({
+                        "sessionId": self.session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tool_call.id,
+                            "title": title,
+                            "status": "in_progress"
+                        }
+                    }),
+                );
+                if self.outbound.try_send(msg.to_string()).is_ok() {
+                    // Only count it announced when the client actually got it.
+                    if let Ok(mut started) = self.started.lock() {
+                        started.insert(tool_call.id.clone());
+                    }
+                }
+            }
+            crate::agent::AgentEvent::ToolExecuted { tool_call, output } => {
+                let announced = self
+                    .started
+                    .lock()
+                    .map(|mut started| started.remove(&tool_call.id))
+                    .unwrap_or(true);
+                if !announced {
+                    // Never emit an update for a tool call the client has not
+                    // seen: announce the (denied) call first.
+                    let status = if output.is_error {
+                        "failed"
+                    } else {
+                        "completed"
+                    };
+                    let announce = notification(
+                        "session/update",
+                        json!({
+                            "sessionId": self.session_id,
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": tool_call.id,
+                                "title": tool_call.name,
+                                "status": status
+                            }
+                        }),
+                    );
+                    let _ = self.outbound.try_send(announce.to_string());
+                }
+                let status = if output.is_error {
+                    "failed"
+                } else {
+                    "completed"
+                };
+                // Truncate to 4096 bytes on a UTF-8 char boundary.
+                let content = truncate_utf8(&output.content, 4096);
+                let msg = notification(
+                    "session/update",
+                    json!({
+                        "sessionId": self.session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": tool_call.id,
+                            "status": status,
+                            "content": [
+                                {
+                                    "type": "content",
+                                    "content": {
+                                        "type": "text",
+                                        "text": content
+                                    }
+                                }
+                            ]
+                        }
+                    }),
+                );
+                let _ = self.outbound.try_send(msg.to_string());
+            }
+            crate::agent::AgentEvent::ContextCompacted { .. } => {
+                let msg = chunk_notification(
+                    &self.session_id,
+                    "agent_thought_chunk",
+                    "context compacted",
+                );
+                let _ = self.outbound.try_send(msg.to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Truncate `s` to at most `max_bytes` bytes, breaking on a UTF-8 char boundary.
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut byte_idx = max_bytes;
+    // Back up to the start of the current UTF-8 codepoint.
+    while byte_idx > 0 && (s.as_bytes()[byte_idx] & 0xC0) == 0x80 {
+        byte_idx -= 1;
+    }
+    s[..byte_idx].to_string()
 }
 
 /// Build a JSON-RPC request envelope.
@@ -170,6 +319,113 @@ pub struct AcpSession {
     pub turn: TurnHandle,
 }
 
+/// ACP permission request handler: sends `session/request_permission` to the
+/// client and waits for the reply. Uses `send` (not `try_send`) so a burst of
+/// streamed chunks never silently drops a permission prompt.
+pub struct AcpApprovalHandler {
+    outbound: AcpOutbound,
+    session_id: String,
+    pending: Arc<std::sync::Mutex<HashMap<i64, tokio::sync::oneshot::Sender<Value>>>>,
+    next_id: Arc<std::sync::atomic::AtomicI64>,
+    timeout: Duration,
+}
+
+impl AcpApprovalHandler {
+    pub fn new(
+        outbound: AcpOutbound,
+        session_id: String,
+        pending: Arc<std::sync::Mutex<HashMap<i64, tokio::sync::oneshot::Sender<Value>>>>,
+        next_id: Arc<std::sync::atomic::AtomicI64>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            outbound,
+            session_id,
+            pending,
+            next_id,
+            timeout,
+        }
+    }
+}
+
+#[async_trait]
+impl crate::agent::ApprovalHandler for AcpApprovalHandler {
+    async fn approve(&self, call: &ToolCall, reason: &str) -> bool {
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        // Drop guard removes the pending entry on EVERY exit path, including
+        // cancellation, timeout, and early return.
+        struct PendingGuard<'a> {
+            id: i64,
+            pending: &'a std::sync::Mutex<HashMap<i64, tokio::sync::oneshot::Sender<Value>>>,
+        }
+        impl<'a> Drop for PendingGuard<'a> {
+            fn drop(&mut self) {
+                let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+                map.remove(&self.id);
+            }
+        }
+        {
+            let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            map.insert(id, tx);
+        }
+        let _guard = PendingGuard {
+            id,
+            pending: &self.pending,
+        };
+
+        // Send the permission request. Use send (not try_send) so a burst of
+        // streamed chunks never silently drops a permission prompt.
+        let params = json!({
+            "sessionId": self.session_id,
+            "toolCall": {
+                "toolCallId": call.id,
+                "title": format!("{}: {}", call.name, reason)
+            },
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+            ]
+        });
+        let msg = request(
+            serde_json::Value::from(id),
+            "session/request_permission",
+            params,
+        );
+        // Bound the send too: a connected-but-not-reading client must not
+        // block the approval forever (the wait below has its own timeout).
+        if !matches!(
+            tokio::time::timeout(self.timeout, self.outbound.send(msg.to_string())).await,
+            Ok(Ok(()))
+        ) {
+            // Connection closed or stuck; deny immediately.
+            return false;
+        }
+
+        // Wait for the reply with timeout.
+        let result = tokio::time::timeout(self.timeout, rx).await;
+        match result {
+            Ok(Ok(reply)) => {
+                // Allow only when the reply is {"outcome":{"outcome":"selected","optionId":"allow"}}
+                let outcome = reply
+                    .get("outcome")
+                    .and_then(|o| o.get("outcome"))
+                    .and_then(|o| o.as_str());
+                let option_id = reply
+                    .get("outcome")
+                    .and_then(|o| o.get("optionId"))
+                    .and_then(|o| o.as_str());
+                outcome == Some("selected") && option_id == Some("allow")
+            }
+            Ok(Err(_)) => false, // channel closed (sender dropped)
+            Err(_) => false,     // timeout
+        }
+    }
+}
+
 /// Builds a fresh `Agent` rooted at a workspace path.
 pub type AgentFactory = Arc<dyn Fn(PathBuf) -> Agent + Send + Sync>;
 
@@ -179,6 +435,12 @@ pub struct AcpDispatcher {
     store: Option<Arc<SessionStore>>,
     workspace_root: PathBuf,
     sessions: Arc<Mutex<HashMap<String, Arc<AcpSession>>>>,
+    /// Pending permission requests awaiting client replies.
+    pending: Arc<std::sync::Mutex<HashMap<i64, tokio::sync::oneshot::Sender<Value>>>>,
+    /// Shared counter for permission request IDs.
+    next_permission_id: Arc<std::sync::atomic::AtomicI64>,
+    /// Timeout for permission requests (default 600s).
+    permission_timeout: Duration,
 }
 
 impl AcpDispatcher {
@@ -193,13 +455,27 @@ impl AcpDispatcher {
             store,
             workspace_root,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_permission_id: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+            permission_timeout: Duration::from_secs(600),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
+        self.permission_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn pending_len(&self) -> usize {
+        self.pending.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     /// Serve messages until the inbound stream ends.
     ///
-    /// On close every active turn is cancelled (permissions, when they land,
-    /// fail closed too).
+    /// On close every active turn is cancelled and pending permission requests
+    /// are dropped, so their handlers resolve deny.
     pub async fn serve<I: AcpInbound>(&self, inbound: &mut I, outbound: AcpOutbound) {
         while let Some(line) = inbound.recv().await {
             if line.trim().is_empty() {
@@ -221,6 +497,9 @@ impl AcpDispatcher {
         for session in sessions {
             session.turn.cancel_active();
         }
+        // Clear pending permission requests (dropping senders denies awaiting handlers).
+        let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        map.clear();
     }
 
     async fn handle_line(&self, line: &str, outbound: &AcpOutbound) -> Option<Value> {
@@ -242,6 +521,18 @@ impl AcpDispatcher {
                 // made (permission replies land here in HYP-130): never answer
                 // it with an error. Anything else is an invalid request.
                 if msg.get("result").is_some() || msg.get("error").is_some() {
+                    // Check if this is a permission reply we're waiting for.
+                    if let Some(id_val) = msg.get("id") {
+                        if let Some(id) = id_val.as_i64() {
+                            let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+                            if let Some(tx) = map.remove(&id) {
+                                // Deliver the result; an error reply resolves as
+                                // Null, which the handler treats as deny.
+                                let result = msg.get("result").cloned().unwrap_or(Value::Null);
+                                let _ = tx.send(result);
+                            }
+                        }
+                    }
                     return None;
                 }
                 let id = msg.get("id").cloned().unwrap_or(Value::Null);
@@ -260,7 +551,7 @@ impl AcpDispatcher {
 
         let reply = match method.as_str() {
             "initialize" => Some(self.handle_initialize(id, params)),
-            "session/new" => Some(self.handle_session_new(id, params)),
+            "session/new" => Some(self.handle_session_new(id, params, outbound)),
             "session/load" => self.handle_session_load(id, params, outbound).await,
             "session/prompt" => {
                 self.handle_session_prompt(id, params, outbound, is_request)
@@ -295,7 +586,7 @@ impl AcpDispatcher {
         )
     }
 
-    fn handle_session_new(&self, id: Value, params: Value) -> Value {
+    fn handle_session_new(&self, id: Value, params: Value, outbound: &AcpOutbound) -> Value {
         let cwd = match params.get("cwd").and_then(|v| v.as_str()) {
             Some(c) => c,
             None => return error_response(id, errors::INVALID_PARAMS, "missing cwd", None),
@@ -324,6 +615,16 @@ impl AcpDispatcher {
             let _ = store.upsert_session(&record);
             agent.set_session_store(Some(store.clone()), Some(session_id.clone()));
         }
+        // Attach the event sink so streaming updates reach the client.
+        agent.set_event_sink(AcpEventSink::new(outbound.clone(), session_id.clone()));
+        // Attach the approval handler so permission requests reach the client.
+        agent.set_approval_handler(AcpApprovalHandler::new(
+            outbound.clone(),
+            session_id.clone(),
+            self.pending.clone(),
+            self.next_permission_id.clone(),
+            self.permission_timeout,
+        ));
         let session = Arc::new(AcpSession {
             agent: tokio::sync::Mutex::new(agent),
             turn: TurnHandle::new(),
@@ -418,6 +719,16 @@ impl AcpDispatcher {
         // the restored conversation or the next prompt starts from nothing.
         let mut agent = (self.factory)(cwd);
         agent.set_session_store(Some(store.clone()), Some(session_id.clone()));
+        // Attach the event sink so streaming updates reach the client.
+        agent.set_event_sink(AcpEventSink::new(outbound.clone(), session_id.clone()));
+        // Attach the approval handler so permission requests reach the client.
+        agent.set_approval_handler(AcpApprovalHandler::new(
+            outbound.clone(),
+            session_id.clone(),
+            self.pending.clone(),
+            self.next_permission_id.clone(),
+            self.permission_timeout,
+        ));
         if let Err(e) = agent.resume_from_store(store, &session_id) {
             return Some(error_response(
                 id,
