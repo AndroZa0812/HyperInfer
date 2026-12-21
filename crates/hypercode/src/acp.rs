@@ -11,6 +11,7 @@
 use crate::agent::Agent;
 use crate::session::SessionStore;
 use async_trait::async_trait;
+use futures::SinkExt;
 use hyperinfer_core::{MessageRole, ToolCall};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -1120,4 +1121,81 @@ pub fn spawn_stdio_writer() -> (AcpOutbound, tokio::task::JoinHandle<()>) {
         }
     });
     (AcpOutbound::new(tx), handle)
+}
+
+// ── WebSocket adapter ────────────────────────────────────────────────────────
+
+/// WebSocket inbound adapter: reads text frames as JSON-RPC lines.
+/// Binary frames are reported as malformed lines (parse error) so the
+/// dispatcher can answer and keep serving. Close/None ends the stream.
+/// Ping/Pong frames are skipped (axum answers pings automatically).
+use axum::extract::ws::{Message, WebSocket};
+use futures::stream::SplitSink;
+
+/// WebSocket inbound adapter: reads text frames as JSON-RPC lines.
+/// Binary frames are reported as malformed lines (parse error) so the
+/// dispatcher can answer and keep serving. Close/None ends the stream.
+/// Ping/Pong frames are skipped (axum answers pings automatically).
+pub struct WsInbound {
+    stream: futures::stream::SplitStream<WebSocket>,
+}
+
+impl WsInbound {
+    pub fn new(stream: futures::stream::SplitStream<WebSocket>) -> Self {
+        Self { stream }
+    }
+}
+
+#[async_trait]
+impl AcpInbound for WsInbound {
+    async fn recv(&mut self) -> Option<String> {
+        loop {
+            match futures::StreamExt::next(&mut self.stream).await {
+                Some(Ok(Message::Text(text))) => {
+                    return Some(text.to_string());
+                }
+                Some(Ok(Message::Binary(_))) => {
+                    // Binary frames are not valid JSON-RPC; report as malformed
+                    // so the dispatcher answers a parse error and keeps serving.
+                    return Some("__binary_frame__".to_string());
+                }
+                Some(Ok(Message::Close(_))) => {
+                    return None;
+                }
+                Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {
+                    // Skip; axum answers pings automatically.
+                    continue;
+                }
+                Some(Err(_)) | None => {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Spawn a task that drains the outbound channel and writes text frames.
+/// Closes the WebSocket when the channel is exhausted.
+pub fn spawn_ws_writer(
+    tx: tokio::sync::mpsc::Receiver<String>,
+    sink: SplitSink<WebSocket, Message>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut sink = sink;
+        let mut tx = tx;
+        loop {
+            match tx.recv().await {
+                Some(line) => {
+                    if sink.send(Message::Text(line.into())).await.is_err() {
+                        break;
+                    }
+                }
+                None => {
+                    // Channel closed; close the WebSocket.
+                    let _ = sink.send(Message::Close(None)).await;
+                    break;
+                }
+            }
+        }
+    })
 }

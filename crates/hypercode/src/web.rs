@@ -5,6 +5,7 @@
 //! strict localhost `Origin` checks. Serves the embedded SvelteKit UI
 //! (`apps/hypercode-web`) when compiled with `--features embedded-web`.
 
+use crate::acp::{AcpDispatcher, WsInbound};
 use crate::agent::{
     Agent, AgentConfig, AgentEvent, ApprovalHandler, ChatBackend, EventSink, NoopEventSink,
     RejectAllHandler,
@@ -29,6 +30,7 @@ use crate::tool::{ToolContext, ToolRegistry};
 use crate::workflows::{discover_workflows, find_workflow, render_workflow};
 use crate::worktree::WorktreeManager;
 use async_trait::async_trait;
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Request, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -970,6 +972,7 @@ impl WebServer {
             .route("/api/gates/run", post(run_gates_handler))
             .route("/api/workflows", get(list_workflows_handler))
             .route("/api/workflows/{name}/run", post(run_workflow_handler))
+            .route("/api/acp", get(acp_websocket_handler))
             .layer(middleware::from_fn_with_state(
                 self.state.clone(),
                 web_auth_middleware,
@@ -4376,6 +4379,35 @@ async fn run_workflow_handler(
     }
 }
 
+// ── ACP WebSocket transport ──────────────────────────────────────────────────
+
+async fn acp_websocket_handler(
+    State(state): State<Arc<WebState>>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| async move {
+        use futures::StreamExt;
+        let (sink, stream) = socket.split();
+        let mut inbound = WsInbound::new(stream);
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let outbound = crate::acp::AcpOutbound::new(tx);
+        let writer = crate::acp::spawn_ws_writer(rx, sink);
+
+        let cwd = state.workspace_ctx.workspace_root.clone();
+        let agent_config = state.agent_config.read().await.clone();
+        let backend = state.backend.read().await.clone();
+        let tools = state.tools.clone();
+        let factory: crate::acp::AgentFactory = Arc::new(move |cwd: PathBuf| {
+            let ctx = ToolContext::new(cwd);
+            Agent::new(agent_config.clone(), backend.clone(), tools.clone(), ctx)
+        });
+
+        let dispatcher = AcpDispatcher::new(factory, state.session_store.clone(), cwd);
+        dispatcher.serve(&mut inbound, outbound).await;
+        let _ = writer.await;
+    })
+}
+
 async fn read_git_branch(root: &std::path::Path) -> Option<String> {
     let out = tokio::time::timeout(
         Duration::from_secs(3),
@@ -6205,6 +6237,148 @@ mod tests {
         let messages = session_json["messages"].as_array().unwrap();
         assert_eq!(messages[1]["content"].as_str().unwrap(), "first reply");
         assert_eq!(messages[1]["branch_index"].as_i64(), Some(1));
+
+        drop(server);
+    }
+
+    // ── ACP WebSocket transport tests ────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_api_acp_requires_auth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, test_server, _token, _backend) = test_web_server(tmp.path());
+
+        // No auth -> 401 (not an upgrade)
+        let resp = test_server.get("/api/acp").await;
+        resp.assert_status(StatusCode::UNAUTHORIZED);
+
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn test_api_acp_initialize_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        use futures::{SinkExt, StreamExt};
+        let (server, _test_server, token, _backend) = test_web_server(tmp.path());
+
+        // Get the WebSocket URL from the test server
+
+        // Connect with auth cookie
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = server.router();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let uri: axum::http::Uri = format!("ws://{addr}/api/acp").parse().unwrap();
+        let req = tokio_tungstenite::tungstenite::ClientRequestBuilder::new(uri)
+            .with_header("Authorization", format!("Bearer {token}"));
+        let (mut stream, _resp) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("failed to connect to ACP WebSocket");
+
+        // Send initialize request
+        let init_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "1",
+                "clientInfo": { "name": "test-client", "version": "0.0.1" }
+            }
+        });
+        stream
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                init_req.to_string().into(),
+            ))
+            .await
+            .expect("failed to send initialize");
+
+        // Receive response
+        let msg = stream
+            .next()
+            .await
+            .expect("no message")
+            .expect("error receiving");
+        let text = match msg {
+            tokio_tungstenite::tungstenite::Message::Text(t) => t,
+            other => panic!("expected text message, got {:?}", other),
+        };
+        let resp: serde_json::Value = serde_json::from_str(&text).expect("invalid JSON");
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], 1);
+        assert_eq!(resp["result"]["protocolVersion"], 1);
+
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn test_ws_malformed_frame_keeps_serving() {
+        let tmp = tempfile::tempdir().unwrap();
+        use futures::{SinkExt, StreamExt};
+        let (server, _test_server, token, _backend) = test_web_server(tmp.path());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = server.router();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let uri: axum::http::Uri = format!("ws://{addr}/api/acp").parse().unwrap();
+        let req = tokio_tungstenite::tungstenite::ClientRequestBuilder::new(uri)
+            .with_header("Authorization", format!("Bearer {token}"));
+        let (mut stream, _resp) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("failed to connect to ACP WebSocket");
+
+        // Send garbage text -> parse error
+        stream
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                "not valid json".into(),
+            ))
+            .await
+            .expect("failed to send garbage");
+
+        let msg = stream
+            .next()
+            .await
+            .expect("no message")
+            .expect("error receiving");
+        let text = match msg {
+            tokio_tungstenite::tungstenite::Message::Text(t) => t,
+            other => panic!("expected text message, got {:?}", other),
+        };
+        let err_resp: serde_json::Value = serde_json::from_str(&text).expect("invalid JSON");
+        assert_eq!(err_resp["jsonrpc"], "2.0");
+        assert_eq!(err_resp["id"], serde_json::Value::Null);
+        assert_eq!(err_resp["error"]["code"], -32700);
+
+        // Now send a valid initialize -> should succeed
+        let init_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "1",
+                "clientInfo": { "name": "test-client", "version": "0.0.1" }
+            }
+        });
+        stream
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                init_req.to_string().into(),
+            ))
+            .await
+            .expect("failed to send initialize");
+
+        let msg = stream
+            .next()
+            .await
+            .expect("no message")
+            .expect("error receiving");
+        let text = match msg {
+            tokio_tungstenite::tungstenite::Message::Text(t) => t,
+            other => panic!("expected text message, got {:?}", other),
+        };
+        let ok_resp: serde_json::Value = serde_json::from_str(&text).expect("invalid JSON");
+        assert_eq!(ok_resp["jsonrpc"], "2.0");
+        assert_eq!(ok_resp["id"], 2);
+        assert_eq!(ok_resp["result"]["protocolVersion"], 1);
 
         drop(server);
     }
