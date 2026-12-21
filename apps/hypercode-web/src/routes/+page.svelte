@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, onDestroy } from 'svelte';
 	import { webApi } from '#lib/api';
 	import type {
 		AgentUiMode,
@@ -37,7 +37,8 @@
 	import OnboardingModal from '#lib/OnboardingModal.svelte';
 	import MessageActionBar from '#lib/MessageActionBar.svelte';
 	import WorkflowsPanel from '#lib/WorkflowsPanel.svelte';
-	import type { GatewayStatus, OnboardingProbeResponse } from '#lib/types';
+	import type { GatewayStatus, OnboardingProbeResponse, AcpMappedEvent } from '#lib/types';
+	import { AcpClient, flattenPrompt, matchResponse } from '#lib/acp';
 
 	let theme = $state<'light' | 'dark'>('dark');
 	let authenticated = $state(false);
@@ -65,6 +66,11 @@
 	let commandLogs = $state<WebToolExecution[]>([]);
 	let subagents = $state<SubagentStatusEntry[]>([]);
 	let pendingApprovals = $state<PendingApprovalInfo[]>([]);
+
+	// ACP transport state
+	let acp = $state<AcpClient | null>(null);
+	let acpSessionId = $state<string | null>(null);
+	let acpReconnecting = $state(false);
 
 	let streaming = $state(false);
 	let streamingDelta = $state('');
@@ -239,7 +245,14 @@
 
 		checkingAuth = false;
 		if (authenticated) {
+			await connectAcp();
 			await bootstrapWorkspace();
+		}
+	});
+
+	onDestroy(() => {
+		if (acp) {
+			acp.close();
 		}
 	});
 
@@ -255,11 +268,96 @@
 			await webApi.authenticate(tokenInput.trim());
 			authenticated = true;
 			tokenInput = '';
+			await connectAcp();
 			await bootstrapWorkspace();
 		} catch {
 			authError = 'Invalid auth token.';
 		} finally {
 			authenticating = false;
+		}
+	}
+
+	async function connectAcp() {
+		if (acp) return;
+		const client = new AcpClient();
+		try {
+			await client.connect({
+				onUpdate: (event) => {
+					handleAcpEvent(event);
+				},
+				onPermission: (req) => {
+					pendingApprovals = [
+						...pendingApprovals,
+						{
+							// The acp- prefix carries the JSON-RPC request id for
+							// decideApproval to answer over the socket.
+							approval_id: `acp-${req.requestId}`,
+							session_id: req.sessionId,
+							tool_name: req.toolCall.title,
+							preview: req.toolCall.title,
+							reason: 'ACP permission request'
+						}
+					];
+				},
+				onClose: () => {
+					if (acpSessionId) {
+						acpReconnecting = true;
+						resyncSession(acpSessionId);
+					}
+				}
+			});
+			await client.initialize();
+			acp = client;
+		} catch {
+			// No ACP transport available: the REST path stays in charge.
+			client.close();
+		}
+	}
+
+	async function resyncSession(sid: string) {
+		try {
+			const session = await webApi.getSession(sid);
+			messages = session.messages;
+			commandLogs = [];
+			activeToolEvents = [];
+			streamingDelta = '';
+			acpReconnecting = false;
+		} catch {
+			acpReconnecting = false;
+		}
+	}
+
+	function handleAcpEvent(event: AcpMappedEvent) {
+		switch (event.type) {
+			case 'assistant_delta':
+				streamingDelta = (streamingDelta || '') + event.text;
+				break;
+			case 'user_message':
+				// Replay of user message during resync - ignore
+				break;
+			case 'tool_started':
+				activeToolRun = {
+					tool_name: event.toolName,
+					target: event.target
+				};
+				activePhase = 'tool';
+				activePhaseLabel = event.toolName;
+				phaseStartedAt = Date.now();
+				break;
+			case 'tool_executed':
+				const exec: WebToolExecution = {
+					tool_name: event.toolName,
+					arguments: '',
+					output: event.output,
+					is_error: event.isError,
+					exit_code: event.isError ? 1 : 0,
+					timestamp: new Date().toISOString()
+				};
+				activeToolEvents = [...activeToolEvents, exec];
+				commandLogs = [...commandLogs, exec];
+				activeToolRun = null;
+				refreshGitDiff();
+				break;
 		}
 	}
 
@@ -340,6 +438,11 @@
 		const created = await webApi.createSession({ worktree: createInWorktree });
 		sessions = [created, ...sessions];
 		activeWorktree = created.worktree ?? null;
+		// Shared source: the REST-created session is the SAME session the
+		// ACP socket resolves, so no second session is created.
+		if (acp) {
+			acpSessionId = created.id;
+		}
 		await selectSession(created.id);
 	}
 
@@ -539,183 +642,216 @@
 		];
 
 		try {
-			await webApi.streamMessage(sid, text, (ev) => {
-				switch (ev.type) {
-					case 'step_started':
-						currentStep = ev.step;
-						break;
-					case 'assistant_delta':
-						streamingDelta += ev.text;
-						break;
-					case 'phase_changed':
-						if (ev.phase !== activePhase || ev.label !== activePhaseLabel) {
-							activePhase = ev.phase;
-							activePhaseLabel = ev.label;
+			if (text && acp?.isConnected && acpSessionId) {
+				// Non-empty prompt: use ACP transport
+				const blocks = [{ type: 'text', text }];
+				const result = await acp.prompt(acpSessionId, blocks);
+				// Turn completed via ACP - finalize UI state
+				streaming = false;
+				activePhase = 'idle';
+				activePhaseLabel = '';
+				phaseStartedAt = 0;
+				elapsedSeconds = 0;
+				activeToolRun = null;
+				if (streamingDelta) {
+					messages = [
+						...messages,
+						{
+							id: `asst-${Date.now()}`,
+							role: 'assistant',
+							content: streamingDelta,
+							tool_events: [...activeToolEvents],
+							timestamp: new Date().toISOString()
+						}
+					];
+				}
+				activeToolEvents = [];
+				streamingDelta = '';
+				refreshGitDiff();
+				refreshGatewayStatus();
+				webApi.listSessions().then((list) => {
+					sessions = list;
+				});
+			} else {
+				// Empty prompt (regenerate/branch) or no ACP: use REST
+				await webApi.streamMessage(sid, text, (ev) => {
+					switch (ev.type) {
+						case 'step_started':
+							currentStep = ev.step;
+							break;
+						case 'assistant_delta':
+							streamingDelta += ev.text;
+							break;
+						case 'phase_changed':
+							if (ev.phase !== activePhase || ev.label !== activePhaseLabel) {
+								activePhase = ev.phase;
+								activePhaseLabel = ev.label;
+								phaseStartedAt = Date.now();
+								elapsedSeconds = 0;
+							}
+							if (ev.phase !== 'running_tool') {
+								activeToolRun = null;
+							}
+							break;
+						case 'tool_started':
+							activeToolRun = { tool_name: ev.tool_name, target: ev.target };
+							activePhase = 'running_tool';
+							activePhaseLabel = ev.target
+								? `Running ${ev.tool_name} (${ev.target})...`
+								: `Running ${ev.tool_name}...`;
 							phaseStartedAt = Date.now();
 							elapsedSeconds = 0;
-						}
-						if (ev.phase !== 'running_tool') {
-							activeToolRun = null;
-						}
-						break;
-					case 'tool_started':
-						activeToolRun = { tool_name: ev.tool_name, target: ev.target };
-						activePhase = 'running_tool';
-						activePhaseLabel = ev.target
-							? `Running ${ev.tool_name} (${ev.target})...`
-							: `Running ${ev.tool_name}...`;
-						phaseStartedAt = Date.now();
-						elapsedSeconds = 0;
-						break;
-					case 'tool_approval_required':
-						pendingApprovals = [
-							...pendingApprovals,
-							{
-								approval_id: ev.approval_id,
-								session_id: sid,
-								tool_name: ev.tool_name,
-								preview: ev.preview,
-								reason: ev.reason,
-								arguments: ev.arguments,
-								diff: ev.diff,
-								file_path: ev.file_path
-							}
-						];
-						activePhase = 'awaiting_approval';
-						activePhaseLabel = 'Awaiting approval...';
-						phaseStartedAt = Date.now();
-						elapsedSeconds = 0;
-						break;
-					case 'tool_approval_resolved':
-						pendingApprovals = pendingApprovals.filter(
-							(p) => p.approval_id !== ev.approval_id
-						);
-						break;
-					case 'tool_executed': {
-						const exec: WebToolExecution = {
-							tool_name: ev.tool_name,
-							arguments: ev.arguments,
-							output: ev.output,
-							is_error: ev.is_error,
-							exit_code: ev.exit_code,
-							diff: ev.diff,
-							file_path: ev.file_path,
-							timestamp: new Date().toISOString()
-						};
-						activeToolEvents = [...activeToolEvents, exec];
-						commandLogs = [...commandLogs, exec];
-						refreshGitDiff();
-						break;
-					}
-					case 'subagent_update': {
-						const idx = subagents.findIndex((s) => s.id === ev.id);
-						const updated: SubagentStatusEntry = {
-							id: ev.id,
-							role: ev.role,
-							status: ev.status,
-							summary: ev.summary,
-							updated_at: new Date().toISOString()
-						};
-						if (idx === -1) {
-							subagents = [...subagents, updated];
-						} else {
-							subagents = subagents.map((s, i) => (i === idx ? updated : s));
-						}
-						break;
-					}
-					case 'context_compacted':
-						lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
-						break;
-					case 'verification_gates_completed':
-						gateResults = ev.results;
-						repairPrompt = ev.repair_prompt ?? null;
-						break;
-					case 'cost_limit_exceeded':
-						streamError = `Cost limit reached ($${ev.current_cost_usd.toFixed(4)} / $${ev.max_cost_usd.toFixed(4)})`;
-						break;
-					case 'command_result':
-						streaming = false;
-						if (ev.model) {
-							activeModel = ev.model;
-							if (info) info = { ...info, model: ev.model };
-						}
-						if (ev.approval_mode) {
-							activeApprovalMode = ev.approval_mode;
-							if (info) info = { ...info, approval_mode: ev.approval_mode };
-						}
-						if (ev.tokens_before !== undefined && ev.tokens_after !== undefined) {
-							lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
-						}
-						if (ev.cleared) {
-							messages = [
+							break;
+						case 'tool_approval_required':
+							pendingApprovals = [
+								...pendingApprovals,
 								{
-									id: `cmd-${Date.now()}`,
-									role: 'command',
-									command: ev.command,
-									content: ev.output,
-									is_error: ev.is_error,
-									timestamp: new Date().toISOString()
+									approval_id: ev.approval_id,
+									session_id: sid,
+									tool_name: ev.tool_name,
+									preview: ev.preview,
+									reason: ev.reason,
+									arguments: ev.arguments,
+									diff: ev.diff,
+									file_path: ev.file_path
 								}
 							];
-							commandLogs = [];
-						} else {
+							activePhase = 'awaiting_approval';
+							activePhaseLabel = 'Awaiting approval...';
+							phaseStartedAt = Date.now();
+							elapsedSeconds = 0;
+							break;
+						case 'tool_approval_resolved':
+							pendingApprovals = pendingApprovals.filter(
+								(p) => p.approval_id !== ev.approval_id
+							);
+							break;
+						case 'tool_executed': {
+							const exec: WebToolExecution = {
+								tool_name: ev.tool_name,
+								arguments: ev.arguments,
+								output: ev.output,
+								is_error: ev.is_error,
+								exit_code: ev.exit_code,
+								diff: ev.diff,
+								file_path: ev.file_path,
+								timestamp: new Date().toISOString()
+							};
+							activeToolEvents = [...activeToolEvents, exec];
+							commandLogs = [...commandLogs, exec];
+							refreshGitDiff();
+							break;
+						}
+						case 'subagent_update': {
+							const idx = subagents.findIndex((s) => s.id === ev.id);
+							const updated: SubagentStatusEntry = {
+								id: ev.id,
+								role: ev.role,
+								status: ev.status,
+								summary: ev.summary,
+								updated_at: new Date().toISOString()
+							};
+							if (idx === -1) {
+								subagents = [...subagents, updated];
+							} else {
+								subagents = subagents.map((s, i) => (i === idx ? updated : s));
+							}
+							break;
+						}
+						case 'context_compacted':
+							lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
+							break;
+						case 'verification_gates_completed':
+							gateResults = ev.results;
+							repairPrompt = ev.repair_prompt ?? null;
+							break;
+						case 'cost_limit_exceeded':
+							streamError = `Cost limit reached ($${ev.current_cost_usd.toFixed(4)} / $${ev.max_cost_usd.toFixed(4)})`;
+							break;
+						case 'command_result':
+							streaming = false;
+							if (ev.model) {
+								activeModel = ev.model;
+								if (info) info = { ...info, model: ev.model };
+							}
+							if (ev.approval_mode) {
+								activeApprovalMode = ev.approval_mode;
+								if (info) info = { ...info, approval_mode: ev.approval_mode };
+							}
+							if (ev.tokens_before !== undefined && ev.tokens_after !== undefined) {
+								lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
+							}
+							if (ev.cleared) {
+								messages = [
+									{
+										id: `cmd-${Date.now()}`,
+										role: 'command',
+										command: ev.command,
+										content: ev.output,
+										is_error: ev.is_error,
+										timestamp: new Date().toISOString()
+									}
+								];
+								commandLogs = [];
+							} else {
+								messages = [
+									...messages,
+									{
+										id: `cmd-${Date.now()}`,
+										role: 'command',
+										command: ev.command,
+										content: ev.output,
+										is_error: ev.is_error,
+										timestamp: new Date().toISOString()
+									}
+								];
+							}
+							webApi.listSessions().then((list) => {
+								sessions = list;
+							});
+							break;
+						case 'turn_completed':
+							streaming = false;
+							activePhase = 'idle';
+							activePhaseLabel = '';
+							phaseStartedAt = 0;
+							elapsedSeconds = 0;
+							activeToolRun = null;
 							messages = [
 								...messages,
 								{
-									id: `cmd-${Date.now()}`,
-									role: 'command',
-									command: ev.command,
-									content: ev.output,
-									is_error: ev.is_error,
+									id: `asst-${Date.now()}`,
+									role: 'assistant',
+									content: ev.final_response,
+									tool_events: [...activeToolEvents],
 									timestamp: new Date().toISOString()
 								}
 							];
-						}
-						webApi.listSessions().then((list) => {
-							sessions = list;
-						});
-						break;
-					case 'turn_completed':
-						streaming = false;
-						activePhase = 'idle';
-						activePhaseLabel = '';
-						phaseStartedAt = 0;
-						elapsedSeconds = 0;
-						activeToolRun = null;
-						messages = [
-							...messages,
-							{
-								id: `asst-${Date.now()}`,
-								role: 'assistant',
-								content: ev.final_response,
-								tool_events: [...activeToolEvents],
-								timestamp: new Date().toISOString()
-							}
-						];
-						activeToolEvents = [];
-						streamingDelta = '';
-						lastUsage = {
-							input: ev.input_tokens,
-							output: ev.output_tokens,
-							steps: ev.steps_taken
-						};
-						refreshGitDiff();
-						refreshGatewayStatus();
-						webApi.listSessions().then((list) => {
-							sessions = list;
-						});
-						break;
-					case 'error':
-						streaming = false;
-						activePhase = 'idle';
-						activePhaseLabel = '';
-						phaseStartedAt = 0;
-						elapsedSeconds = 0;
-						activeToolRun = null;
-						streamError = ev.message;
-						break;
-				}
-			}, { attachments: payload.files.map((path) => ({ path })), images: payload.images });
+							activeToolEvents = [];
+							streamingDelta = '';
+							lastUsage = {
+								input: ev.input_tokens,
+								output: ev.output_tokens,
+								steps: ev.steps_taken
+							};
+							refreshGitDiff();
+							refreshGatewayStatus();
+							webApi.listSessions().then((list) => {
+								sessions = list;
+							});
+							break;
+						case 'error':
+							streaming = false;
+							activePhase = 'idle';
+							activePhaseLabel = '';
+							phaseStartedAt = 0;
+							elapsedSeconds = 0;
+							activeToolRun = null;
+							streamError = ev.message;
+							break;
+					}
+				}, { attachments: payload.files.map((path) => ({ path })), images: payload.images });
+			}
 		} catch (err) {
 			streamError = err instanceof Error ? err.message : 'Streaming failed';
 		} finally {
@@ -738,176 +874,209 @@
 		editingContent = '';
 		streaming = true;
 		try {
-			await webApi.streamMessage(sid, trimmed, (ev) => {
-				switch (ev.type) {
-					case 'step_started':
-						currentStep = ev.step;
-						break;
-					case 'assistant_delta':
-						streamingDelta += ev.text;
-						break;
-					case 'phase_changed':
-						if (ev.phase !== activePhase || ev.label !== activePhaseLabel) {
-							activePhase = ev.phase;
-							activePhaseLabel = ev.label;
+			if (acp?.isConnected && acpSessionId) {
+				// Non-empty prompt: use ACP transport
+				const blocks = [{ type: 'text', text: trimmed }];
+				await acp.prompt(acpSessionId, blocks);
+				// Turn completed via ACP - finalize UI state
+				streaming = false;
+				activePhase = 'idle';
+				activePhaseLabel = '';
+				phaseStartedAt = 0;
+				elapsedSeconds = 0;
+				activeToolRun = null;
+				if (streamingDelta) {
+					messages = [
+						...messages,
+						{
+							id: `asst-${Date.now()}`,
+							role: 'assistant',
+							content: streamingDelta,
+							tool_events: [...activeToolEvents],
+							timestamp: new Date().toISOString()
+						}
+					];
+				}
+				activeToolEvents = [];
+				streamingDelta = '';
+				refreshGitDiff();
+				refreshGatewayStatus();
+				webApi.listSessions().then((list) => {
+					sessions = list;
+				});
+			} else {
+				// No ACP: use REST
+				await webApi.streamMessage(sid, trimmed, (ev) => {
+					switch (ev.type) {
+						case 'step_started':
+							currentStep = ev.step;
+							break;
+						case 'assistant_delta':
+							streamingDelta += ev.text;
+							break;
+						case 'phase_changed':
+							if (ev.phase !== activePhase || ev.label !== activePhaseLabel) {
+								activePhase = ev.phase;
+								activePhaseLabel = ev.label;
+								phaseStartedAt = Date.now();
+								elapsedSeconds = 0;
+							}
+							if (ev.phase !== 'running_tool') {
+								activeToolRun = null;
+							}
+							break;
+						case 'tool_started':
+							activeToolRun = { tool_name: ev.tool_name, target: ev.target };
+							activePhase = 'running_tool';
+							activePhaseLabel = ev.target
+								? `Running ${ev.tool_name} (${ev.target})...`
+								: `Running ${ev.tool_name}...`;
 							phaseStartedAt = Date.now();
 							elapsedSeconds = 0;
-						}
-						if (ev.phase !== 'running_tool') {
-							activeToolRun = null;
-						}
-						break;
-					case 'tool_started':
-						activeToolRun = { tool_name: ev.tool_name, target: ev.target };
-						activePhase = 'running_tool';
-						activePhaseLabel = ev.target
-							? `Running ${ev.tool_name} (${ev.target})...`
-							: `Running ${ev.tool_name}...`;
-						phaseStartedAt = Date.now();
-						elapsedSeconds = 0;
-						break;
-					case 'tool_approval_required':
-						pendingApprovals = [
-							...pendingApprovals,
-							{
-								approval_id: ev.approval_id,
-								session_id: sid,
-								tool_name: ev.tool_name,
-								preview: ev.preview,
-								reason: ev.reason,
-								arguments: ev.arguments,
-								diff: ev.diff,
-								file_path: ev.file_path
-							}
-						];
-						activePhase = 'awaiting_approval';
-						activePhaseLabel = 'Awaiting approval...';
-						phaseStartedAt = Date.now();
-						elapsedSeconds = 0;
-						break;
-					case 'tool_approval_resolved':
-						pendingApprovals = pendingApprovals.filter(
-							(p) => p.approval_id !== ev.approval_id
-						);
-						break;
-					case 'tool_executed': {
-						const exec: WebToolExecution = {
-							tool_name: ev.tool_name,
-							arguments: ev.arguments,
-							output: ev.output,
-							is_error: ev.is_error,
-							exit_code: ev.exit_code,
-							diff: ev.diff,
-							file_path: ev.file_path,
-							timestamp: new Date().toISOString()
-						};
-						activeToolEvents = [...activeToolEvents, exec];
-						commandLogs = [...commandLogs, exec];
-						refreshGitDiff();
-						break;
-					}
-					case 'subagent_update': {
-						const idx = subagents.findIndex((s) => s.id === ev.id);
-						const updated: SubagentStatusEntry = {
-							id: ev.id,
-							role: ev.role,
-							status: ev.status,
-							summary: ev.summary,
-							updated_at: new Date().toISOString()
-						};
-						if (idx === -1) {
-							subagents = [...subagents, updated];
-						} else {
-							subagents = subagents.map((s, i) => (i === idx ? updated : s));
-						}
-						break;
-					}
-					case 'context_compacted':
-						lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
-						break;
-					case 'command_result':
-						streaming = false;
-						if (ev.model) {
-							activeModel = ev.model;
-							if (info) info = { ...info, model: ev.model };
-						}
-						if (ev.approval_mode) {
-							activeApprovalMode = ev.approval_mode;
-							if (info) info = { ...info, approval_mode: ev.approval_mode };
-						}
-						if (ev.tokens_before !== undefined && ev.tokens_after !== undefined) {
-							lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
-						}
-						if (ev.cleared) {
-							messages = [
+							break;
+						case 'tool_approval_required':
+							pendingApprovals = [
+								...pendingApprovals,
 								{
-									id: `cmd-${Date.now()}`,
-									role: 'command',
-									command: ev.command,
-									content: ev.output,
-									is_error: ev.is_error,
-									timestamp: new Date().toISOString()
+									approval_id: ev.approval_id,
+									session_id: sid,
+									tool_name: ev.tool_name,
+									preview: ev.preview,
+									reason: ev.reason,
+									arguments: ev.arguments,
+									diff: ev.diff,
+									file_path: ev.file_path
 								}
 							];
-							commandLogs = [];
-						} else {
+							activePhase = 'awaiting_approval';
+							activePhaseLabel = 'Awaiting approval...';
+							phaseStartedAt = Date.now();
+							elapsedSeconds = 0;
+							break;
+						case 'tool_approval_resolved':
+							pendingApprovals = pendingApprovals.filter(
+								(p) => p.approval_id !== ev.approval_id
+							);
+							break;
+						case 'tool_executed': {
+							const exec: WebToolExecution = {
+								tool_name: ev.tool_name,
+								arguments: ev.arguments,
+								output: ev.output,
+								is_error: ev.is_error,
+								exit_code: ev.exit_code,
+								diff: ev.diff,
+								file_path: ev.file_path,
+								timestamp: new Date().toISOString()
+							};
+							activeToolEvents = [...activeToolEvents, exec];
+							commandLogs = [...commandLogs, exec];
+							refreshGitDiff();
+							break;
+						}
+						case 'subagent_update': {
+							const idx = subagents.findIndex((s) => s.id === ev.id);
+							const updated: SubagentStatusEntry = {
+								id: ev.id,
+								role: ev.role,
+								status: ev.status,
+								summary: ev.summary,
+								updated_at: new Date().toISOString()
+							};
+							if (idx === -1) {
+								subagents = [...subagents, updated];
+							} else {
+								subagents = subagents.map((s, i) => (i === idx ? updated : s));
+							}
+							break;
+						}
+						case 'context_compacted':
+							lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
+							break;
+						case 'command_result':
+							streaming = false;
+							if (ev.model) {
+								activeModel = ev.model;
+								if (info) info = { ...info, model: ev.model };
+							}
+							if (ev.approval_mode) {
+								activeApprovalMode = ev.approval_mode;
+								if (info) info = { ...info, approval_mode: ev.approval_mode };
+							}
+							if (ev.tokens_before !== undefined && ev.tokens_after !== undefined) {
+								lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
+							}
+							if (ev.cleared) {
+								messages = [
+									{
+										id: `cmd-${Date.now()}`,
+										role: 'command',
+										command: ev.command,
+										content: ev.output,
+										is_error: ev.is_error,
+										timestamp: new Date().toISOString()
+									}
+								];
+								commandLogs = [];
+							} else {
+								messages = [
+									...messages,
+									{
+										id: `cmd-${Date.now()}`,
+										role: 'command',
+										command: ev.command,
+										content: ev.output,
+										is_error: ev.is_error,
+										timestamp: new Date().toISOString()
+									}
+								];
+							}
+							webApi.listSessions().then((list) => {
+								sessions = list;
+							});
+							break;
+						case 'turn_completed':
+							streaming = false;
+							activePhase = 'idle';
+							activePhaseLabel = '';
+							phaseStartedAt = 0;
+							elapsedSeconds = 0;
+							activeToolRun = null;
 							messages = [
 								...messages,
 								{
-									id: `cmd-${Date.now()}`,
-									role: 'command',
-									command: ev.command,
-									content: ev.output,
-									is_error: ev.is_error,
+									id: `asst-${Date.now()}`,
+									role: 'assistant',
+									content: ev.final_response,
+									tool_events: [...activeToolEvents],
 									timestamp: new Date().toISOString()
 								}
 							];
-						}
-						webApi.listSessions().then((list) => {
-							sessions = list;
-						});
-						break;
-					case 'turn_completed':
-						streaming = false;
-						activePhase = 'idle';
-						activePhaseLabel = '';
-						phaseStartedAt = 0;
-						elapsedSeconds = 0;
-						activeToolRun = null;
-						messages = [
-							...messages,
-							{
-								id: `asst-${Date.now()}`,
-								role: 'assistant',
-								content: ev.final_response,
-								tool_events: [...activeToolEvents],
-								timestamp: new Date().toISOString()
-							}
-						];
-						activeToolEvents = [];
-						streamingDelta = '';
-						lastUsage = {
-							input: ev.input_tokens,
-							output: ev.output_tokens,
-							steps: ev.steps_taken
-						};
-						refreshGitDiff();
-						refreshGatewayStatus();
-						webApi.listSessions().then((list) => {
-							sessions = list;
-						});
-						break;
-					case 'error':
-						streaming = false;
-						activePhase = 'idle';
-						activePhaseLabel = '';
-						phaseStartedAt = 0;
-						elapsedSeconds = 0;
-						activeToolRun = null;
-						streamError = ev.message;
-						break;
-				}
-			}, { edit_message_index: index });
+							activeToolEvents = [];
+							streamingDelta = '';
+							lastUsage = {
+								input: ev.input_tokens,
+								output: ev.output_tokens,
+								steps: ev.steps_taken
+							};
+							refreshGitDiff();
+							refreshGatewayStatus();
+							webApi.listSessions().then((list) => {
+								sessions = list;
+							});
+							break;
+						case 'error':
+							streaming = false;
+							activePhase = 'idle';
+							activePhaseLabel = '';
+							phaseStartedAt = 0;
+							elapsedSeconds = 0;
+							activeToolRun = null;
+							streamError = ev.message;
+							break;
+					}
+				}, { edit_message_index: index });
+			}
 			await selectSession(sid);
 		} catch (err) {
 			streamError = err instanceof Error ? err.message : 'Edit & resend failed';
@@ -1136,7 +1305,12 @@
 
 	async function decideApproval(approvalId: string, approved: boolean) {
 		try {
-			await webApi.resolveApproval(approvalId, approved);
+			if (approvalId.startsWith('acp-') && acp) {
+				const requestId = Number(approvalId.slice(4));
+				acp.respondPermission(requestId, approved ? 'allow' : 'reject');
+			} else {
+				await webApi.resolveApproval(approvalId, approved);
+			}
 			pendingApprovals = pendingApprovals.filter((p) => p.approval_id !== approvalId);
 		} catch (e) {
 			console.error('Failed to resolve approval', e);
@@ -1146,7 +1320,11 @@
 	async function cancelTurn() {
 		if (!activeSessionId) return;
 		try {
-			await webApi.cancelSession(activeSessionId);
+			if (acp?.isConnected && acpSessionId) {
+				await acp.cancel(acpSessionId);
+			} else {
+				await webApi.cancelSession(activeSessionId);
+			}
 		} catch (e) {
 			console.error('Failed to cancel turn', e);
 		}

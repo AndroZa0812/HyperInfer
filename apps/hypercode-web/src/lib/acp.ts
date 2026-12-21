@@ -38,11 +38,19 @@ export class AcpClient {
 		const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 		const url = `${proto}//${window.location.host}/api/acp`;
 		return new Promise((resolve, reject) => {
+			let opened = false;
 			this.ws = new WebSocket(url);
-			this.ws.onopen = () => resolve();
+			this.ws.onopen = () => {
+				opened = true;
+				resolve();
+			};
 			this.ws.onerror = (e) => reject(e);
 			this.ws.onmessage = (e) => this.handleMessage(e);
-			this.ws.onclose = () => this.handleClose();
+			this.ws.onclose = () => {
+				this.handleClose();
+				// A socket closed before it opened never settles otherwise.
+				if (!opened) reject(new Error('ACP connection closed before open'));
+			};
 		});
 	}
 
