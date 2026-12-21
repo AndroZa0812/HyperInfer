@@ -26,6 +26,7 @@ nav = [
     "guides/monitoring.md",
     "guides/redaction.md",
     "guides/python.md",
+    "guides/recipes.md",
   ]},
   {"Deployment" = [
     "deployment/docker.md",

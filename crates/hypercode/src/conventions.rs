@@ -76,6 +76,26 @@ required = true
 prompt = "Review PR {{pr_number}}..."
 ```
 
+## .hypercode/recipes/<name>.yaml
+Portable YAML recipes with parameters, MCP servers, and sub-recipes:
+```yaml
+title: PR review
+instructions: "Review {{pr}} focusing on {{focus}}"
+parameters:
+  - name: pr
+    type: number
+    required: true
+  - name: focus
+    type: enum
+    values: [security, all]
+    default: all
+mcp_servers: [github]
+sub_recipes:
+  - recipe: lint.yaml
+    parameters: { pr: "{{pr}}" }
+```
+Run with `hypercode run --recipe <path|name>` or `/recipe <name>`.
+
 ## .hypercode/gates.toml
 Verification gates run before commits:
 ```toml
