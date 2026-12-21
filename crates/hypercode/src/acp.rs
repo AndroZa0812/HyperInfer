@@ -474,8 +474,8 @@ impl AcpDispatcher {
 
     /// Serve messages until the inbound stream ends.
     ///
-    /// On close every active turn is cancelled (permissions, when they land,
-    /// fail closed too).
+    /// On close every active turn is cancelled and pending permission requests
+    /// are dropped, so their handlers resolve deny.
     pub async fn serve<I: AcpInbound>(&self, inbound: &mut I, outbound: AcpOutbound) {
         while let Some(line) = inbound.recv().await {
             if line.trim().is_empty() {
