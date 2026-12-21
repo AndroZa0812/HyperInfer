@@ -600,6 +600,20 @@ impl AcpDispatcher {
         self
     }
 
+    /// A dispatcher that only ever resolves through a shared source (no
+    /// local factory): the web `/api/acp` connection.
+    pub fn from_source(source: Arc<dyn SessionSource>, workspace_root: PathBuf) -> Self {
+        let mut dispatcher = Self::new(
+            Arc::new(|_cwd: PathBuf| {
+                unreachable!("source-backed dispatcher never uses its factory")
+            }),
+            None,
+            workspace_root,
+        );
+        dispatcher.session_source = Some(source);
+        dispatcher
+    }
+
     /// Resolve sessions through a shared source (the web server's map) so
     /// `/api/acp` and the REST handlers drive the SAME sessions.
     pub fn with_session_source(mut self, source: Arc<dyn SessionSource>) -> Self {
@@ -619,7 +633,8 @@ impl AcpDispatcher {
     pub async fn serve<I: AcpInbound>(&self, inbound: &mut I, outbound: AcpOutbound) {
         // Turns started by THIS connection only: the shared web map may hold
         // other clients' turns, which one socket's close must never cancel.
-        let connection_turns: Arc<Mutex<Vec<CancellationToken>>> = Arc::new(Mutex::new(Vec::new()));
+        let connection_turns: Arc<Mutex<HashMap<String, CancellationToken>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         while let Some(line) = inbound.recv().await {
             if line.trim().is_empty() {
                 continue;
@@ -641,11 +656,11 @@ impl AcpDispatcher {
             session.turn.cancel_active();
         }
         // This connection's detached turns (never another client's).
-        let tokens: Vec<CancellationToken> = {
+        let tokens: HashMap<String, CancellationToken> = {
             let mut guard = connection_turns.lock().unwrap_or_else(|p| p.into_inner());
             std::mem::take(&mut *guard)
         };
-        for token in tokens {
+        for (_, token) in tokens {
             token.cancel();
         }
         // Clear pending permission requests (dropping senders denies awaiting handlers).
@@ -657,7 +672,7 @@ impl AcpDispatcher {
         &self,
         line: &str,
         outbound: &AcpOutbound,
-        connection_turns: &Arc<Mutex<Vec<CancellationToken>>>,
+        connection_turns: &Arc<Mutex<HashMap<String, CancellationToken>>>,
     ) -> Option<Value> {
         let msg: Value = match serde_json::from_str(line) {
             Ok(v) => v,
@@ -1018,7 +1033,7 @@ impl AcpDispatcher {
         params: Value,
         outbound: &AcpOutbound,
         is_request: bool,
-        connection_turns: &Arc<Mutex<Vec<CancellationToken>>>,
+        connection_turns: &Arc<Mutex<HashMap<String, CancellationToken>>>,
     ) -> Option<Value> {
         let session_id = match params.get("sessionId").and_then(|v| v.as_str()) {
             Some(s) => s.to_string(),
@@ -1062,7 +1077,7 @@ impl AcpDispatcher {
             connection_turns
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .push(token.clone());
+                .insert(session_id.clone(), token.clone());
             let outbound = outbound.clone();
             let sink = Arc::new(AcpEventSink::new(outbound.clone(), session_id.clone()));
             let handler = Arc::new(AcpApprovalHandler::new(
@@ -1072,14 +1087,28 @@ impl AcpDispatcher {
                 self.next_permission_id.clone(),
                 self.permission_timeout,
             ));
+            let connection_turns = connection_turns.clone();
             tokio::spawn(async move {
-                struct SharedTurnGuard(Arc<TurnHandle>);
+                struct SharedTurnGuard(
+                    Arc<TurnHandle>,
+                    Arc<Mutex<HashMap<String, CancellationToken>>>,
+                    String,
+                );
                 impl Drop for SharedTurnGuard {
                     fn drop(&mut self) {
                         self.0.end();
+                        // Prune the finished turn: a long-lived tab must not
+                        // accumulate dead tokens.
+                        if let Ok(mut map) = self.1.lock() {
+                            map.remove(&self.2);
+                        }
                     }
                 }
-                let _guard = SharedTurnGuard(attached.turn.clone());
+                let _guard = SharedTurnGuard(
+                    attached.turn.clone(),
+                    connection_turns.clone(),
+                    session_id.clone(),
+                );
                 let outcome = attached
                     .runner
                     .run_turn_with_io(prompt, token, sink, handler)
@@ -1351,10 +1380,6 @@ pub fn spawn_stdio_writer() -> (AcpOutbound, tokio::task::JoinHandle<()>) {
 
 // ── WebSocket adapter ────────────────────────────────────────────────────────
 
-/// WebSocket inbound adapter: reads text frames as JSON-RPC lines.
-/// Binary frames are reported as malformed lines (parse error) so the
-/// dispatcher can answer and keep serving. Close/None ends the stream.
-/// Ping/Pong frames are skipped (axum answers pings automatically).
 use axum::extract::ws::{Message, WebSocket};
 use futures::stream::SplitSink;
 

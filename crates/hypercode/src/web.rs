@@ -1474,13 +1474,17 @@ async fn load_persisted_sessions(state: &WebState) {
                             command_logs: vec![],
                         });
 
-                    // Create a WebSession from the persisted data
-                    let agent = crate::agent::Agent::new(
+                    // Create a WebSession from the persisted data. The agent
+                    // resumes its history too, or session/load would replay
+                    // nothing and the next prompt would start from blank.
+                    let mut agent = crate::agent::Agent::new(
                         state.agent_config.read().await.clone(),
                         state.backend.read().await.clone(),
                         state.tools.clone(),
                         state.tool_ctx.clone(),
                     );
+                    agent.set_session_store(Some(store.clone()), Some(persisted.id.clone()));
+                    let _ = agent.resume_from_store(store, &persisted.id);
 
                     let session = WebSession {
                         id: persisted.id.clone(),
@@ -4497,7 +4501,13 @@ impl crate::acp::SessionSource for WebSessionSource {
         child_ctx.workspace_root = cwd.to_path_buf();
         child_ctx.sandbox_policy = crate::sandbox::SandboxPolicy::restricted_for_workspace(cwd);
         child_ctx.protected_paths = vec![cwd.join(".git"), cwd.join(".hypercode")];
-        if cwd != self.state.workspace_ctx.workspace_root {
+        let workspace_root = self
+            .state
+            .workspace_ctx
+            .workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| self.state.workspace_ctx.workspace_root.clone());
+        if cwd != workspace_root {
             // A worktree session must not drive the main workspace's LSP.
             child_ctx.lsp = None;
         }
@@ -4579,16 +4589,7 @@ async fn acp_websocket_handler(
         let writer = crate::acp::spawn_ws_writer(rx, sink);
 
         let cwd = state.workspace_ctx.workspace_root.clone();
-        let agent_config = state.agent_config.read().await.clone();
-        let backend = state.backend.read().await.clone();
-        let tools = state.tools.clone();
-        let factory: crate::acp::AgentFactory = Arc::new(move |cwd: PathBuf| {
-            let ctx = ToolContext::new(cwd);
-            Agent::new(agent_config.clone(), backend.clone(), tools.clone(), ctx)
-        });
-
-        let dispatcher = AcpDispatcher::new(factory, state.session_store.clone(), cwd)
-            .with_session_source(Arc::new(WebSessionSource { state }));
+        let dispatcher = AcpDispatcher::from_source(Arc::new(WebSessionSource { state }), cwd);
         dispatcher.serve(&mut inbound, outbound).await;
         let _ = writer.await;
     })
