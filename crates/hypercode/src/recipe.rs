@@ -8,6 +8,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+/// Maximum size of a recipe file in bytes (1 MiB).
+pub const MAX_RECIPE_FILE_BYTES: u64 = 1_048_576;
+
 /// Errors produced while loading, validating, or expanding a recipe.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RecipeError {
@@ -476,9 +479,126 @@ pub fn parse_key_value_args(args: &[&str]) -> HashMap<String, String> {
     map
 }
 
+/// Load and parse a recipe file, rejecting files larger than
+/// [`MAX_RECIPE_FILE_BYTES`].
+pub fn load_recipe_file(path: &Path) -> Result<Recipe, RecipeError> {
+    let metadata = std::fs::metadata(path).map_err(|e| RecipeError::Io {
+        path: path.display().to_string(),
+        message: e.to_string(),
+    })?;
+    if metadata.len() > MAX_RECIPE_FILE_BYTES {
+        return Err(RecipeError::Invalid {
+            recipe: path.display().to_string(),
+            message: format!(
+                "recipe file exceeds the maximum size of {MAX_RECIPE_FILE_BYTES} bytes"
+            ),
+        });
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| RecipeError::Io {
+        path: path.display().to_string(),
+        message: e.to_string(),
+    })?;
+    parse_recipe_yaml(&raw, path)
+}
+
+/// Discover all valid recipes in `<workspace_root>/.hypercode/recipes`,
+/// sorted by title. Invalid files are skipped with a warning on stderr.
+pub fn discover_recipes(workspace_root: &Path) -> Vec<Recipe> {
+    let dir = workspace_root.join(".hypercode/recipes");
+    let mut paths: Vec<PathBuf> = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
+                    .unwrap_or(false)
+            })
+            .collect(),
+        Err(_) => return vec![],
+    };
+    paths.sort();
+    let mut recipes: Vec<Recipe> = paths
+        .iter()
+        .filter_map(|path| match load_recipe_file(path) {
+            Ok(recipe) => Some(recipe),
+            Err(e) => {
+                eprintln!("warning: skipping recipe '{}': {e}", path.display());
+                None
+            }
+        })
+        .collect();
+    recipes.sort_by(|a, b| a.title.cmp(&b.title));
+    recipes
+}
+
+/// Find a recipe by case-insensitive title or file stem of its source path.
+pub fn find_recipe(workspace_root: &Path, name: &str) -> Option<Recipe> {
+    let lowered = name.to_ascii_lowercase();
+    discover_recipes(workspace_root).into_iter().find(|recipe| {
+        recipe.title.to_ascii_lowercase() == lowered
+            || recipe
+                .source_path
+                .as_ref()
+                .and_then(|path| path.file_stem())
+                .and_then(|stem| stem.to_str())
+                .map(|stem| stem.to_ascii_lowercase() == lowered)
+                .unwrap_or(false)
+    })
+}
+
+/// Resolve a recipe spec to a file path. An absolute path or a
+/// workspace-relative path that exists wins; otherwise try
+/// `.hypercode/recipes/<spec>.yaml` then `.yml`.
+pub fn resolve_recipe_path(workspace_root: &Path, spec: &str) -> Result<PathBuf, RecipeError> {
+    let spec_path = PathBuf::from(spec);
+    let candidate = if spec_path.is_absolute() {
+        spec_path
+    } else {
+        workspace_root.join(&spec_path)
+    };
+    if candidate.is_file() {
+        return Ok(candidate);
+    }
+    let dir = workspace_root.join(".hypercode/recipes");
+    for ext in ["yaml", "yml"] {
+        let candidate = dir.join(format!("{spec}.{ext}"));
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(RecipeError::NotFound(spec.to_string()))
+}
+
+/// Format a list of recipes for display.
+pub fn format_recipe_list(recipes: &[Recipe]) -> String {
+    if recipes.is_empty() {
+        return "No recipes found in .hypercode/recipes/".to_string();
+    }
+    let mut out = String::from("Available recipes:\n");
+    for recipe in recipes {
+        let stem = recipe
+            .source_path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(&recipe.title);
+        let params: Vec<&str> = recipe.parameters.iter().map(|p| p.name.as_str()).collect();
+        out.push_str(&format!(
+            "- {stem} ({} params: {}) — {}\n",
+            recipe.parameters.len(),
+            params.join(", "),
+            recipe.description
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
     fn param(
         name: &str,
@@ -668,5 +788,75 @@ sub_recipes:
         let err =
             parse_recipe_yaml("title: [unclosed\n", std::path::Path::new("bad.yaml")).unwrap_err();
         assert!(err.to_string().contains("bad.yaml"), "{err}");
+    }
+
+    #[test]
+    fn test_discover_recipes_yaml_and_yml() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join(".hypercode/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.yaml"), "title: Alpha\ninstructions: do a\n").unwrap();
+        std::fs::write(dir.join("b.yml"), "title: Beta\ninstructions: do b\n").unwrap();
+        std::fs::write(dir.join("ignore.txt"), "nope").unwrap();
+        let recipes = discover_recipes(tmp.path());
+        assert_eq!(
+            recipes.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+            vec!["Alpha", "Beta"]
+        );
+    }
+
+    #[test]
+    fn test_find_recipe_by_stem_and_title() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join(".hypercode/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("pr-review.yaml"),
+            "title: PR Review\ninstructions: x\n",
+        )
+        .unwrap();
+        assert!(find_recipe(tmp.path(), "pr-review").is_some());
+        assert!(find_recipe(tmp.path(), "PR Review").is_some());
+        assert!(find_recipe(tmp.path(), "missing").is_none());
+    }
+
+    #[test]
+    fn test_resolve_recipe_path_by_name_and_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join(".hypercode/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("x.yaml");
+        std::fs::write(&file, "title: X\ninstructions: x\n").unwrap();
+        assert_eq!(resolve_recipe_path(tmp.path(), "x").unwrap(), file);
+        assert_eq!(
+            resolve_recipe_path(tmp.path(), ".hypercode/recipes/x.yaml").unwrap(),
+            file
+        );
+        assert!(matches!(
+            resolve_recipe_path(tmp.path(), "nope"),
+            Err(RecipeError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn test_load_recipe_rejects_oversize_file() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("big.yaml");
+        std::fs::write(&file, "a".repeat(MAX_RECIPE_FILE_BYTES as usize + 1)).unwrap();
+        assert!(load_recipe_file(&file).is_err());
+    }
+
+    #[test]
+    fn test_format_recipe_list() {
+        let recipes = vec![parse_recipe_yaml(
+            "title: A\ndescription: d\ninstructions: x\nparameters:\n  - name: p\n",
+            Path::new("a.yaml"),
+        )
+        .unwrap()];
+        let out = format_recipe_list(&recipes);
+        assert!(
+            out.contains("A") && out.contains("p") && out.contains("d"),
+            "{out}"
+        );
     }
 }
