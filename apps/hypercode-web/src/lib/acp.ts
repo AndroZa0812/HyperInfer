@@ -104,16 +104,18 @@ export class AcpClient {
 		}) as Promise<{ stopReason: string }>;
 	}
 
-	cancel(id: string): void {
+	/// Returns false when the socket could not carry the notification.
+	cancel(id: string): boolean {
 		const msg: JsonRpcNotification = {
 			jsonrpc: '2.0',
 			method: 'session/cancel',
 			params: { sessionId: id }
 		};
-		this.send(msg);
+		return this.send(msg);
 	}
 
-	respondPermission(requestId: number, optionId: string | null): void {
+	/// Returns false when the socket could not carry the reply.
+	respondPermission(requestId: number, optionId: string | null): boolean {
 		const outcome =
 			optionId === null
 				? { outcome: 'cancelled' }
@@ -123,7 +125,7 @@ export class AcpClient {
 			id: requestId,
 			result: { outcome }
 		};
-		this.send(msg);
+		return this.send(msg);
 	}
 
 	close(): void {
