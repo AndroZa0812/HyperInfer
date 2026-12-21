@@ -312,6 +312,124 @@ impl TurnHandle {
     }
 }
 
+/// Runs one turn on a shared session with the ACP IO installed.
+///
+/// Implemented by the layer that owns the session (the web server); acp.rs
+/// stays decoupled from WebSession internals.
+#[async_trait]
+pub trait AttachedTurn: Send + Sync {
+    /// Run a turn, restoring the previous sink/handler afterwards.
+    async fn run_turn_with_io(
+        &self,
+        prompt: String,
+        token: CancellationToken,
+        sink: Arc<dyn crate::agent::EventSink>,
+        handler: Arc<dyn crate::agent::ApprovalHandler>,
+    ) -> Result<crate::agent::TurnOutcome, crate::agent::AgentError>;
+}
+
+/// A session resolved from a shared source: its turn state plus the runner.
+#[derive(Clone)]
+pub struct AttachedSession {
+    /// Turn claim/cancel state, shared with the other clients.
+    pub turn: Arc<TurnHandle>,
+    /// The turn runner bound to the live agent.
+    pub runner: Arc<dyn AttachedTurn>,
+}
+
+/// Shared session lookup: the web server implements this over its own map so
+/// `/api/acp` and the REST handlers drive the SAME sessions.
+#[async_trait]
+pub trait SessionSource: Send + Sync {
+    /// Resolve an existing session id.
+    async fn resolve(&self, id: &str) -> Option<AttachedSession>;
+    /// Create a session rooted at `cwd`; returns its id and handle.
+    async fn create(&self, cwd: &Path) -> Result<(String, AttachedSession), String>;
+    /// Resume a persisted session id.
+    async fn load(&self, id: &str, cwd: &Path) -> Result<AttachedSession, String>;
+}
+
+/// The JSON-RPC outcome of a finished turn (shared by both prompt paths).
+fn turn_reply(
+    id: Value,
+    outcome: Result<crate::agent::TurnOutcome, crate::agent::AgentError>,
+) -> Value {
+    match outcome {
+        Ok(outcome) => response(
+            id,
+            json!({
+                "stopReason": "end_turn",
+                "stepsTaken": outcome.steps_taken,
+                "usage": {
+                    "inputTokens": outcome.total_usage.input_tokens,
+                    "outputTokens": outcome.total_usage.output_tokens
+                }
+            }),
+        ),
+        Err(crate::agent::AgentError::Cancelled) => {
+            response(id, json!({"stopReason": "cancelled"}))
+        }
+        Err(crate::agent::AgentError::MaxStepsExceeded { .. }) => {
+            response(id, json!({"stopReason": "max_turn_requests"}))
+        }
+        Err(crate::agent::AgentError::CostLimitExceeded {
+            current_cost_usd,
+            max_cost_usd,
+        }) => error_response(
+            id,
+            errors::INTERNAL_ERROR,
+            "cost limit exceeded",
+            Some(
+                json!({"kind": "cost_limit", "message": format!("session cost ${current_cost_usd:.4} reached the ${max_cost_usd:.4} limit"), "currentCostUsd": current_cost_usd, "maxCostUsd": max_cost_usd}),
+            ),
+        ),
+        Err(e) => error_response(
+            id,
+            errors::INTERNAL_ERROR,
+            &format!("turn failed: {e}"),
+            Some(json!({"kind": "model_error", "message": e.to_string()})),
+        ),
+    }
+}
+
+/// Swaps the ACP sink and approval handler onto an agent for one turn and
+/// restores the previous pair on drop (panic and cancellation included).
+/// Borrows the agent: the caller already holds its guard, and Drop never locks.
+pub struct IoSwap<'a> {
+    agent: &'a mut crate::agent::Agent,
+    old_sink: Arc<dyn crate::agent::EventSink>,
+    old_handler: Arc<dyn crate::agent::ApprovalHandler>,
+}
+
+impl<'a> IoSwap<'a> {
+    /// Install the ACP IO, capturing what to restore.
+    pub fn new(
+        agent: &'a mut crate::agent::Agent,
+        sink: Arc<dyn crate::agent::EventSink>,
+        handler: Arc<dyn crate::agent::ApprovalHandler>,
+    ) -> Self {
+        let old_sink = agent.swap_event_sink(sink);
+        let old_handler = agent.swap_approval_handler(handler);
+        Self {
+            agent,
+            old_sink,
+            old_handler,
+        }
+    }
+
+    /// The agent under the swapped IO.
+    pub fn agent(&mut self) -> &mut crate::agent::Agent {
+        self.agent
+    }
+}
+
+impl Drop for IoSwap<'_> {
+    fn drop(&mut self) {
+        self.agent.swap_event_sink(self.old_sink.clone());
+        self.agent.swap_approval_handler(self.old_handler.clone());
+    }
+}
+
 /// One loaded ACP session: the agent plus its turn handle.
 pub struct AcpSession {
     /// The agent, one turn at a time.
@@ -442,6 +560,8 @@ pub struct AcpDispatcher {
     next_permission_id: Arc<std::sync::atomic::AtomicI64>,
     /// Timeout for permission requests (default 600s).
     permission_timeout: Duration,
+    /// Shared session lookup (web mode); None keeps the private map.
+    session_source: Option<Arc<dyn SessionSource>>,
 }
 
 impl AcpDispatcher {
@@ -459,12 +579,20 @@ impl AcpDispatcher {
             pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_permission_id: Arc::new(std::sync::atomic::AtomicI64::new(1)),
             permission_timeout: Duration::from_secs(600),
+            session_source: None,
         }
     }
 
     #[cfg(test)]
     pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
         self.permission_timeout = timeout;
+        self
+    }
+
+    /// Resolve sessions through a shared source (the web server's map) so
+    /// `/api/acp` and the REST handlers drive the SAME sessions.
+    pub fn with_session_source(mut self, source: Arc<dyn SessionSource>) -> Self {
+        self.session_source = Some(source);
         self
     }
 
@@ -478,11 +606,14 @@ impl AcpDispatcher {
     /// On close every active turn is cancelled and pending permission requests
     /// are dropped, so their handlers resolve deny.
     pub async fn serve<I: AcpInbound>(&self, inbound: &mut I, outbound: AcpOutbound) {
+        // Turns started by THIS connection only: the shared web map may hold
+        // other clients' turns, which one socket's close must never cancel.
+        let connection_turns: Arc<Mutex<Vec<CancellationToken>>> = Arc::new(Mutex::new(Vec::new()));
         while let Some(line) = inbound.recv().await {
             if line.trim().is_empty() {
                 continue;
             }
-            if let Some(reply) = self.handle_line(&line, &outbound).await {
+            if let Some(reply) = self.handle_line(&line, &outbound, &connection_turns).await {
                 if outbound.send(reply.to_string()).await.is_err() {
                     break;
                 }
@@ -498,12 +629,25 @@ impl AcpDispatcher {
         for session in sessions {
             session.turn.cancel_active();
         }
+        // This connection's detached turns (never another client's).
+        let tokens: Vec<CancellationToken> = {
+            let mut guard = connection_turns.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for token in tokens {
+            token.cancel();
+        }
         // Clear pending permission requests (dropping senders denies awaiting handlers).
         let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         map.clear();
     }
 
-    async fn handle_line(&self, line: &str, outbound: &AcpOutbound) -> Option<Value> {
+    async fn handle_line(
+        &self,
+        line: &str,
+        outbound: &AcpOutbound,
+        connection_turns: &Arc<Mutex<Vec<CancellationToken>>>,
+    ) -> Option<Value> {
         let msg: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(e) => {
@@ -552,10 +696,10 @@ impl AcpDispatcher {
 
         let reply = match method.as_str() {
             "initialize" => Some(self.handle_initialize(id, params)),
-            "session/new" => Some(self.handle_session_new(id, params, outbound)),
+            "session/new" => Some(self.handle_session_new(id, params, outbound).await),
             "session/load" => self.handle_session_load(id, params, outbound).await,
             "session/prompt" => {
-                self.handle_session_prompt(id, params, outbound, is_request)
+                self.handle_session_prompt(id, params, outbound, is_request, connection_turns)
                     .await
             }
             // session/cancel is a NOTIFICATION: no response is written.
@@ -587,7 +731,7 @@ impl AcpDispatcher {
         )
     }
 
-    fn handle_session_new(&self, id: Value, params: Value, outbound: &AcpOutbound) -> Value {
+    async fn handle_session_new(&self, id: Value, params: Value, outbound: &AcpOutbound) -> Value {
         let cwd = match params.get("cwd").and_then(|v| v.as_str()) {
             Some(c) => c,
             None => return error_response(id, errors::INVALID_PARAMS, "missing cwd", None),
@@ -597,6 +741,12 @@ impl AcpDispatcher {
             Ok(p) => p,
             Err(msg) => return error_response(id, errors::INVALID_PARAMS, &msg, None),
         };
+        if let Some(source) = &self.session_source {
+            return match source.create(&cwd).await {
+                Ok((session_id, _attached)) => response(id, json!({"sessionId": session_id})),
+                Err(e) => error_response(id, errors::INTERNAL_ERROR, &e, None),
+            };
+        }
         let mut agent = (self.factory)(cwd.clone());
         let session_id = uuid::Uuid::new_v4().to_string();
         // Persist the session so it stays resumable (CLI and ACP alike).
@@ -669,6 +819,12 @@ impl AcpDispatcher {
             Ok(p) => p,
             Err(msg) => return Some(error_response(id, errors::INVALID_PARAMS, &msg, None)),
         };
+        if let Some(source) = &self.session_source {
+            return match source.load(&session_id, &cwd).await {
+                Ok(_attached) => Some(response(id, json!({}))),
+                Err(e) => Some(error_response(id, errors::INVALID_PARAMS, &e, None)),
+            };
+        }
 
         // Never resume over a running turn.
         {
@@ -819,6 +975,7 @@ impl AcpDispatcher {
         params: Value,
         outbound: &AcpOutbound,
         is_request: bool,
+        connection_turns: &Arc<Mutex<Vec<CancellationToken>>>,
     ) -> Option<Value> {
         let session_id = match params.get("sessionId").and_then(|v| v.as_str()) {
             Some(s) => s.to_string(),
@@ -831,6 +988,60 @@ impl AcpDispatcher {
                 ))
             }
         };
+
+        // Shared-source mode (web): the live session comes from the web map.
+        if let Some(source) = &self.session_source {
+            let Some(attached) = source.resolve(&session_id).await else {
+                return Some(error_response(
+                    id,
+                    errors::INVALID_PARAMS,
+                    &format!("session '{session_id}' not found"),
+                    None,
+                ));
+            };
+            let prompt = flatten_prompt(&params);
+            if prompt.trim().is_empty() {
+                return Some(error_response(
+                    id,
+                    errors::INVALID_PARAMS,
+                    "empty prompt",
+                    None,
+                ));
+            }
+            let Some(token) = attached.turn.begin() else {
+                return Some(error_response(
+                    id,
+                    errors::SERVER_ERROR_BUSY,
+                    "session already has a running turn",
+                    None,
+                ));
+            };
+            connection_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(token.clone());
+            let outbound = outbound.clone();
+            let sink = Arc::new(AcpEventSink::new(outbound.clone(), session_id.clone()));
+            let handler = Arc::new(AcpApprovalHandler::new(
+                outbound.clone(),
+                session_id.clone(),
+                self.pending.clone(),
+                self.next_permission_id.clone(),
+                self.permission_timeout,
+            ));
+            tokio::spawn(async move {
+                let outcome = attached
+                    .runner
+                    .run_turn_with_io(prompt, token, sink, handler)
+                    .await;
+                attached.turn.end();
+                if is_request {
+                    let _ = outbound.send(turn_reply(id, outcome).to_string()).await;
+                }
+            });
+            return None;
+        }
+
         let session = self
             .sessions
             .lock()
@@ -882,42 +1093,7 @@ impl AcpDispatcher {
             let mut agent = session.agent.lock().await;
             let outcome = agent.run_turn_with_cancel(prompt, token).await;
             drop(agent);
-            let reply = match outcome {
-                Ok(outcome) => response(
-                    id,
-                    json!({
-                        "stopReason": "end_turn",
-                        "stepsTaken": outcome.steps_taken,
-                        "usage": {
-                            "inputTokens": outcome.total_usage.input_tokens,
-                            "outputTokens": outcome.total_usage.output_tokens
-                        }
-                    }),
-                ),
-                Err(crate::agent::AgentError::Cancelled) => {
-                    response(id, json!({"stopReason": "cancelled"}))
-                }
-                Err(crate::agent::AgentError::MaxStepsExceeded { .. }) => {
-                    response(id, json!({"stopReason": "max_turn_requests"}))
-                }
-                Err(crate::agent::AgentError::CostLimitExceeded {
-                    current_cost_usd,
-                    max_cost_usd,
-                }) => error_response(
-                    id,
-                    errors::INTERNAL_ERROR,
-                    "cost limit exceeded",
-                    Some(
-                        json!({"kind": "cost_limit", "message": format!("session cost ${current_cost_usd:.4} reached the ${max_cost_usd:.4} limit"), "currentCostUsd": current_cost_usd, "maxCostUsd": max_cost_usd}),
-                    ),
-                ),
-                Err(e) => error_response(
-                    id,
-                    errors::INTERNAL_ERROR,
-                    &format!("turn failed: {e}"),
-                    Some(json!({"kind": "model_error", "message": e.to_string()})),
-                ),
-            };
+            let reply = turn_reply(id, outcome);
             if is_request {
                 let _ = outbound.send(reply.to_string()).await;
             }
