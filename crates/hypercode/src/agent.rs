@@ -694,6 +694,19 @@ impl Agent {
         self.config.verification_gates = gates;
     }
 
+    /// Swap the event sink, returning the previous one.
+    pub fn swap_event_sink(&mut self, sink: Arc<dyn EventSink>) -> Arc<dyn EventSink> {
+        std::mem::replace(&mut self.event_sink, sink)
+    }
+
+    /// Swap the approval handler, returning the previous one.
+    pub fn swap_approval_handler(
+        &mut self,
+        handler: Arc<dyn ApprovalHandler>,
+    ) -> Arc<dyn ApprovalHandler> {
+        std::mem::replace(&mut self.approval_handler, handler)
+    }
+
     /// Discover workspace context (`AGENTS.md`, `CLAUDE.md`, `.hypercode.md`, shallow file tree)
     /// from `tool_ctx.workspace_root` and enrich the agent's system prompt.
     pub fn with_workspace_context(self) -> Self {

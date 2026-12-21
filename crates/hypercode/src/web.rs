@@ -5,6 +5,7 @@
 //! strict localhost `Origin` checks. Serves the embedded SvelteKit UI
 //! (`apps/hypercode-web`) when compiled with `--features embedded-web`.
 
+use crate::acp::{AcpDispatcher, WsInbound};
 use crate::agent::{
     Agent, AgentConfig, AgentEvent, ApprovalHandler, ChatBackend, EventSink, NoopEventSink,
     RejectAllHandler,
@@ -29,6 +30,7 @@ use crate::tool::{ToolContext, ToolRegistry};
 use crate::workflows::{discover_workflows, find_workflow, render_workflow};
 use crate::worktree::WorktreeManager;
 use async_trait::async_trait;
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Request, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -46,7 +48,6 @@ use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const AUTH_COOKIE_NAME: &str = "hypercode_web_token";
@@ -549,7 +550,6 @@ pub(crate) struct WebSession {
     command_logs: Vec<WebToolExecution>,
     subagents: Vec<SubagentStatusEntry>,
     agent: Agent,
-    active_cancel: Option<CancellationToken>,
     /// Build approval policy (preserved across mode cycling).
     build_approval_mode: crate::agent::ApprovalMode,
     /// Files mutated during the last turn (for scope=last_turn diffs).
@@ -751,6 +751,9 @@ pub(crate) struct WebState {
     pub(crate) workspace_ctx: WorkspaceContext,
     pub(crate) mcp_manager: Arc<McpManager>,
     pub(crate) sessions: RwLock<HashMap<String, Arc<Mutex<WebSession>>>>,
+    /// Turn state per session id, deliberately OUTSIDE WebSession so cancel and
+    /// busy checks never wait on a session lock held by a running turn.
+    pub(crate) turns: RwLock<HashMap<String, Arc<crate::acp::TurnHandle>>>,
     pub(crate) approvals: RwLock<HashMap<String, PendingApproval>>,
     pub(crate) config_store: ConfigStore,
     pub(crate) model_cache: crate::models::ModelDiscoveryCache,
@@ -813,6 +816,7 @@ impl WebServer {
                 workspace_ctx,
                 mcp_manager,
                 sessions: RwLock::new(HashMap::new()),
+                turns: RwLock::new(HashMap::new()),
                 approvals: RwLock::new(HashMap::new()),
                 config_store,
                 model_cache: crate::models::ModelDiscoveryCache::default(),
@@ -968,6 +972,7 @@ impl WebServer {
             .route("/api/gates/run", post(run_gates_handler))
             .route("/api/workflows", get(list_workflows_handler))
             .route("/api/workflows/{name}/run", post(run_workflow_handler))
+            .route("/api/acp", get(acp_websocket_handler))
             .layer(middleware::from_fn_with_state(
                 self.state.clone(),
                 web_auth_middleware,
@@ -987,6 +992,9 @@ impl WebServer {
 
     /// Serve strictly on `127.0.0.1:<port>`.
     pub async fn serve_localhost(&self, port: u16) -> Result<(), String> {
+        // initialize advertises loadSession; a persisted id must be in memory
+        // before any ACP client can ask for it.
+        load_persisted_sessions(&self.state).await;
         let bind_addr = format!("127.0.0.1:{}", port);
         let listener = tokio::net::TcpListener::bind(&bind_addr)
             .await
@@ -1466,13 +1474,17 @@ async fn load_persisted_sessions(state: &WebState) {
                             command_logs: vec![],
                         });
 
-                    // Create a WebSession from the persisted data
-                    let agent = crate::agent::Agent::new(
+                    // Create a WebSession from the persisted data. The agent
+                    // resumes its history too, or session/load would replay
+                    // nothing and the next prompt would start from blank.
+                    let mut agent = crate::agent::Agent::new(
                         state.agent_config.read().await.clone(),
                         state.backend.read().await.clone(),
                         state.tools.clone(),
                         state.tool_ctx.clone(),
                     );
+                    agent.set_session_store(Some(store.clone()), Some(persisted.id.clone()));
+                    let _ = agent.resume_from_store(store, &persisted.id);
 
                     let session = WebSession {
                         id: persisted.id.clone(),
@@ -1483,7 +1495,6 @@ async fn load_persisted_sessions(state: &WebState) {
                         command_logs: ui_state.command_logs,
                         subagents: vec![],
                         running: false,
-                        active_cancel: None,
                         build_approval_mode: crate::agent::ApprovalMode::SmartSandbox,
                         last_turn_files: vec![],
                         turn_message_offsets: HashMap::new(),
@@ -1493,11 +1504,17 @@ async fn load_persisted_sessions(state: &WebState) {
                         gate_results: Vec::new(),
                     };
 
+                    let sid = persisted.id.clone();
                     state
                         .sessions
                         .write()
                         .await
-                        .insert(persisted.id, Arc::new(Mutex::new(session)));
+                        .insert(sid.clone(), Arc::new(Mutex::new(session)));
+                    state
+                        .turns
+                        .write()
+                        .await
+                        .insert(sid, Arc::new(crate::acp::TurnHandle::new()));
                 }
             }
         }
@@ -1606,7 +1623,6 @@ async fn create_session_handler(
         command_logs: Vec::new(),
         subagents: Vec::new(),
         agent,
-        active_cancel: None,
         build_approval_mode: state.agent_config.read().await.approval_mode,
         last_turn_files: Vec::new(),
         turn_message_offsets: HashMap::new(),
@@ -1622,6 +1638,11 @@ async fn create_session_handler(
         .write()
         .await
         .insert(id.clone(), session_arc.clone());
+    state
+        .turns
+        .write()
+        .await
+        .insert(id.clone(), Arc::new(crate::acp::TurnHandle::new()));
 
     // Persist the new session to the store
     {
@@ -1855,12 +1876,11 @@ async fn cancel_session_handler(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
 ) -> Response {
-    let session_arc = match state.sessions.read().await.get(&id).cloned() {
-        Some(arc) => arc,
-        None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
-    };
+    if !state.sessions.read().await.contains_key(&id) {
+        return (StatusCode::NOT_FOUND, "Session not found").into_response();
+    }
 
-    // Deny any pending approvals for this session so blocked turns unwind immediately.
+    // Cancel through the turn map: a running turn holds the session lock.
     let mut approvals = state.approvals.write().await;
     let to_remove: Vec<String> = approvals
         .iter()
@@ -1874,9 +1894,10 @@ async fn cancel_session_handler(
     }
     drop(approvals);
 
-    let s = session_arc.lock().await;
-    if let Some(ref cancel) = s.active_cancel {
-        cancel.cancel();
+    // Never touch the session lock: a running turn holds it.
+    let turn = state.turns.read().await.get(&id).cloned();
+    if let Some(turn) = turn {
+        turn.cancel_active();
     }
     Json(serde_json::json!({ "cancelled": true })).into_response()
 }
@@ -2924,6 +2945,30 @@ async fn send_message_handler(
     let session_id = id.clone();
 
     tokio::spawn(async move {
+        // Claim the turn BEFORE waiting on the session lock: a running turn
+        // holds that lock, so a busy check after it would merely queue.
+        let turn = state_clone.turns.read().await.get(&session_id).cloned();
+        let Some(turn) = turn else {
+            let _ = tx.send(WebStreamEvent::Error {
+                message: "Session not found".to_string(),
+            });
+            return;
+        };
+        // Atomic claim: is_busy() + begin() would race two concurrent sends.
+        let Some(cancel) = turn.begin() else {
+            let _ = tx.send(WebStreamEvent::Error {
+                message: "Session is busy".to_string(),
+            });
+            return;
+        };
+        struct TurnClaim(Arc<crate::acp::TurnHandle>);
+        impl Drop for TurnClaim {
+            fn drop(&mut self) {
+                self.0.end();
+            }
+        }
+        let _claim = TurnClaim(turn);
+
         let mut session = session_arc.lock().await;
         if session.title == "New Session" {
             let title_source = if prompt.is_empty() {
@@ -3080,9 +3125,6 @@ async fn send_message_handler(
             });
         }
 
-        let cancel = CancellationToken::new();
-        session.active_cancel = Some(cancel.clone());
-
         let tool_events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let last_turn_files = Arc::new(std::sync::Mutex::new(Vec::new()));
         session.agent.set_event_sink(WebEventSink {
@@ -3120,7 +3162,6 @@ async fn send_message_handler(
                 .await
         };
         session.running = false;
-        session.active_cancel = None;
         // Release per-turn channel senders so the SSE stream closes cleanly.
         session.agent.set_event_sink(NoopEventSink);
         session.agent.set_approval_handler(RejectAllHandler);
@@ -3913,7 +3954,6 @@ async fn fork_session_handler(
         command_logs: Vec::new(),
         subagents: Vec::new(),
         agent: new_agent,
-        active_cancel: None,
         build_approval_mode: s.build_approval_mode,
         last_turn_files: Vec::new(),
         turn_message_offsets: HashMap::new(),
@@ -3928,6 +3968,11 @@ async fn fork_session_handler(
         .write()
         .await
         .insert(new_id.clone(), Arc::new(Mutex::new(new_session)));
+    state
+        .turns
+        .write()
+        .await
+        .insert(new_id.clone(), Arc::new(crate::acp::TurnHandle::new()));
 
     (
         StatusCode::CREATED,
@@ -4344,6 +4389,210 @@ async fn run_workflow_handler(
             Json(serde_json::json!({ "error": format!("workflow '{}' not found", name) })),
         )),
     }
+}
+
+// ── ACP WebSocket transport ──────────────────────────────────────────────────
+
+/// Resolves ACP session ids to the SAME sessions the REST handlers use.
+struct WebSessionSource {
+    state: Arc<WebState>,
+}
+
+/// One turn on a live web session with the ACP IO swapped in.
+struct WebTurnRunner {
+    state: Arc<WebState>,
+    session: Arc<Mutex<WebSession>>,
+}
+
+#[async_trait]
+impl crate::acp::AttachedTurn for WebTurnRunner {
+    async fn run_turn_with_io(
+        &self,
+        prompt: String,
+        token: tokio_util::sync::CancellationToken,
+        sink: Arc<dyn crate::agent::EventSink>,
+        handler: Arc<dyn crate::agent::ApprovalHandler>,
+    ) -> Result<crate::agent::TurnOutcome, crate::agent::AgentError> {
+        let mut session = self.session.lock().await;
+        session.running = true;
+
+        // Same bookkeeping as a REST turn: offsets, then the user message.
+        let next_turn = session.agent.turn_counter() + 1;
+        let msg_len = session.messages.len();
+        let hist_len = session.agent.history().len();
+        session.turn_message_offsets.insert(next_turn, msg_len);
+        session.message_history_offsets.insert(msg_len, hist_len);
+        session.messages.push(WebChatMessage {
+            id: Uuid::new_v4().to_string(),
+            role: "user".to_string(),
+            content: prompt.clone(),
+            timestamp: Utc::now(),
+            tool_events: Vec::new(),
+            attachments: Vec::new(),
+            image_names: Vec::new(),
+            branch_index: None,
+            branch_count: None,
+        });
+
+        let outcome = {
+            // Scoped so the swap (and its restore) ends before the bookkeeping.
+            let mut io = crate::acp::IoSwap::new(&mut session.agent, sink, handler);
+            io.agent().run_turn_with_cancel(prompt, token).await
+        };
+        session.running = false;
+
+        if let Ok(turn) = &outcome {
+            session.messages.push(WebChatMessage {
+                id: Uuid::new_v4().to_string(),
+                role: "assistant".to_string(),
+                content: turn.final_response.clone(),
+                timestamp: Utc::now(),
+                tool_events: Vec::new(),
+                attachments: Vec::new(),
+                image_names: Vec::new(),
+                branch_index: None,
+                branch_count: None,
+            });
+            // REST persists only successful turns too.
+            let session_id = session.id.clone();
+            persist_web_session(&self.state, &session_id, &session).await;
+        }
+        // Match the REST path's end-of-turn posture: fail closed once the
+        // ACP handler is gone (the swap already restored the previous pair).
+        session
+            .agent
+            .set_approval_handler(crate::agent::RejectAllHandler);
+        outcome
+    }
+
+    async fn history(&self) -> Option<Vec<hyperinfer_core::ChatMessage>> {
+        // try_lock: a running turn holds this lock, and waiting here would
+        // deadlock the read loop that must service its permission replies.
+        self.session
+            .try_lock()
+            .ok()
+            .map(|session| session.agent.history().to_vec())
+    }
+}
+
+#[async_trait]
+impl crate::acp::SessionSource for WebSessionSource {
+    async fn resolve(&self, id: &str) -> Option<crate::acp::AttachedSession> {
+        let session = self.state.sessions.read().await.get(id).cloned()?;
+        let turn = self.state.turns.read().await.get(id).cloned()?;
+        Some(crate::acp::AttachedSession {
+            turn,
+            runner: Arc::new(WebTurnRunner {
+                state: self.state.clone(),
+                session,
+            }),
+        })
+    }
+
+    async fn create(
+        &self,
+        cwd: &std::path::Path,
+    ) -> Result<(String, crate::acp::AttachedSession), String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let created_at = Utc::now();
+        // Keep the configured context (sandbox runner, LSP, output filters)
+        // and only re-root it at this session's cwd - same rule as the CLI.
+        let mut child_ctx = self.state.tool_ctx.clone();
+        child_ctx.workspace_root = cwd.to_path_buf();
+        child_ctx.sandbox_policy = crate::sandbox::SandboxPolicy::restricted_for_workspace(cwd);
+        child_ctx.protected_paths = vec![cwd.join(".git"), cwd.join(".hypercode")];
+        let workspace_root = self
+            .state
+            .workspace_ctx
+            .workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| self.state.workspace_ctx.workspace_root.clone());
+        if cwd != workspace_root {
+            // A worktree session must not drive the main workspace's LSP.
+            child_ctx.lsp = None;
+        }
+        let ws = crate::context::WorkspaceContext::discover(cwd);
+        let mut agent = Agent::new(
+            self.state.agent_config.read().await.clone(),
+            self.state.backend.read().await.clone(),
+            self.state.tools.clone(),
+            child_ctx,
+        )
+        .with_mcp_manager(self.state.mcp_manager.clone())
+        .with_discovered_context(&ws)
+        .with_session_id(id.clone());
+        if let Some(store) = &self.state.session_store {
+            agent.set_session_store(Some(store.clone()), Some(id.clone()));
+        }
+        let session = WebSession {
+            id: id.clone(),
+            title: "ACP Session".to_string(),
+            created_at,
+            running: false,
+            messages: Vec::new(),
+            command_logs: Vec::new(),
+            subagents: Vec::new(),
+            agent,
+            build_approval_mode: self.state.agent_config.read().await.approval_mode,
+            last_turn_files: Vec::new(),
+            turn_message_offsets: HashMap::new(),
+            message_history_offsets: HashMap::new(),
+            branches: HashMap::new(),
+            worktree: None,
+            gate_results: Vec::new(),
+        };
+        let session_arc = Arc::new(Mutex::new(session));
+        self.state
+            .sessions
+            .write()
+            .await
+            .insert(id.clone(), session_arc.clone());
+        let turn = Arc::new(crate::acp::TurnHandle::new());
+        self.state
+            .turns
+            .write()
+            .await
+            .insert(id.clone(), turn.clone());
+        Ok((
+            id,
+            crate::acp::AttachedSession {
+                turn,
+                runner: Arc::new(WebTurnRunner {
+                    state: self.state.clone(),
+                    session: session_arc,
+                }),
+            },
+        ))
+    }
+
+    async fn load(
+        &self,
+        id: &str,
+        _cwd: &std::path::Path,
+    ) -> Result<crate::acp::AttachedSession, String> {
+        self.resolve(id)
+            .await
+            .ok_or_else(|| format!("session '{id}' is not loaded"))
+    }
+}
+
+async fn acp_websocket_handler(
+    State(state): State<Arc<WebState>>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| async move {
+        use futures::StreamExt;
+        let (sink, stream) = socket.split();
+        let mut inbound = WsInbound::new(stream);
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let outbound = crate::acp::AcpOutbound::new(tx);
+        let writer = crate::acp::spawn_ws_writer(rx, sink);
+
+        let cwd = state.workspace_ctx.workspace_root.clone();
+        let dispatcher = AcpDispatcher::from_source(Arc::new(WebSessionSource { state }), cwd);
+        dispatcher.serve(&mut inbound, outbound).await;
+        let _ = writer.await;
+    })
 }
 
 async fn read_git_branch(root: &std::path::Path) -> Option<String> {
@@ -6177,5 +6426,184 @@ mod tests {
         assert_eq!(messages[1]["branch_index"].as_i64(), Some(1));
 
         drop(server);
+    }
+
+    // ── ACP WebSocket transport tests ────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_api_acp_requires_auth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, test_server, _token, _backend) = test_web_server(tmp.path());
+
+        // No auth -> 401 (not an upgrade)
+        let resp = test_server.get("/api/acp").await;
+        resp.assert_status(StatusCode::UNAUTHORIZED);
+
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn test_api_acp_initialize_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        use futures::{SinkExt, StreamExt};
+        let (server, _test_server, token, _backend) = test_web_server(tmp.path());
+
+        // Get the WebSocket URL from the test server
+
+        // Connect with auth cookie
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = server.router();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let uri: axum::http::Uri = format!("ws://{addr}/api/acp").parse().unwrap();
+        let req = tokio_tungstenite::tungstenite::ClientRequestBuilder::new(uri)
+            .with_header("Authorization", format!("Bearer {token}"));
+        let (mut stream, _resp) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("failed to connect to ACP WebSocket");
+
+        // Send initialize request
+        let init_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "1",
+                "clientInfo": { "name": "test-client", "version": "0.0.1" }
+            }
+        });
+        stream
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                init_req.to_string().into(),
+            ))
+            .await
+            .expect("failed to send initialize");
+
+        // Receive response
+        let msg = stream
+            .next()
+            .await
+            .expect("no message")
+            .expect("error receiving");
+        let text = match msg {
+            tokio_tungstenite::tungstenite::Message::Text(t) => t,
+            other => panic!("expected text message, got {:?}", other),
+        };
+        let resp: serde_json::Value = serde_json::from_str(&text).expect("invalid JSON");
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], 1);
+        assert_eq!(resp["result"]["protocolVersion"], 1);
+
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn test_ws_malformed_frame_keeps_serving() {
+        let tmp = tempfile::tempdir().unwrap();
+        use futures::{SinkExt, StreamExt};
+        let (server, _test_server, token, _backend) = test_web_server(tmp.path());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = server.router();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let uri: axum::http::Uri = format!("ws://{addr}/api/acp").parse().unwrap();
+        let req = tokio_tungstenite::tungstenite::ClientRequestBuilder::new(uri)
+            .with_header("Authorization", format!("Bearer {token}"));
+        let (mut stream, _resp) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("failed to connect to ACP WebSocket");
+
+        // Send garbage text -> parse error
+        stream
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                "not valid json".into(),
+            ))
+            .await
+            .expect("failed to send garbage");
+
+        let msg = stream
+            .next()
+            .await
+            .expect("no message")
+            .expect("error receiving");
+        let text = match msg {
+            tokio_tungstenite::tungstenite::Message::Text(t) => t,
+            other => panic!("expected text message, got {:?}", other),
+        };
+        let err_resp: serde_json::Value = serde_json::from_str(&text).expect("invalid JSON");
+        assert_eq!(err_resp["jsonrpc"], "2.0");
+        assert_eq!(err_resp["id"], serde_json::Value::Null);
+        assert_eq!(err_resp["error"]["code"], -32700);
+
+        // Now send a valid initialize -> should succeed
+        let init_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "1",
+                "clientInfo": { "name": "test-client", "version": "0.0.1" }
+            }
+        });
+        stream
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                init_req.to_string().into(),
+            ))
+            .await
+            .expect("failed to send initialize");
+
+        let msg = stream
+            .next()
+            .await
+            .expect("no message")
+            .expect("error receiving");
+        let text = match msg {
+            tokio_tungstenite::tungstenite::Message::Text(t) => t,
+            other => panic!("expected text message, got {:?}", other),
+        };
+        let ok_resp: serde_json::Value = serde_json::from_str(&text).expect("invalid JSON");
+        assert_eq!(ok_resp["jsonrpc"], "2.0");
+        assert_eq!(ok_resp["id"], 2);
+        assert_eq!(ok_resp["result"]["protocolVersion"], 1);
+
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn test_acp_created_session_visible_to_rest_and_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, test_server, token, _backend) = test_web_server(tmp.path());
+
+        use crate::acp::SessionSource;
+        let source = WebSessionSource {
+            state: server.state.clone(),
+        };
+        let (id, attached) = source.create(tmp.path()).await.unwrap();
+
+        // REST sees the ACP-created session immediately: one map, no fork.
+        let resp = test_server
+            .get("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        resp.assert_status_ok();
+        let list: serde_json::Value = resp.json();
+        assert!(
+            list.as_array().unwrap().iter().any(|s| s["id"] == id),
+            "ACP session must be visible over REST"
+        );
+
+        // Shared busy semantics across clients.
+        let _first = attached.turn.begin().expect("first claim wins");
+        assert!(
+            attached.turn.begin().is_none(),
+            "a second client must be busy"
+        );
+        attached.turn.end();
+
+        // And the source resolves the same session back.
+        let resolved = source.resolve(&id).await.expect("resolvable");
+        assert!(resolved.turn.begin().is_some(), "turn is free again");
+        resolved.turn.end();
     }
 }
