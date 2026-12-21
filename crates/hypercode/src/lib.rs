@@ -15,6 +15,7 @@ pub mod init;
 pub mod lsp;
 pub mod models;
 pub mod probe;
+pub mod recipe;
 pub mod session;
 pub mod session_picker;
 pub mod skills_staging;

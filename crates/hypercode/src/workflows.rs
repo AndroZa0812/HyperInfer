@@ -133,25 +133,11 @@ pub fn render_workflow(
 }
 
 /// Parse `key=value` argument tokens into a HashMap.
+///
+/// Delegates to [`crate::recipe::parse_key_value_args`], which owns the
+/// canonical implementation.
 pub fn parse_key_value_args(args: &[&str]) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for arg in args {
-        if let Some(eq_pos) = arg.find('=') {
-            let key = &arg[..eq_pos];
-            let value = &arg[eq_pos + 1..];
-            let value = value.trim();
-            let value = if value.len() >= 2
-                && ((value.starts_with('"') && value.ends_with('"'))
-                    || (value.starts_with('\'') && value.ends_with('\'')))
-            {
-                value[1..value.len() - 1].to_string()
-            } else {
-                value.to_string()
-            };
-            map.insert(key.to_string(), value);
-        }
-    }
-    map
+    crate::recipe::parse_key_value_args(args)
 }
 
 #[cfg(test)]
