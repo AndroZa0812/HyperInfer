@@ -46,7 +46,6 @@ use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const AUTH_COOKIE_NAME: &str = "hypercode_web_token";
@@ -549,7 +548,6 @@ pub(crate) struct WebSession {
     command_logs: Vec<WebToolExecution>,
     subagents: Vec<SubagentStatusEntry>,
     agent: Agent,
-    active_cancel: Option<CancellationToken>,
     /// Build approval policy (preserved across mode cycling).
     build_approval_mode: crate::agent::ApprovalMode,
     /// Files mutated during the last turn (for scope=last_turn diffs).
@@ -751,6 +749,9 @@ pub(crate) struct WebState {
     pub(crate) workspace_ctx: WorkspaceContext,
     pub(crate) mcp_manager: Arc<McpManager>,
     pub(crate) sessions: RwLock<HashMap<String, Arc<Mutex<WebSession>>>>,
+    /// Turn state per session id, deliberately OUTSIDE WebSession so cancel and
+    /// busy checks never wait on a session lock held by a running turn.
+    pub(crate) turns: RwLock<HashMap<String, Arc<crate::acp::TurnHandle>>>,
     pub(crate) approvals: RwLock<HashMap<String, PendingApproval>>,
     pub(crate) config_store: ConfigStore,
     pub(crate) model_cache: crate::models::ModelDiscoveryCache,
@@ -813,6 +814,7 @@ impl WebServer {
                 workspace_ctx,
                 mcp_manager,
                 sessions: RwLock::new(HashMap::new()),
+                turns: RwLock::new(HashMap::new()),
                 approvals: RwLock::new(HashMap::new()),
                 config_store,
                 model_cache: crate::models::ModelDiscoveryCache::default(),
@@ -1483,7 +1485,6 @@ async fn load_persisted_sessions(state: &WebState) {
                         command_logs: ui_state.command_logs,
                         subagents: vec![],
                         running: false,
-                        active_cancel: None,
                         build_approval_mode: crate::agent::ApprovalMode::SmartSandbox,
                         last_turn_files: vec![],
                         turn_message_offsets: HashMap::new(),
@@ -1493,11 +1494,17 @@ async fn load_persisted_sessions(state: &WebState) {
                         gate_results: Vec::new(),
                     };
 
+                    let sid = persisted.id.clone();
                     state
                         .sessions
                         .write()
                         .await
-                        .insert(persisted.id, Arc::new(Mutex::new(session)));
+                        .insert(sid.clone(), Arc::new(Mutex::new(session)));
+                    state
+                        .turns
+                        .write()
+                        .await
+                        .insert(sid, Arc::new(crate::acp::TurnHandle::new()));
                 }
             }
         }
@@ -1606,7 +1613,6 @@ async fn create_session_handler(
         command_logs: Vec::new(),
         subagents: Vec::new(),
         agent,
-        active_cancel: None,
         build_approval_mode: state.agent_config.read().await.approval_mode,
         last_turn_files: Vec::new(),
         turn_message_offsets: HashMap::new(),
@@ -1622,6 +1628,11 @@ async fn create_session_handler(
         .write()
         .await
         .insert(id.clone(), session_arc.clone());
+    state
+        .turns
+        .write()
+        .await
+        .insert(id.clone(), Arc::new(crate::acp::TurnHandle::new()));
 
     // Persist the new session to the store
     {
@@ -1855,12 +1866,11 @@ async fn cancel_session_handler(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
 ) -> Response {
-    let session_arc = match state.sessions.read().await.get(&id).cloned() {
-        Some(arc) => arc,
-        None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
-    };
+    if !state.sessions.read().await.contains_key(&id) {
+        return (StatusCode::NOT_FOUND, "Session not found").into_response();
+    }
 
-    // Deny any pending approvals for this session so blocked turns unwind immediately.
+    // Cancel through the turn map: a running turn holds the session lock.
     let mut approvals = state.approvals.write().await;
     let to_remove: Vec<String> = approvals
         .iter()
@@ -1874,9 +1884,10 @@ async fn cancel_session_handler(
     }
     drop(approvals);
 
-    let s = session_arc.lock().await;
-    if let Some(ref cancel) = s.active_cancel {
-        cancel.cancel();
+    // Never touch the session lock: a running turn holds it.
+    let turn = state.turns.read().await.get(&id).cloned();
+    if let Some(turn) = turn {
+        turn.cancel_active();
     }
     Json(serde_json::json!({ "cancelled": true })).into_response()
 }
@@ -2924,6 +2935,30 @@ async fn send_message_handler(
     let session_id = id.clone();
 
     tokio::spawn(async move {
+        // Claim the turn BEFORE waiting on the session lock: a running turn
+        // holds that lock, so a busy check after it would merely queue.
+        let turn = state_clone.turns.read().await.get(&session_id).cloned();
+        let Some(turn) = turn else {
+            let _ = tx.send(WebStreamEvent::Error {
+                message: "Session not found".to_string(),
+            });
+            return;
+        };
+        if turn.is_busy() {
+            let _ = tx.send(WebStreamEvent::Error {
+                message: "Session is busy".to_string(),
+            });
+            return;
+        }
+        let cancel = turn.begin().expect("checked above");
+        struct TurnClaim(Arc<crate::acp::TurnHandle>);
+        impl Drop for TurnClaim {
+            fn drop(&mut self) {
+                self.0.end();
+            }
+        }
+        let _claim = TurnClaim(turn);
+
         let mut session = session_arc.lock().await;
         if session.title == "New Session" {
             let title_source = if prompt.is_empty() {
@@ -3080,9 +3115,6 @@ async fn send_message_handler(
             });
         }
 
-        let cancel = CancellationToken::new();
-        session.active_cancel = Some(cancel.clone());
-
         let tool_events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let last_turn_files = Arc::new(std::sync::Mutex::new(Vec::new()));
         session.agent.set_event_sink(WebEventSink {
@@ -3120,7 +3152,6 @@ async fn send_message_handler(
                 .await
         };
         session.running = false;
-        session.active_cancel = None;
         // Release per-turn channel senders so the SSE stream closes cleanly.
         session.agent.set_event_sink(NoopEventSink);
         session.agent.set_approval_handler(RejectAllHandler);
@@ -3913,7 +3944,6 @@ async fn fork_session_handler(
         command_logs: Vec::new(),
         subagents: Vec::new(),
         agent: new_agent,
-        active_cancel: None,
         build_approval_mode: s.build_approval_mode,
         last_turn_files: Vec::new(),
         turn_message_offsets: HashMap::new(),
