@@ -5,9 +5,11 @@
 
 use crate::agent::{Agent, ApprovalMode};
 use crate::checkpoint::CheckpointScope;
-use crate::cli::{run_config_command, ConfigCommand};
+use crate::cli::{run_config_command, run_recipe_plan, ConfigCommand};
 use crate::config::ConfigStore;
+use crate::mcp::{McpFileConfig, McpManager};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Metadata for a single slash command.
 #[derive(Debug, Clone)]
@@ -145,6 +147,12 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
         usage: "/skills [name|diff|approve|reject]",
     },
     SlashCommandSpec {
+        name: "recipe",
+        aliases: &[],
+        description: "List or run .hypercode/recipes/*.yaml recipes",
+        usage: "/recipe [list|<name> key=value ...]",
+    },
+    SlashCommandSpec {
         name: "docs",
         aliases: &["conventions"],
         description: "Show bundled .hypercode/ conventions reference docs or load a skill",
@@ -203,6 +211,10 @@ pub enum ReplCommand {
         action: Option<String>,
     },
     Workflow {
+        name: Option<String>,
+        args: Vec<String>,
+    },
+    Recipe {
         name: Option<String>,
         args: Vec<String>,
     },
@@ -455,6 +467,12 @@ impl ReplCommand {
                 let name = parts.get(1).map(|s| s.to_string());
                 let args = parts.iter().skip(2).map(|s| s.to_string()).collect();
                 ReplCommand::Workflow { name, args }
+            }
+            "recipe" => {
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                let name = parts.get(1).map(|s| s.to_string());
+                let args = parts.iter().skip(2).map(|s| s.to_string()).collect();
+                ReplCommand::Recipe { name, args }
             }
             "docs" | "conventions" => {
                 let topic = parts.get(1).map(|s| s.to_string());
@@ -1007,6 +1025,59 @@ pub async fn execute_repl_command(
                     }
                     None => format!("Workflow '{}' not found", wf_name),
                 },
+            };
+            (result, false)
+        }
+        ReplCommand::Recipe { name, args } => {
+            let root = agent.workspace_root().to_path_buf();
+            let result = match name.as_deref() {
+                None | Some("list") => {
+                    crate::recipe::format_recipe_list(&crate::recipe::discover_recipes(&root))
+                }
+                Some(recipe_name) => {
+                    let param_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                    let params = crate::recipe::parse_key_value_args(&param_refs);
+
+                    let outcome = async {
+                        let path = crate::recipe::resolve_recipe_path(&root, recipe_name)
+                            .map_err(|e| e.to_string())?;
+                        let recipe =
+                            crate::recipe::load_recipe_file(&path).map_err(|e| e.to_string())?;
+                        let plan = crate::recipe::build_plan(&recipe, &params, &root)
+                            .map_err(|e| e.to_string())?;
+
+                        if plan.mcp_servers.is_empty() {
+                            let responses = run_recipe_plan(agent, &plan).await?;
+                            return Ok::<_, String>((plan.title, responses.len()));
+                        }
+
+                        let manager = Arc::new(McpManager::with_config(
+                            &root,
+                            McpFileConfig {
+                                catalog_mode: agent.mcp_manager().is_catalog_mode().await,
+                                servers: plan.mcp_servers.clone(),
+                            },
+                        ));
+                        for server in &plan.mcp_server_names {
+                            manager.connect_server(server).await?;
+                        }
+
+                        let original = agent.set_mcp_manager(manager);
+                        agent.sync_mcp_tools().await;
+                        let responses = run_recipe_plan(agent, &plan).await;
+                        agent.set_mcp_manager(original);
+                        agent.sync_mcp_tools().await;
+                        Ok((plan.title.clone(), responses?.len()))
+                    }
+                    .await;
+
+                    match outcome {
+                        Ok((title, stages)) => {
+                            format!("Ran recipe '{}' ({} stages).", title, stages)
+                        }
+                        Err(e) => format!("Error running recipe '{}': {}", recipe_name, e),
+                    }
+                }
             };
             (result, false)
         }
@@ -1937,5 +2008,28 @@ mod tests {
         assert!(find_command("update").is_some());
         assert!(find_command("self-update").is_some());
         assert!(find_command("providers").is_some());
+        assert!(find_command("recipe").is_some());
+    }
+
+    #[test]
+    fn test_parse_recipe() {
+        assert!(matches!(
+            parse_repl_command("/recipe").unwrap().unwrap(),
+            ReplCommand::Recipe { name: None, .. }
+        ));
+        assert!(matches!(
+            parse_repl_command("/recipe list").unwrap().unwrap(),
+            ReplCommand::Recipe { name: Some(ref n), .. } if n == "list"
+        ));
+        let parsed = parse_repl_command("/recipe pr-review pr=42 focus=all")
+            .unwrap()
+            .unwrap();
+        match parsed {
+            ReplCommand::Recipe { name, args } => {
+                assert_eq!(name.as_deref(), Some("pr-review"));
+                assert_eq!(args, vec!["pr=42".to_string(), "focus=all".to_string()]);
+            }
+            other => panic!("expected Recipe, got {other:?}"),
+        }
     }
 }
