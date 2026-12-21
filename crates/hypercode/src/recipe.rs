@@ -556,15 +556,16 @@ pub fn find_recipe(workspace_root: &Path, name: &str) -> Option<Recipe> {
 /// `.hypercode/recipes/<spec>.yaml` then `.yml`.
 pub fn resolve_recipe_path(workspace_root: &Path, spec: &str) -> Result<PathBuf, RecipeError> {
     let spec_path = PathBuf::from(spec);
-    let candidate = if spec_path.is_absolute() {
-        spec_path
-    } else {
-        workspace_root.join(&spec_path)
-    };
+    // `join` keeps an absolute path absolute.
+    let candidate = workspace_root.join(&spec_path);
     if candidate.is_file() {
         return Ok(candidate);
     }
     let dir = workspace_root.join(".hypercode/recipes");
+    let named = dir.join(&spec_path);
+    if named.is_file() {
+        return Ok(named);
+    }
     for ext in ["yaml", "yml"] {
         let candidate = dir.join(format!("{spec}.{ext}"));
         if candidate.is_file() {
@@ -1136,6 +1137,7 @@ sub_recipes:
         let file = dir.join("x.yaml");
         std::fs::write(&file, "title: X\ninstructions: x\n").unwrap();
         assert_eq!(resolve_recipe_path(tmp.path(), "x").unwrap(), file);
+        assert_eq!(resolve_recipe_path(tmp.path(), "x.yaml").unwrap(), file);
         assert_eq!(
             resolve_recipe_path(tmp.path(), ".hypercode/recipes/x.yaml").unwrap(),
             file
