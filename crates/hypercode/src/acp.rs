@@ -112,9 +112,6 @@ impl crate::agent::EventSink for AcpEventSink {
                 let _ = self.outbound.try_send(msg.to_string());
             }
             crate::agent::AgentEvent::ToolStarted { tool_call, target } => {
-                if let Ok(mut started) = self.started.lock() {
-                    started.insert(tool_call.id.clone());
-                }
                 let title = if target.is_empty() {
                     tool_call.name.clone()
                 } else {
@@ -132,7 +129,12 @@ impl crate::agent::EventSink for AcpEventSink {
                         }
                     }),
                 );
-                let _ = self.outbound.try_send(msg.to_string());
+                if self.outbound.try_send(msg.to_string()).is_ok() {
+                    // Only count it announced when the client actually got it.
+                    if let Ok(mut started) = self.started.lock() {
+                        started.insert(tool_call.id.clone());
+                    }
+                }
             }
             crate::agent::AgentEvent::ToolExecuted { tool_call, output } => {
                 let announced = self

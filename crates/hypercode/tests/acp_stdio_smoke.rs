@@ -7,8 +7,11 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn acp_stdio_smoke() {
+    // Keep the child's session store out of the developer's real data dir.
+    let data_home = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_hypercode"))
         .arg("--acp")
+        .env("XDG_DATA_HOME", data_home.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

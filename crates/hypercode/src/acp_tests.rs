@@ -1126,12 +1126,12 @@ async fn test_tool_events_streamed() {
 
 #[tokio::test]
 async fn test_tool_output_truncated_utf8() {
-    // 3-byte chars: 4096 is NOT a char boundary, so a naive byte cut would
-    // panic or split a character - the truncation must walk back.
+    // 3-byte chars and a 41-byte tool prefix: (4096 - 41) % 3 == 2, so a naive
+    // byte cut at 4096 lands mid-character and the truncation must walk back.
 
     let backend = Arc::new(ToolCallBackend {
         tool_name: "read_file".to_string(),
-        tool_args: "{\"path\":\"big.txt\"}".to_string(),
+        tool_args: "{\"path\":\"bigg.txt\"}".to_string(),
     });
     let h = start_with_backend(move |_cwd| {
         let config = AgentConfig {
@@ -1150,7 +1150,7 @@ async fn test_tool_output_truncated_utf8() {
     });
 
     let mut h = h;
-    std::fs::write(h.root().join("big.txt"), "€".repeat(2000)).unwrap();
+    std::fs::write(h.root().join("bigg.txt"), "€".repeat(2000)).unwrap();
     let id = h.new_session().await;
     h.send(request(
         serde_json::json!(102),
@@ -1507,4 +1507,73 @@ async fn test_permission_disconnect_denies() {
         !ws.path().join("written.txt").exists(),
         "a disconnect must never allow the pending write"
     );
+}
+
+#[tokio::test]
+async fn test_denied_tool_call_announced() {
+    // A denied call emits ToolExecuted without ToolStarted; the client must
+    // still see a tool_call before its tool_call_update.
+    let workspace = tempfile::TempDir::new().unwrap();
+    let root = workspace.path().to_path_buf();
+    let target = root.join("denied.txt");
+    let backend = Arc::new(ToolCallBackend {
+        tool_name: "write_file".to_string(),
+        tool_args: serde_json::json!({"path": target.to_string_lossy(), "content": "x"})
+            .to_string(),
+    });
+    let factory_root = root.clone();
+    let factory: AgentFactory = Arc::new(move |_cwd| {
+        let config = AgentConfig {
+            model: "mock".to_string(),
+            api_key_id: "k".to_string(),
+            max_steps: 5,
+            approval_mode: ApprovalMode::SmartSandbox,
+            ..Default::default()
+        };
+        Agent::new(
+            config,
+            backend.clone(),
+            ToolRegistry::with_default_coding_tools(),
+            ToolContext::new(factory_root.clone()),
+        )
+    });
+    let dispatcher = Arc::new(
+        AcpDispatcher::new(factory, None, root).with_permission_timeout(Duration::from_millis(200)),
+    );
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut inbound = ChannelInbound { rx: in_rx };
+        dispatcher
+            .serve(&mut inbound, AcpOutbound::new(out_tx))
+            .await;
+    });
+    let session = create_session(&in_tx, &mut out_rx, workspace.path()).await;
+    in_tx.send(prompt(70, &session)).await.unwrap();
+
+    let _perm = await_permission(&mut out_rx).await; // never answered -> timeout deny
+                                                     // Walk the stream: any tool_call_update must be preceded by its tool_call.
+    let mut announced = std::collections::HashSet::new();
+    loop {
+        let raw = tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
+            .await
+            .expect("response")
+            .expect("closed");
+        let msg: Value = serde_json::from_str(&raw).unwrap();
+        if let Some(update) = msg.get("params").and_then(|p| p.get("update")) {
+            let id = update["toolCallId"].as_str().unwrap_or("").to_string();
+            match update["sessionUpdate"].as_str() {
+                Some("tool_call") => {
+                    announced.insert(id);
+                }
+                Some("tool_call_update") => {
+                    assert!(announced.contains(&id), "orphan tool_call_update: {msg}");
+                }
+                _ => {}
+            }
+        }
+        if msg.get("id").is_some() && msg.get("method").is_none() {
+            break;
+        }
+    }
 }
