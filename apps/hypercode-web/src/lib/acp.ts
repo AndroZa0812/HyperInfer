@@ -4,6 +4,7 @@ import type {
 	JsonRpcNotification,
 	JsonRpcRequest,
 	JsonRpcResponse,
+	PermissionRequest,
 	PermissionRequestParams,
 	PromptBlock,
 	SessionUpdateParams
@@ -18,16 +19,18 @@ export class AcpClient {
 	private ws: WebSocket | null = null;
 	private nextId = 1;
 	private pending = new Map<number, Deferred>();
+	/// toolCallId -> tool name, so tool_call_update can report it.
+	private toolNames = new Map<string, string>();
 	private closed = false;
 	private opts: {
 		onUpdate: (event: AcpMappedEvent) => void;
-		onPermission: (req: PermissionRequestParams) => void;
+		onPermission: (req: PermissionRequest) => void;
 		onClose: () => void;
 	} | null = null;
 
 	connect(opts: {
 		onUpdate: (event: AcpMappedEvent) => void;
-		onPermission: (req: PermissionRequestParams) => void;
+		onPermission: (req: PermissionRequest) => void;
 		onClose: () => void;
 	}): Promise<void> {
 		this.opts = opts;
@@ -43,15 +46,31 @@ export class AcpClient {
 		});
 	}
 
+	/// True when the socket can actually send (OPEN, not closed).
+	get isConnected(): boolean {
+		return !!this.ws && !this.closed && this.ws.readyState === WebSocket.OPEN;
+	}
+
+	/// Guarded send: ws.send throws on a CONNECTING/CLOSING socket.
+	private send(msg: JsonRpcRequest | JsonRpcNotification | JsonRpcResponse): boolean {
+		if (!this.isConnected || !this.ws) return false;
+		this.ws.send(JSON.stringify(msg));
+		return true;
+	}
+
 	request(method: string, params: unknown): Promise<unknown> {
-		if (!this.ws || this.closed) {
+		if (!this.isConnected) {
 			return Promise.reject(new Error('ACP client not connected'));
 		}
 		const id = this.nextId++;
 		const msg: JsonRpcRequest = { jsonrpc: '2.0', id, method, params };
-		this.ws.send(JSON.stringify(msg));
 		return new Promise((resolve, reject) => {
+			// Register BEFORE sending so a synchronous reply cannot race us.
 			this.pending.set(id, { resolve, reject });
+			if (!this.send(msg)) {
+				this.pending.delete(id);
+				reject(new Error('ACP client not connected'));
+			}
 		});
 	}
 
@@ -61,8 +80,9 @@ export class AcpClient {
 		}>;
 	}
 
-	newSession(cwd: string): Promise<string> {
-		return this.request('session/new', { cwd }) as Promise<string>;
+	async newSession(cwd: string): Promise<string> {
+		const res = (await this.request('session/new', { cwd })) as { sessionId: string };
+		return res.sessionId;
 	}
 
 	async loadSession(id: string, cwd: string): Promise<void> {
@@ -77,17 +97,15 @@ export class AcpClient {
 	}
 
 	cancel(id: string): void {
-		if (!this.ws || this.closed) return;
 		const msg: JsonRpcNotification = {
 			jsonrpc: '2.0',
 			method: 'session/cancel',
 			params: { sessionId: id }
 		};
-		this.ws.send(JSON.stringify(msg));
+		this.send(msg);
 	}
 
 	respondPermission(requestId: number, optionId: string | null): void {
-		if (!this.ws || this.closed) return;
 		const outcome =
 			optionId === null
 				? { outcome: 'cancelled' }
@@ -97,11 +115,15 @@ export class AcpClient {
 			id: requestId,
 			result: { outcome }
 		};
-		this.ws.send(JSON.stringify(msg));
+		this.send(msg);
 	}
 
 	close(): void {
 		this.closed = true;
+		for (const [, deferred] of this.pending) {
+			deferred.reject(new Error('ACP client closed'));
+		}
+		this.pending.clear();
 		if (this.ws) {
 			this.ws.close();
 			this.ws = null;
@@ -119,7 +141,10 @@ export class AcpClient {
 		if (isNotification(msg) && msg.method === 'session/update') {
 			this.handleSessionUpdate(msg.params as SessionUpdateParams);
 		} else if (isRequest(msg) && msg.method === 'session/request_permission') {
-			this.opts?.onPermission(msg.params as PermissionRequestParams);
+			this.opts?.onPermission({
+				...(msg.params as PermissionRequestParams),
+				requestId: msg.id as number
+			});
 		}
 	}
 
@@ -140,6 +165,7 @@ export class AcpClient {
 				break;
 			case 'tool_call': {
 				const [name, target] = parseToolTitle(update.title);
+				this.toolNames.set(update.toolCallId, name);
 				this.opts?.onUpdate({
 					type: 'tool_started',
 					toolCallId: update.toolCallId,
@@ -149,7 +175,8 @@ export class AcpClient {
 				break;
 			}
 			case 'tool_call_update': {
-				const [name] = parseToolTitle('');
+				const name = this.toolNames.get(update.toolCallId) ?? '';
+				this.toolNames.delete(update.toolCallId);
 				const text = update.content
 					.map((b) => b.content.text)
 					.join('');
@@ -206,8 +233,11 @@ export function flattenPrompt(blocks: PromptBlock[]): string {
 			switch (b.type) {
 				case 'text':
 					return b.text;
-				case 'resource':
-					return b.text ?? `[resource: ${b.uri}]`;
+				case 'resource': {
+					// The catch-all PromptBlock member widens this; narrow it back.
+					const res = (b as { resource?: { uri: string; text?: string } }).resource;
+					return res?.text ?? res?.uri ?? '';
+				}
 				case 'resource_link':
 					return b.uri;
 				default:

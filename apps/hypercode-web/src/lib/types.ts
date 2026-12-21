@@ -522,7 +522,7 @@ export type JsonRpcMessage = JsonRpcRequest | JsonRpcResponse | JsonRpcNotificat
 // Prompt block types (ACP spec)
 export type PromptBlock =
 	| { type: 'text'; text: string }
-	| { type: 'resource'; uri: string; mimeType?: string; text?: string }
+	| { type: 'resource'; resource: { uri: string; text?: string } }
 	| { type: 'resource_link'; uri: string; name?: string }
 	| { type: string; [key: string]: unknown };
 
@@ -549,6 +549,12 @@ export type SessionUpdate =
 	  };
 
 // session/request_permission request params
+/// A permission request handed to the UI: the ACP params plus the JSON-RPC
+/// id needed to answer it.
+export interface PermissionRequest extends PermissionRequestParams {
+	requestId: number;
+}
+
 export interface PermissionRequestParams {
 	sessionId: string;
 	toolCall: { toolCallId: string; title: string };
