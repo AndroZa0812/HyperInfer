@@ -493,3 +493,71 @@ export interface RenderWorkflowResponse {
 	name: string;
 	prompt: string;
 }
+
+// ACP (Agent Client Protocol) wire types — JSON-RPC 2.0 envelopes and session/update shapes.
+// See docs/superpowers/specs/2026-12-20-acp-server-mode-design.md §3-§5.
+
+export interface JsonRpcRequest {
+	jsonrpc: '2.0';
+	id: number;
+	method: string;
+	params?: unknown;
+}
+
+export interface JsonRpcResponse {
+	jsonrpc: '2.0';
+	id: number;
+	result?: unknown;
+	error?: { code: number; message: string; data?: unknown };
+}
+
+export interface JsonRpcNotification {
+	jsonrpc: '2.0';
+	method: string;
+	params?: unknown;
+}
+
+export type JsonRpcMessage = JsonRpcRequest | JsonRpcResponse | JsonRpcNotification;
+
+// Prompt block types (ACP spec)
+export type PromptBlock =
+	| { type: 'text'; text: string }
+	| { type: 'resource'; uri: string; mimeType?: string; text?: string }
+	| { type: 'resource_link'; uri: string; name?: string }
+	| { type: string; [key: string]: unknown };
+
+// session/update notification params
+export interface SessionUpdateParams {
+	sessionId: string;
+	update: SessionUpdate;
+}
+
+export type SessionUpdate =
+	| { sessionUpdate: 'agent_message_chunk'; content: { type: 'text'; text: string } }
+	| { sessionUpdate: 'user_message_chunk'; content: { type: 'text'; text: string } }
+	| {
+			sessionUpdate: 'tool_call';
+			toolCallId: string;
+			title: string;
+			status: 'in_progress';
+	  }
+	| {
+			sessionUpdate: 'tool_call_update';
+			toolCallId: string;
+			status: 'completed' | 'failed';
+			content: Array<{ type: 'content'; content: { type: 'text'; text: string } }>;
+	  };
+
+// session/request_permission request params
+export interface PermissionRequestParams {
+	sessionId: string;
+	toolCall: { toolCallId: string; title: string };
+	options: Array<{ optionId: string; name: string; kind: string }>;
+}
+
+// Mapped event shapes the UI consumes (from ACP session/update)
+export type AcpMappedEvent =
+	| { type: 'assistant_delta'; text: string }
+	| { type: 'user_message'; text: string }
+	| { type: 'tool_started'; toolCallId: string; toolName: string; target: string }
+	| { type: 'tool_executed'; toolCallId: string; toolName: string; output: string; isError: boolean };
