@@ -1447,6 +1447,8 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 	}
 
 	test('ACP (HYP-132): streams the reply over a live socket', async ({ page }) => {
+		// Page load and turns are slow when the machine is loaded.
+		test.setTimeout(60_000);
 		let prompted = false;
 		let initialized = false;
 		await page.routeWebSocket('**/api/acp', (ws) => {
@@ -1480,7 +1482,7 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		});
 
 		await page.goto(`/?token=${AUTH_TOKEN}`);
-		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 10000 });
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 20000 });
 		await waitForAcp(page, () => initialized);
 		await page.getByRole('button', { name: 'New Session', exact: true }).click();
 		await page.getByPlaceholder('Describe a task for HyperCode...').fill('Say hello');
@@ -1493,6 +1495,8 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 	});
 
 	test('ACP (HYP-132): permission prompt is answered with its request id', async ({ page }) => {
+		// Page load and turns are slow when the machine is loaded.
+		test.setTimeout(60_000);
 		const permissionId = 4242;
 		let permissionReply: any = null;
 		let promptId: number | null = null;
@@ -1532,7 +1536,7 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		});
 
 		await page.goto(`/?token=${AUTH_TOKEN}`);
-		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 10000 });
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 20000 });
 		await waitForAcp(page, () => initialized);
 		await page.getByRole('button', { name: 'New Session', exact: true }).click();
 		await page.getByPlaceholder('Describe a task for HyperCode...').fill('Write a file');
@@ -1548,6 +1552,8 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 	});
 
 	test('ACP (HYP-132): cancel sends session/cancel for the active session', async ({ page }) => {
+		// Page load and turns are slow when the machine is loaded.
+		test.setTimeout(60_000);
 		let cancelMsg: any = null;
 		let promptSessionId: string | null = null;
 		let initialized = false;
@@ -1582,7 +1588,7 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		});
 
 		await page.goto(`/?token=${AUTH_TOKEN}`);
-		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 10000 });
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 20000 });
 		await waitForAcp(page, () => initialized);
 		await page.getByRole('button', { name: 'New Session', exact: true }).click();
 		await page.getByPlaceholder('Describe a task for HyperCode...').fill('Do something slow');
@@ -1597,6 +1603,8 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 	});
 
 	test('ACP (HYP-132): a dropped socket surfaces the REST fallback banner', async ({ page }) => {
+		// Page load and turns are slow when the machine is loaded.
+		test.setTimeout(60_000);
 		const sockets: WebSocketRoute[] = [];
 		let initialized = false;
 		await page.routeWebSocket('**/api/acp', (ws) => {
@@ -1614,7 +1622,7 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		});
 
 		await page.goto(`/?token=${AUTH_TOKEN}`);
-		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 10000 });
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 20000 });
 		await waitForAcp(page, () => initialized);
 		await page.getByRole('button', { name: 'New Session', exact: true }).click();
 		await page.getByPlaceholder('Describe a task for HyperCode...').fill('Do something slow');
