@@ -276,9 +276,10 @@ impl TurnHandle {
     /// Atomically claim the session for one turn, minting a fresh token.
     /// `None` when a turn is already running.
     pub fn begin(&self) -> Option<CancellationToken> {
-        // Mint and store the token BEFORE publishing busy: a cancel landing
-        // right after the CAS must find the token, not None.
-        let token = CancellationToken::new();
+        // Hold the token lock across the CAS and the store: a cancel landing
+        // anywhere in between must find the token, never None. Lock order is
+        // cancel -> busy, the same as end().
+        let mut guard = self.cancel.lock().unwrap_or_else(|p| p.into_inner());
         if self
             .busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -286,7 +287,8 @@ impl TurnHandle {
         {
             return None;
         }
-        *self.cancel.lock().unwrap_or_else(|p| p.into_inner()) = Some(token.clone());
+        let token = CancellationToken::new();
+        *guard = Some(token.clone());
         Some(token)
     }
 
@@ -329,9 +331,11 @@ pub trait AttachedTurn: Send + Sync {
         handler: Arc<dyn crate::agent::ApprovalHandler>,
     ) -> Result<crate::agent::TurnOutcome, crate::agent::AgentError>;
 
-    /// The session's conversation, for `session/load` replay.
-    async fn history(&self) -> Vec<hyperinfer_core::ChatMessage> {
-        Vec::new()
+    /// The session's conversation for `session/load` replay. `None` when a
+    /// turn currently holds the session: the caller must not wait (the read
+    /// loop would wedge behind a permission prompt).
+    async fn history(&self) -> Option<Vec<hyperinfer_core::ChatMessage>> {
+        None
     }
 }
 
@@ -831,7 +835,15 @@ impl AcpDispatcher {
                 Ok(attached) => {
                     // Replay the live conversation before the response so a
                     // reconnecting client can resync.
-                    for msg in attached.runner.history().await {
+                    let Some(history) = attached.runner.history().await else {
+                        return Some(error_response(
+                            id,
+                            errors::SERVER_ERROR_BUSY,
+                            "session already has a running turn",
+                            None,
+                        ));
+                    };
+                    for msg in history {
                         let kind = match msg.role {
                             MessageRole::User => "user_message_chunk",
                             MessageRole::Assistant if !msg.content.is_empty() => {

@@ -992,6 +992,9 @@ impl WebServer {
 
     /// Serve strictly on `127.0.0.1:<port>`.
     pub async fn serve_localhost(&self, port: u16) -> Result<(), String> {
+        // initialize advertises loadSession; a persisted id must be in memory
+        // before any ACP client can ask for it.
+        load_persisted_sessions(&self.state).await;
         let bind_addr = format!("127.0.0.1:{}", port);
         let listener = tokio::net::TcpListener::bind(&bind_addr)
             .await
@@ -4446,19 +4449,25 @@ impl crate::acp::AttachedTurn for WebTurnRunner {
                 branch_index: None,
                 branch_count: None,
             });
+            // REST persists only successful turns too.
+            let session_id = session.id.clone();
+            persist_web_session(&self.state, &session_id, &session).await;
         }
         // Match the REST path's end-of-turn posture: fail closed once the
         // ACP handler is gone (the swap already restored the previous pair).
         session
             .agent
             .set_approval_handler(crate::agent::RejectAllHandler);
-        let session_id = session.id.clone();
-        persist_web_session(&self.state, &session_id, &session).await;
         outcome
     }
 
-    async fn history(&self) -> Vec<hyperinfer_core::ChatMessage> {
-        self.session.lock().await.agent.history().to_vec()
+    async fn history(&self) -> Option<Vec<hyperinfer_core::ChatMessage>> {
+        // try_lock: a running turn holds this lock, and waiting here would
+        // deadlock the read loop that must service its permission replies.
+        self.session
+            .try_lock()
+            .ok()
+            .map(|session| session.agent.history().to_vec())
     }
 }
 
@@ -4488,6 +4497,10 @@ impl crate::acp::SessionSource for WebSessionSource {
         child_ctx.workspace_root = cwd.to_path_buf();
         child_ctx.sandbox_policy = crate::sandbox::SandboxPolicy::restricted_for_workspace(cwd);
         child_ctx.protected_paths = vec![cwd.join(".git"), cwd.join(".hypercode")];
+        if cwd != self.state.workspace_ctx.workspace_root {
+            // A worktree session must not drive the main workspace's LSP.
+            child_ctx.lsp = None;
+        }
         let ws = crate::context::WorkspaceContext::discover(cwd);
         let mut agent = Agent::new(
             self.state.agent_config.read().await.clone(),
