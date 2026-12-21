@@ -4,7 +4,7 @@
 //! overrides, recipe-scoped MCP servers, and composable sub-recipes.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -595,6 +595,218 @@ pub fn format_recipe_list(recipes: &[Recipe]) -> String {
     out
 }
 
+/// Maximum number of recipe files in one composition chain.
+pub const MAX_RECIPE_DEPTH: usize = 8;
+
+/// One executable stage produced by expanding a recipe tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipeStage {
+    pub recipe_title: String,
+    pub source_path: Option<PathBuf>,
+    pub instructions: String,
+    pub model: Option<String>,
+    pub approval_mode: Option<String>,
+}
+
+struct ResolvedTree {
+    stages: Vec<RecipeStage>,
+    recipes: Vec<Recipe>,
+}
+
+/// Expand `root` and its sub-recipes into ordered stages.
+pub fn resolve_stages(
+    root: &Recipe,
+    supplied: &HashMap<String, String>,
+    workspace_root: &Path,
+) -> Result<Vec<RecipeStage>, RecipeError> {
+    Ok(walk_recipe(root, supplied, workspace_root)?.stages)
+}
+
+fn walk_recipe(
+    root: &Recipe,
+    supplied: &HashMap<String, String>,
+    workspace_root: &Path,
+) -> Result<ResolvedTree, RecipeError> {
+    let workspace_canon = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let root_canon = root
+        .source_path
+        .as_ref()
+        .and_then(|path| path.canonicalize().ok());
+    let allowed_root = match root_canon {
+        Some(ref path) if path.starts_with(&workspace_canon) => workspace_canon,
+        Some(ref path) => path.parent().unwrap_or(&workspace_canon).to_path_buf(),
+        None => workspace_canon,
+    };
+
+    let mut stack = Vec::new();
+    if let Some(path) = root_canon {
+        stack.push(path);
+    }
+
+    let mut tree = ResolvedTree {
+        stages: Vec::new(),
+        recipes: Vec::new(),
+    };
+    walk_one(
+        root,
+        supplied,
+        root.model.as_deref(),
+        root.approval_mode.as_deref(),
+        &allowed_root,
+        &mut stack,
+        &mut tree,
+    )?;
+    Ok(tree)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_one(
+    recipe: &Recipe,
+    supplied: &HashMap<String, String>,
+    root_model: Option<&str>,
+    root_approval: Option<&str>,
+    allowed_root: &Path,
+    stack: &mut Vec<PathBuf>,
+    tree: &mut ResolvedTree,
+) -> Result<(), RecipeError> {
+    validate_recipe(recipe)?;
+    let resolved = resolve_parameters(recipe, supplied, RenderPolicy::Strict)?;
+    let instructions = render_template(
+        &recipe.instructions,
+        &resolved,
+        RenderPolicy::Strict,
+        &recipe.title,
+    )?;
+
+    tree.stages.push(RecipeStage {
+        recipe_title: recipe.title.clone(),
+        source_path: recipe.source_path.clone(),
+        instructions,
+        model: root_model
+            .map(str::to_string)
+            .or_else(|| recipe.model.clone()),
+        approval_mode: root_approval
+            .map(str::to_string)
+            .or_else(|| recipe.approval_mode.clone()),
+    });
+    tree.recipes.push(recipe.clone());
+
+    for sub in &recipe.sub_recipes {
+        let parent_path = recipe
+            .source_path
+            .as_ref()
+            .ok_or_else(|| RecipeError::Invalid {
+                recipe: recipe.title.clone(),
+                message: "recipe declares sub_recipes but has no source path".to_string(),
+            })?;
+        let child_path = resolve_sub_recipe_path(parent_path, &sub.recipe, allowed_root)?;
+
+        if stack.contains(&child_path) {
+            return Err(RecipeError::CycleDetected {
+                chain: chain_with(stack, &child_path),
+            });
+        }
+        if stack.len() >= MAX_RECIPE_DEPTH {
+            return Err(RecipeError::MaxDepthExceeded {
+                max: MAX_RECIPE_DEPTH,
+                chain: chain_with(stack, &child_path),
+            });
+        }
+
+        let child = load_recipe_file(&child_path)?;
+        let child_declared: HashSet<&str> = child
+            .parameters
+            .iter()
+            .map(|param| param.name.as_str())
+            .collect();
+
+        // Inherited values are filtered to what the child declares; explicit
+        // sub_recipe parameters must be declared by the child.
+        let mut child_supplied: HashMap<String, String> = resolved
+            .iter()
+            .filter(|(key, _)| child_declared.contains(key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        for (key, raw) in &sub.parameters {
+            if !child_declared.contains(key.as_str()) {
+                return Err(RecipeError::Invalid {
+                    recipe: child.title.clone(),
+                    message: format!(
+                        "sub_recipe parameter '{key}' is not declared by recipe '{}'",
+                        child.title
+                    ),
+                });
+            }
+            let rendered = render_template(raw, &resolved, RenderPolicy::Strict, &recipe.title)?;
+            child_supplied.insert(key.clone(), rendered);
+        }
+
+        stack.push(child_path);
+        walk_one(
+            &child,
+            &child_supplied,
+            root_model,
+            root_approval,
+            allowed_root,
+            stack,
+            tree,
+        )?;
+        stack.pop();
+    }
+
+    Ok(())
+}
+
+fn chain_with(stack: &[PathBuf], next: &Path) -> String {
+    stack
+        .iter()
+        .map(|path| path.display().to_string())
+        .chain(std::iter::once(next.display().to_string()))
+        .collect::<Vec<_>>()
+        .join(" -> ")
+}
+
+fn resolve_sub_recipe_path(
+    parent_path: &Path,
+    reference: &str,
+    allowed_root: &Path,
+) -> Result<PathBuf, RecipeError> {
+    let reference_path = Path::new(reference);
+    if reference_path.is_absolute() {
+        return Err(RecipeError::Invalid {
+            recipe: parent_path.display().to_string(),
+            message: format!("sub_recipe '{reference}' must be a relative path"),
+        });
+    }
+
+    let base = parent_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut candidate = base.join(reference_path);
+    if !candidate.is_file() && candidate.extension().is_none() {
+        let yaml = candidate.with_extension("yaml");
+        let yml = candidate.with_extension("yml");
+        candidate = if yaml.is_file() {
+            yaml
+        } else if yml.is_file() {
+            yml
+        } else {
+            candidate
+        };
+    }
+
+    let canonical = candidate.canonicalize().map_err(|e| RecipeError::Io {
+        path: candidate.display().to_string(),
+        message: e.to_string(),
+    })?;
+    if !canonical.starts_with(allowed_root) {
+        return Err(RecipeError::PathEscape {
+            path: canonical.display().to_string(),
+        });
+    }
+    Ok(canonical)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,5 +1070,162 @@ sub_recipes:
             out.contains("A") && out.contains("p") && out.contains("d"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn test_resolve_stages_pre_order() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join(".hypercode/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("child.yaml"),
+            "title: Child\ninstructions: child {{x}}\nparameters:\n  - name: x\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("root.yaml"),
+            "title: Root\ninstructions: root\nsub_recipes:\n  - recipe: child.yaml\n    parameters: { x: \"from-root\" }\n",
+        )
+        .unwrap();
+        let root = load_recipe_file(&dir.join("root.yaml")).unwrap();
+        let stages = resolve_stages(&root, &HashMap::new(), tmp.path()).unwrap();
+        assert_eq!(
+            stages
+                .iter()
+                .map(|stage| stage.instructions.as_str())
+                .collect::<Vec<_>>(),
+            vec!["root", "child from-root"]
+        );
+    }
+
+    #[test]
+    fn test_sub_recipe_inherits_filtered_params() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join(".hypercode/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("child.yaml"),
+            "title: Child\ninstructions: \"a={{a}} b={{b}}\"\nparameters:\n  - name: a\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("root.yaml"),
+            "title: Root\ninstructions: root\nparameters:\n  - name: a\n  - name: b\nsub_recipes:\n  - recipe: child.yaml\n",
+        )
+        .unwrap();
+        let root = load_recipe_file(&dir.join("root.yaml")).unwrap();
+        let supplied = HashMap::from([("a".into(), "A".into()), ("b".into(), "B".into())]);
+        let err = resolve_stages(&root, &supplied, tmp.path()).unwrap_err();
+        assert!(
+            matches!(err, RecipeError::UnknownParam { ref param, .. } if param == "b"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_explicit_sub_recipe_param_must_be_declared() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join(".hypercode/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("child.yaml"),
+            "title: Child\ninstructions: child\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("root.yaml"),
+            "title: Root\ninstructions: root\nsub_recipes:\n  - recipe: child.yaml\n    parameters: { nope: \"1\" }\n",
+        )
+        .unwrap();
+        let root = load_recipe_file(&dir.join("root.yaml")).unwrap();
+        let err = resolve_stages(&root, &HashMap::new(), tmp.path()).unwrap_err();
+        assert!(
+            matches!(err, RecipeError::Invalid { ref message, .. } if message.contains("nope")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_cycle_detected() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join(".hypercode/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.yaml"),
+            "title: A\ninstructions: a\nsub_recipes:\n  - recipe: b.yaml\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.yaml"),
+            "title: B\ninstructions: b\nsub_recipes:\n  - recipe: a.yaml\n",
+        )
+        .unwrap();
+        let root = load_recipe_file(&dir.join("a.yaml")).unwrap();
+        match resolve_stages(&root, &HashMap::new(), tmp.path()).unwrap_err() {
+            RecipeError::CycleDetected { chain } => {
+                assert!(
+                    chain.contains("a.yaml") && chain.contains("b.yaml"),
+                    "{chain}"
+                );
+            }
+            other => panic!("expected CycleDetected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_max_depth_exceeded() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join(".hypercode/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..9 {
+            let body = if i == 8 {
+                format!("title: R{i}\ninstructions: end\n")
+            } else {
+                format!(
+                    "title: R{i}\ninstructions: s{i}\nsub_recipes:\n  - recipe: r{}.yaml\n",
+                    i + 1
+                )
+            };
+            std::fs::write(dir.join(format!("r{i}.yaml")), body).unwrap();
+        }
+        let root = load_recipe_file(&dir.join("r0.yaml")).unwrap();
+        assert!(matches!(
+            resolve_stages(&root, &HashMap::new(), tmp.path()),
+            Err(RecipeError::MaxDepthExceeded { max: 8, .. })
+        ));
+    }
+
+    #[test]
+    fn test_sub_recipe_path_escape_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("ws");
+        let dir = workspace.join(".hypercode/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            tmp.path().join("outside.yaml"),
+            "title: Out\ninstructions: out\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("root.yaml"),
+            "title: Root\ninstructions: root\nsub_recipes:\n  - recipe: ../../../outside.yaml\n",
+        )
+        .unwrap();
+        let root = load_recipe_file(&dir.join("root.yaml")).unwrap();
+        assert!(matches!(
+            resolve_stages(&root, &HashMap::new(), &workspace),
+            Err(RecipeError::PathEscape { .. })
+        ));
+
+        std::fs::write(
+            dir.join("abs.yaml"),
+            "title: Abs\ninstructions: abs\nsub_recipes:\n  - recipe: /etc/passwd\n",
+        )
+        .unwrap();
+        let abs = load_recipe_file(&dir.join("abs.yaml")).unwrap();
+        assert!(matches!(
+            resolve_stages(&abs, &HashMap::new(), &workspace),
+            Err(RecipeError::Invalid { .. })
+        ));
     }
 }
