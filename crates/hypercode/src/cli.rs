@@ -3,6 +3,7 @@
 use std::io::IsTerminal;
 
 use crate::a2a::A2aServer;
+use crate::acp::{spawn_stdio_writer, AcpDispatcher, StdioInbound};
 use crate::agent::{
     Agent, AgentConfig, AgentError, AgentEvent, ApprovalHandler, ApprovalMode, EventSink,
 };
@@ -15,6 +16,7 @@ use crate::context::WorkspaceContext;
 use crate::output_filter::OutputFilterConfig;
 use crate::sandbox::{HostRunner, OpenShellRunner};
 use crate::tool::{ToolContext, ToolRegistry};
+use crate::SessionStore;
 use async_trait::async_trait;
 use hyperinfer_client::HyperInferClient;
 use hyperinfer_core::ToolCall;
@@ -235,6 +237,7 @@ pub struct CliOptions {
     pub a2a_bind: String,
     pub a2a_token: Option<String>,
     pub a2a_stdio: bool,
+    pub acp: bool,
     pub web_port: Option<u16>,
     pub web_token: Option<String>,
     pub web_no_open: bool,
@@ -272,6 +275,7 @@ impl Default for CliOptions {
             a2a_bind: "127.0.0.1".to_string(),
             a2a_token: std::env::var("HYPERCODE_A2A_TOKEN").ok(),
             a2a_stdio: false,
+            acp: false,
             web_port: None,
             web_token: std::env::var("HYPERCODE_WEB_TOKEN").ok(),
             web_no_open: false,
@@ -414,6 +418,9 @@ impl CliOptions {
                 }
                 "--a2a-stdio" => {
                     opts.a2a_stdio = true;
+                }
+                "--acp" => {
+                    opts.acp = true;
                 }
                 "web" | "serve" if opts.web_port.is_none() && opts.prompt.is_none() => {
                     opts.web_port = Some(3200);
@@ -766,6 +773,7 @@ OPTIONS:
         --a2a-bind <ADDR>      Bind address for A2A server (default: 127.0.0.1)
         --a2a-token <TOKEN>    Bearer token for A2A auth (or set HYPERCODE_A2A_TOKEN)
         --a2a-stdio              Start an A2A JSON-RPC 2.0 server over stdin/stdout
+        --acp                    Start an ACP JSON-RPC 2.0 server over stdin/stdout
         --use-rtk                Wrap bash commands with rtk (requires rtk on PATH)
         --resume [id]            Resume a previous session (default: latest)
         --worktree [NAME]        Create isolated git worktree (default: auto-generated name)
@@ -2208,6 +2216,44 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             ws_context,
         );
         return server.serve_stdio().await;
+    }
+
+    if opts.acp {
+        let agent_config = agent_config.clone();
+        let client = client.clone();
+        let acp_tool_ctx = tool_ctx.clone();
+        let acp_root = ws_context.workspace_root.clone();
+        let factory_root = acp_root.clone();
+        let factory = Arc::new(move |cwd: PathBuf| {
+            // Keep the CLI's configured context (sandbox runner, LSP, output
+            // filters) and only re-root it at the (confined) session cwd.
+            let mut child_ctx = acp_tool_ctx.clone();
+            child_ctx.workspace_root = cwd.clone();
+            child_ctx.sandbox_policy =
+                crate::sandbox::SandboxPolicy::restricted_for_workspace(&cwd);
+            child_ctx.protected_paths = vec![cwd.join(".git"), cwd.join(".hypercode")];
+            if cwd != factory_root {
+                // A worktree session must not drive the main workspace's LSP.
+                child_ctx.lsp = None;
+            }
+            let ws = WorkspaceContext::discover(&cwd);
+            Agent::new(
+                agent_config.clone(),
+                client.clone(),
+                ToolRegistry::with_default_agent_tools(),
+                child_ctx,
+            )
+            .with_discovered_context(&ws)
+        });
+        let store = SessionStore::open_default().ok().map(Arc::new);
+        let dispatcher = AcpDispatcher::new(factory, store, ws_context.workspace_root.clone());
+        let mut inbound = StdioInbound::new();
+        let (outbound, writer) = spawn_stdio_writer();
+        dispatcher.serve(&mut inbound, outbound).await;
+        // Every sender is gone once the turns cancelled at close finish, so the
+        // writer drains and flushes before we exit.
+        let _ = writer.await;
+        return Ok(());
     }
 
     if let Some(port) = opts.web_port {

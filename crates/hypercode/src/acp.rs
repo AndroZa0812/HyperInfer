@@ -1,0 +1,812 @@
+//! ACP (Agent Client Protocol) server-mode dispatcher.
+//!
+//! `AcpDispatcher` speaks ACP v1 JSON-RPC over a transport pair
+//! (`AcpInbound` / `AcpOutbound`): stdio for editors, WebSocket for the
+//! HyperCode UI (HYP-131). This module owns the protocol envelope, the
+//! session lifecycle, and the turn dispatch. Streaming `session/update`
+//! mapping and permission requests land in HYP-130.
+//!
+//! Design: docs/superpowers/specs/2026-12-20-acp-server-mode-design.md
+
+use crate::agent::Agent;
+use crate::session::SessionStore;
+use async_trait::async_trait;
+use hyperinfer_core::MessageRole;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// ACP protocol version this server speaks.
+pub const ACP_PROTOCOL_VERSION: i64 = 1;
+
+/// JSON-RPC error codes used by the dispatcher.
+pub mod errors {
+    /// Malformed JSON.
+    pub const PARSE_ERROR: i64 = -32700;
+    /// Valid JSON but not a JSON-RPC request.
+    pub const INVALID_REQUEST: i64 = -32600;
+    /// Unknown method.
+    pub const METHOD_NOT_FOUND: i64 = -32601;
+    /// Bad parameters (unknown session, confined cwd, ...).
+    pub const INVALID_PARAMS: i64 = -32602;
+    /// Server-side failure.
+    pub const INTERNAL_ERROR: i64 = -32603;
+    /// A session already has a running turn.
+    pub const SERVER_ERROR_BUSY: i64 = -32000;
+}
+
+/// Inbound half of an ACP transport: one raw JSON-RPC message at a time.
+#[async_trait]
+pub trait AcpInbound: Send {
+    /// Next message, or `None` at end of stream.
+    async fn recv(&mut self) -> Option<String>;
+}
+
+/// Outbound half, clonable so spawned turn tasks can write responses while
+/// the read loop keeps running. A dedicated writer task drains the channel
+/// in each transport adapter.
+#[derive(Clone)]
+pub struct AcpOutbound {
+    tx: mpsc::Sender<String>,
+}
+
+impl AcpOutbound {
+    /// Wrap the channel sender of a transport's writer task.
+    pub fn new(tx: mpsc::Sender<String>) -> Self {
+        Self { tx }
+    }
+
+    /// Queue one raw JSON-RPC message.
+    pub async fn send(&self, msg: String) -> Result<(), String> {
+        self.tx
+            .send(msg)
+            .await
+            .map_err(|e| format!("outbound closed: {e}"))
+    }
+}
+
+/// Build a JSON-RPC request envelope.
+pub fn request(id: Value, method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+/// Build a JSON-RPC success response envelope.
+pub fn response(id: Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+/// Build a JSON-RPC error response envelope.
+pub fn error_response(id: Value, code: i64, message: &str, data: Option<Value>) -> Value {
+    let mut err = json!({"code": code, "message": message});
+    if let Some(d) = data {
+        err["data"] = d;
+    }
+    json!({"jsonrpc": "2.0", "id": id, "error": err})
+}
+
+/// Build a JSON-RPC notification envelope (no id).
+pub fn notification(method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "method": method, "params": params})
+}
+
+/// A `session/update` notification carrying a text chunk.
+fn chunk_notification(session_id: &str, kind: &str, text: &str) -> Value {
+    notification(
+        "session/update",
+        json!({
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": kind,
+                "content": {"type": "text", "text": text}
+            }
+        }),
+    )
+}
+
+/// Per-session turn state. The cancellation token is minted FRESH for each
+/// turn (a cancelled token stays cancelled forever) and lives behind its own
+/// lock, outside the agent mutex, so `session/cancel` never waits for a turn.
+#[derive(Default)]
+pub struct TurnHandle {
+    cancel: Mutex<Option<CancellationToken>>,
+    busy: AtomicBool,
+}
+
+impl TurnHandle {
+    /// New idle handle.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Atomically claim the session for one turn, minting a fresh token.
+    /// `None` when a turn is already running.
+    pub fn begin(&self) -> Option<CancellationToken> {
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return None;
+        }
+        let token = CancellationToken::new();
+        *self.cancel.lock().unwrap_or_else(|p| p.into_inner()) = Some(token.clone());
+        Some(token)
+    }
+
+    /// Whether a turn is running.
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+
+    /// Cancel the active turn, if any (never blocks on the agent).
+    pub fn cancel_active(&self) {
+        if let Some(token) = self
+            .cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            token.cancel();
+        }
+    }
+
+    /// Release the turn: clear the token and the busy claim.
+    pub fn end(&self) {
+        *self.cancel.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.busy.store(false, Ordering::SeqCst);
+    }
+}
+
+/// One loaded ACP session: the agent plus its turn handle.
+pub struct AcpSession {
+    /// The agent, one turn at a time.
+    pub agent: tokio::sync::Mutex<Agent>,
+    /// Cancellation and busy state, reachable without the agent lock.
+    pub turn: TurnHandle,
+}
+
+/// Builds a fresh `Agent` rooted at a workspace path.
+pub type AgentFactory = Arc<dyn Fn(PathBuf) -> Agent + Send + Sync>;
+
+/// Routes ACP JSON-RPC messages to session handlers.
+pub struct AcpDispatcher {
+    factory: AgentFactory,
+    store: Option<Arc<SessionStore>>,
+    workspace_root: PathBuf,
+    sessions: Arc<Mutex<HashMap<String, Arc<AcpSession>>>>,
+}
+
+impl AcpDispatcher {
+    /// New dispatcher rooted at `workspace_root`.
+    pub fn new(
+        factory: AgentFactory,
+        store: Option<Arc<SessionStore>>,
+        workspace_root: PathBuf,
+    ) -> Self {
+        Self {
+            factory,
+            store,
+            workspace_root,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Serve messages until the inbound stream ends.
+    ///
+    /// On close every active turn is cancelled (permissions, when they land,
+    /// fail closed too).
+    pub async fn serve<I: AcpInbound>(&self, inbound: &mut I, outbound: AcpOutbound) {
+        while let Some(line) = inbound.recv().await {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Some(reply) = self.handle_line(&line, &outbound).await {
+                if outbound.send(reply.to_string()).await.is_err() {
+                    break;
+                }
+            }
+        }
+        let sessions: Vec<Arc<AcpSession>> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for session in sessions {
+            session.turn.cancel_active();
+        }
+    }
+
+    async fn handle_line(&self, line: &str, outbound: &AcpOutbound) -> Option<Value> {
+        let msg: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(error_response(
+                    Value::Null,
+                    errors::PARSE_ERROR,
+                    &format!("parse error: {e}"),
+                    None,
+                ))
+            }
+        };
+        let method = match msg.get("method").and_then(|m| m.as_str()) {
+            Some(m) => m.to_string(),
+            None => {
+                // A message carrying result/error is a RESPONSE to a request we
+                // made (permission replies land here in HYP-130): never answer
+                // it with an error. Anything else is an invalid request.
+                if msg.get("result").is_some() || msg.get("error").is_some() {
+                    return None;
+                }
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                return Some(error_response(
+                    id,
+                    errors::INVALID_REQUEST,
+                    "missing method",
+                    None,
+                ));
+            }
+        };
+        // JSON-RPC: notifications (no id) never receive a response.
+        let is_request = msg.get("id").is_some();
+        let id = msg.get("id").cloned().unwrap_or(Value::Null);
+        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let reply = match method.as_str() {
+            "initialize" => Some(self.handle_initialize(id, params)),
+            "session/new" => Some(self.handle_session_new(id, params)),
+            "session/load" => self.handle_session_load(id, params, outbound).await,
+            "session/prompt" => {
+                self.handle_session_prompt(id, params, outbound, is_request)
+                    .await
+            }
+            // session/cancel is a NOTIFICATION: no response is written.
+            "session/cancel" => {
+                self.handle_session_cancel(params);
+                None
+            }
+            _ => Some(error_response(
+                id,
+                errors::METHOD_NOT_FOUND,
+                &format!("unknown method: {method}"),
+                None,
+            )),
+        };
+        if is_request {
+            reply
+        } else {
+            None
+        }
+    }
+
+    fn handle_initialize(&self, id: Value, _params: Value) -> Value {
+        response(
+            id,
+            json!({
+                "protocolVersion": ACP_PROTOCOL_VERSION,
+                "agentCapabilities": {"loadSession": self.store.is_some()}
+            }),
+        )
+    }
+
+    fn handle_session_new(&self, id: Value, params: Value) -> Value {
+        let cwd = match params.get("cwd").and_then(|v| v.as_str()) {
+            Some(c) => c,
+            None => return error_response(id, errors::INVALID_PARAMS, "missing cwd", None),
+        };
+        // mcpServers is parsed and ignored in v1.
+        let cwd = match self.confine_cwd(cwd) {
+            Ok(p) => p,
+            Err(msg) => return error_response(id, errors::INVALID_PARAMS, &msg, None),
+        };
+        let mut agent = (self.factory)(cwd.clone());
+        let session_id = uuid::Uuid::new_v4().to_string();
+        // Persist the session so it stays resumable (CLI and ACP alike).
+        if let Some(store) = &self.store {
+            let now = chrono::Utc::now();
+            let record = crate::session::PersistedSession {
+                id: session_id.clone(),
+                title: "ACP session".to_string(),
+                model: String::new(),
+                workspace: cwd.display().to_string(),
+                status: crate::session::SessionStatus::Active,
+                pending_approval: None,
+                ui_state_json: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let _ = store.upsert_session(&record);
+            agent.set_session_store(Some(store.clone()), Some(session_id.clone()));
+        }
+        let session = Arc::new(AcpSession {
+            agent: tokio::sync::Mutex::new(agent),
+            turn: TurnHandle::new(),
+        });
+        self.sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_id.clone(), session);
+        response(id, json!({"sessionId": session_id}))
+    }
+
+    async fn handle_session_load(
+        &self,
+        id: Value,
+        params: Value,
+        outbound: &AcpOutbound,
+    ) -> Option<Value> {
+        let session_id = match params.get("sessionId").and_then(|v| v.as_str()) {
+            Some(s) => s.to_string(),
+            None => {
+                return Some(error_response(
+                    id,
+                    errors::INVALID_PARAMS,
+                    "missing sessionId",
+                    None,
+                ))
+            }
+        };
+        let cwd = match params.get("cwd").and_then(|v| v.as_str()) {
+            Some(c) => c,
+            None => {
+                return Some(error_response(
+                    id,
+                    errors::INVALID_PARAMS,
+                    "missing cwd",
+                    None,
+                ))
+            }
+        };
+        let cwd = match self.confine_cwd(cwd) {
+            Ok(p) => p,
+            Err(msg) => return Some(error_response(id, errors::INVALID_PARAMS, &msg, None)),
+        };
+
+        // Never resume over a running turn.
+        {
+            let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = sessions.get(&session_id) {
+                if existing.turn.is_busy() {
+                    return Some(error_response(
+                        id,
+                        errors::SERVER_ERROR_BUSY,
+                        "session already has a running turn",
+                        None,
+                    ));
+                }
+            }
+        }
+
+        let store = match &self.store {
+            Some(store) => store,
+            None => {
+                return Some(error_response(
+                    id,
+                    errors::INVALID_PARAMS,
+                    "no session store configured",
+                    None,
+                ))
+            }
+        };
+        match store.get_session(&session_id) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Some(error_response(
+                    id,
+                    errors::INVALID_PARAMS,
+                    &format!("session '{session_id}' not found"),
+                    None,
+                ))
+            }
+            Err(e) => {
+                return Some(error_response(
+                    id,
+                    errors::INTERNAL_ERROR,
+                    &format!("failed to load session: {e}"),
+                    None,
+                ))
+            }
+        }
+
+        // Replaying to the CLIENT is not enough: the agent itself must carry
+        // the restored conversation or the next prompt starts from nothing.
+        let mut agent = (self.factory)(cwd);
+        agent.set_session_store(Some(store.clone()), Some(session_id.clone()));
+        if let Err(e) = agent.resume_from_store(store, &session_id) {
+            return Some(error_response(
+                id,
+                errors::INTERNAL_ERROR,
+                &format!("failed to resume session: {e}"),
+                None,
+            ));
+        }
+
+        // Re-check under the same lock as the insert: a prompt claimed between
+        // the advisory check above and here must not be orphaned by a
+        // replacement handle.
+        {
+            // Scoped so the map guard is lexically gone before the replay awaits.
+            let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = sessions.get(&session_id) {
+                if existing.turn.is_busy() {
+                    return Some(error_response(
+                        id,
+                        errors::SERVER_ERROR_BUSY,
+                        "session already has a running turn",
+                        None,
+                    ));
+                }
+            }
+            sessions.insert(
+                session_id.clone(),
+                Arc::new(AcpSession {
+                    agent: tokio::sync::Mutex::new(agent),
+                    turn: TurnHandle::new(),
+                }),
+            );
+        }
+        // Replay BEFORE the response, from the LATEST step snapshot only:
+        // step records store the cumulative history, so replaying every step
+        // would stream the whole conversation once per step. Only user text
+        // and non-empty assistant text; system prompts and tool payloads are
+        // never echoed.
+        match store.list_steps(&session_id) {
+            Ok(steps) => {
+                if let Some(step) = steps.last() {
+                    for msg in &step.messages {
+                        let kind = match msg.role {
+                            MessageRole::User => "user_message_chunk",
+                            MessageRole::Assistant if !msg.content.is_empty() => {
+                                "agent_message_chunk"
+                            }
+                            _ => continue,
+                        };
+                        let note = chunk_notification(&session_id, kind, &msg.content);
+                        if outbound.send(note.to_string()).await.is_err() {
+                            return None; // the client went away
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                return Some(error_response(
+                    id,
+                    errors::INTERNAL_ERROR,
+                    &format!("failed to read session history: {e}"),
+                    None,
+                ))
+            }
+        }
+        Some(response(id, json!({})))
+    }
+
+    fn handle_session_cancel(&self, params: Value) {
+        let Some(session_id) = params.get("sessionId").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_id)
+            .cloned();
+        if let Some(session) = session {
+            session.turn.cancel_active();
+        }
+    }
+
+    async fn handle_session_prompt(
+        &self,
+        id: Value,
+        params: Value,
+        outbound: &AcpOutbound,
+        is_request: bool,
+    ) -> Option<Value> {
+        let session_id = match params.get("sessionId").and_then(|v| v.as_str()) {
+            Some(s) => s.to_string(),
+            None => {
+                return Some(error_response(
+                    id,
+                    errors::INVALID_PARAMS,
+                    "missing sessionId",
+                    None,
+                ))
+            }
+        };
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&session_id)
+            .cloned();
+        let Some(session) = session else {
+            return Some(error_response(
+                id,
+                errors::INVALID_PARAMS,
+                &format!("session '{session_id}' not found"),
+                None,
+            ));
+        };
+
+        let prompt = flatten_prompt(&params);
+        if prompt.trim().is_empty() {
+            return Some(error_response(
+                id,
+                errors::INVALID_PARAMS,
+                "empty prompt",
+                None,
+            ));
+        }
+
+        // Atomic busy claim; the token is fresh for every turn.
+        let Some(token) = session.turn.begin() else {
+            return Some(error_response(
+                id,
+                errors::SERVER_ERROR_BUSY,
+                "session already has a running turn",
+                None,
+            ));
+        };
+
+        // Detached turn: the read loop stays live for cancel and (HYP-130)
+        // permission replies. The response is written from the task.
+        let outbound = outbound.clone();
+        tokio::spawn(async move {
+            // The guard releases busy and clears the token even if the turn
+            // panics: a session must never stay busy forever.
+            struct TurnGuard(Arc<AcpSession>);
+            impl Drop for TurnGuard {
+                fn drop(&mut self) {
+                    self.0.turn.end();
+                }
+            }
+            let _guard = TurnGuard(session.clone());
+            let mut agent = session.agent.lock().await;
+            let outcome = agent.run_turn_with_cancel(prompt, token).await;
+            drop(agent);
+            let reply = match outcome {
+                Ok(outcome) => response(
+                    id,
+                    json!({
+                        "stopReason": "end_turn",
+                        "stepsTaken": outcome.steps_taken,
+                        "usage": {
+                            "inputTokens": outcome.total_usage.input_tokens,
+                            "outputTokens": outcome.total_usage.output_tokens
+                        }
+                    }),
+                ),
+                Err(crate::agent::AgentError::Cancelled) => {
+                    response(id, json!({"stopReason": "cancelled"}))
+                }
+                Err(crate::agent::AgentError::MaxStepsExceeded { .. }) => {
+                    response(id, json!({"stopReason": "max_turn_requests"}))
+                }
+                Err(crate::agent::AgentError::CostLimitExceeded {
+                    current_cost_usd,
+                    max_cost_usd,
+                }) => error_response(
+                    id,
+                    errors::INTERNAL_ERROR,
+                    "cost limit exceeded",
+                    Some(
+                        json!({"kind": "cost_limit", "message": format!("session cost ${current_cost_usd:.4} reached the ${max_cost_usd:.4} limit"), "currentCostUsd": current_cost_usd, "maxCostUsd": max_cost_usd}),
+                    ),
+                ),
+                Err(e) => error_response(
+                    id,
+                    errors::INTERNAL_ERROR,
+                    &format!("turn failed: {e}"),
+                    Some(json!({"kind": "model_error", "message": e.to_string()})),
+                ),
+            };
+            if is_request {
+                let _ = outbound.send(reply.to_string()).await;
+            }
+        });
+        None
+    }
+
+    /// `cwd` must be the canonicalized workspace root or a registered worktree.
+    fn confine_cwd(&self, raw: &str) -> Result<PathBuf, String> {
+        let cwd = Path::new(raw)
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve cwd '{raw}': {e}"))?;
+        let root = self
+            .workspace_root
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve workspace root: {e}"))?;
+        if cwd == root || registered_worktrees(&root).contains(&cwd) {
+            return Ok(cwd);
+        }
+        Err(format!(
+            "cwd '{}' is not the workspace root or a registered worktree",
+            cwd.display()
+        ))
+    }
+}
+
+/// Prompt text from ACP content blocks: text parts concatenated, embedded
+/// resources flattened, resource links rendered as their URI, unknown block
+/// types ignored (never rejected).
+pub(crate) fn flatten_prompt(params: &Value) -> String {
+    let Some(blocks) = params.get("prompt").and_then(|p| p.as_array()) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for block in blocks {
+        match block.get("type").and_then(|t| t.as_str()) {
+            Some("text") => {
+                if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(text);
+                }
+            }
+            Some("resource") => {
+                let resource = block.get("resource");
+                let text = resource
+                    .and_then(|r| r.get("text"))
+                    .and_then(|t| t.as_str())
+                    .or_else(|| resource.and_then(|r| r.get("uri")).and_then(|u| u.as_str()));
+                if let Some(text) = text {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(text);
+                }
+            }
+            Some("resource_link") => {
+                if let Some(uri) = block.get("uri").and_then(|u| u.as_str()) {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(uri);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Canonical paths of this repository's registered worktrees.
+fn registered_worktrees(root: &Path) -> Vec<PathBuf> {
+    let output = std::process::Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(root)
+        // Hook safety, same rule as worktree.rs: never inherit a caller's git env.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_PREFIX")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .output();
+    let Ok(out) = output else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .filter_map(|p| Path::new(p).canonicalize().ok())
+        .collect()
+}
+
+/// Stdio-based ACP inbound adapter: reads JSON-RPC frames from stdin.
+pub struct StdioInbound<R = tokio::io::Stdin> {
+    reader: BufReader<R>,
+}
+
+impl StdioInbound<tokio::io::Stdin> {
+    /// Read newline-delimited JSON-RPC from the process stdin.
+    pub fn new() -> Self {
+        Self {
+            reader: BufReader::new(tokio::io::stdin()),
+        }
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin + Send> StdioInbound<R> {
+    /// Same line-oriented adapter over any reader (tests use a duplex pipe).
+    pub fn from_reader(reader: R) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+        }
+    }
+}
+
+impl Default for StdioInbound<tokio::io::Stdin> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl<R: tokio::io::AsyncRead + Unpin + Send> AcpInbound for StdioInbound<R> {
+    async fn recv(&mut self) -> Option<String> {
+        // Bytes, not read_line: invalid UTF-8 becomes a parse error downstream
+        // instead of ending the connection, and the cap bounds memory.
+        const MAX_LINE: usize = 16 * 1024 * 1024;
+        loop {
+            // fill_buf/consume so an oversized frame never allocates past the
+            // cap: we stop copying at MAX_LINE and discard the remainder.
+            let mut buf: Vec<u8> = Vec::new();
+            let mut overflow = false;
+            loop {
+                let available = match self.reader.fill_buf().await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("ACP stdio read error: {}", e);
+                        return None;
+                    }
+                };
+                if available.is_empty() {
+                    if buf.is_empty() {
+                        return None; // EOF
+                    }
+                    break;
+                }
+                let newline = available.iter().position(|&b| b == b'\n');
+                let take = newline.map(|pos| pos + 1).unwrap_or(available.len());
+                if buf.len() < MAX_LINE {
+                    let room = MAX_LINE - buf.len();
+                    buf.extend_from_slice(&available[..take.min(room)]);
+                    if take > room {
+                        overflow = true;
+                    }
+                } else {
+                    overflow = true;
+                }
+                self.reader.consume(take);
+                if newline.is_some() {
+                    break;
+                }
+            }
+            if overflow {
+                eprintln!("ACP stdio: oversized frame truncated at {MAX_LINE} bytes");
+            }
+            let line = String::from_utf8_lossy(&buf);
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+}
+
+/// Spawn a task that drains an mpsc channel and writes JSON-RPC frames to stdout.
+/// Returns the outbound sender and the writer's join handle: on shutdown the
+/// caller drops every sender and awaits the handle so a queued final reply can
+/// never race process exit before its flush. This is the ONLY thing that may
+/// write to stdout under --acp.
+pub fn spawn_stdio_writer() -> (AcpOutbound, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+    let handle = tokio::spawn(async move {
+        let stdout = tokio::io::stdout();
+        let mut writer = BufWriter::new(stdout);
+        while let Some(frame) = rx.recv().await {
+            let line = format!("{}\n", frame);
+            if let Err(e) = writer.write_all(line.as_bytes()).await {
+                eprintln!("ACP stdio write error: {}", e);
+                break;
+            }
+            if let Err(e) = writer.flush().await {
+                eprintln!("ACP stdio flush error: {}", e);
+                break;
+            }
+        }
+    });
+    (AcpOutbound::new(tx), handle)
+}

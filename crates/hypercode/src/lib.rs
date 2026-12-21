@@ -1,6 +1,7 @@
 //! HyperCode — Agentic coding harness built on HyperInfer.
 
 pub mod a2a;
+pub mod acp;
 pub mod agent;
 pub mod checkpoint;
 pub mod cli;
@@ -136,6 +137,10 @@ mod web_cards_tests;
 #[cfg(test)]
 #[path = "a2a_tests.rs"]
 mod a2a_tests;
+
+#[cfg(test)]
+#[path = "acp_tests.rs"]
+mod acp_tests;
 
 #[cfg(test)]
 mod hooks_tests;
