@@ -2,7 +2,7 @@
 
 use crate::mcp::bridge::sync_mcp_tools_to_registry;
 use crate::mcp::client::McpManager;
-use crate::mcp::config::{McpConnectionStatus, McpServerConfig, McpTransport};
+use crate::mcp::config::{McpConnectionStatus, McpFileConfig, McpServerConfig, McpTransport};
 use crate::tool::{ToolContext, ToolRegistry};
 use serde_json::json;
 use std::collections::HashMap;
@@ -337,4 +337,25 @@ async fn test_stale_tools_removed_after_server_removal() {
     sync_mcp_tools_to_registry(&manager, &mut registry).await;
     let names = registry.available_tool_names();
     assert!(!names.contains(&"mock__echo".to_string()));
+}
+
+#[tokio::test]
+async fn test_with_config_does_not_persist() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = McpFileConfig {
+        catalog_mode: true,
+        servers: vec![McpServerConfig {
+            name: "echo".to_string(),
+            transport: McpTransport::Stdio {
+                command: "echo".to_string(),
+                args: vec![],
+                env: HashMap::new(),
+            },
+            enabled: true,
+            auto_load: false,
+        }],
+    };
+    let manager = McpManager::with_config(tmp.path(), cfg);
+    assert_eq!(manager.list_servers().await.len(), 1);
+    assert!(!McpFileConfig::workspace_config_path(tmp.path()).exists());
 }

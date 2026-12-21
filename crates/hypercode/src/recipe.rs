@@ -3,6 +3,9 @@
 //! A recipe packages instructions, typed parameters, optional model/approval
 //! overrides, recipe-scoped MCP servers, and composable sub-recipes.
 
+use crate::mcp::config::{
+    validate_server_name, validate_transport, McpFileConfig, McpServerConfig,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -807,6 +810,99 @@ fn resolve_sub_recipe_path(
     Ok(canonical)
 }
 
+/// A fully expanded recipe run: ordered stages plus the MCP servers they need.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecipePlan {
+    pub title: String,
+    pub stages: Vec<RecipeStage>,
+    pub mcp_servers: Vec<McpServerConfig>,
+    pub mcp_server_names: Vec<String>,
+}
+
+/// Merge a recipe tree's MCP requirements over the workspace MCP config.
+///
+/// Returns the touched servers (sorted by name) and their names. Nothing is
+/// persisted to disk.
+pub fn merge_mcp_overlay(
+    workspace_root: &Path,
+    recipes: &[Recipe],
+) -> Result<(Vec<McpServerConfig>, Vec<String>), RecipeError> {
+    let base = McpFileConfig::load_for_workspace(workspace_root);
+    let mut merged: HashMap<String, McpServerConfig> = base
+        .servers
+        .into_iter()
+        .map(|server| (server.name.clone(), server))
+        .collect();
+    let mut touched: HashSet<String> = HashSet::new();
+
+    for recipe in recipes {
+        for entry in &recipe.mcp_servers {
+            match entry {
+                RecipeMcpServer::Reference(name) => {
+                    let server = merged
+                        .get(name)
+                        .ok_or_else(|| RecipeError::UnknownMcpServer {
+                            recipe: recipe.title.clone(),
+                            server: name.clone(),
+                        })?;
+                    if !server.enabled {
+                        return Err(RecipeError::DisabledMcpServer {
+                            recipe: recipe.title.clone(),
+                            server: name.clone(),
+                        });
+                    }
+                    touched.insert(name.clone());
+                }
+                RecipeMcpServer::Inline(config) => {
+                    validate_server_name(&config.name).map_err(|message| RecipeError::Invalid {
+                        recipe: recipe.title.clone(),
+                        message,
+                    })?;
+                    validate_transport(&config.transport).map_err(|message| {
+                        RecipeError::Invalid {
+                            recipe: recipe.title.clone(),
+                            message,
+                        }
+                    })?;
+                    if !config.enabled {
+                        return Err(RecipeError::Invalid {
+                            recipe: recipe.title.clone(),
+                            message: format!("inline MCP server '{}' must be enabled", config.name),
+                        });
+                    }
+                    merged.insert(config.name.clone(), config.clone());
+                    touched.insert(config.name.clone());
+                }
+            }
+        }
+    }
+
+    let mut names: Vec<String> = touched.into_iter().collect();
+    names.sort();
+    let servers = names
+        .iter()
+        .filter_map(|name| merged.get(name).cloned())
+        .collect();
+    Ok((servers, names))
+}
+
+/// Resolve a recipe tree and its MCP overlay into an executable plan.
+pub fn build_plan(
+    root: &Recipe,
+    supplied: &HashMap<String, String>,
+    workspace_root: &Path,
+) -> Result<RecipePlan, RecipeError> {
+    validate_recipe(root)?;
+    let tree = walk_recipe(root, supplied, workspace_root)?;
+    let (mcp_servers, mcp_server_names) = merge_mcp_overlay(workspace_root, &tree.recipes)?;
+    Ok(RecipePlan {
+        title: root.title.clone(),
+        stages: tree.stages,
+        mcp_servers,
+        mcp_server_names,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1227,5 +1323,117 @@ sub_recipes:
             resolve_stages(&abs, &HashMap::new(), &workspace),
             Err(RecipeError::Invalid { .. })
         ));
+    }
+
+    fn write_mcp(root: &Path, servers: serde_json::Value) {
+        std::fs::create_dir_all(root.join(".hypercode")).unwrap();
+        std::fs::write(
+            root.join(".hypercode/mcp.json"),
+            serde_json::json!({ "catalog_mode": true, "servers": servers }).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn http_server(name: &str, enabled: bool) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "transport": { "type": "streamable_http", "url": "https://example.com/mcp" },
+            "enabled": enabled
+        })
+    }
+
+    #[test]
+    fn test_mcp_reference_resolves() {
+        let tmp = TempDir::new().unwrap();
+        write_mcp(tmp.path(), serde_json::json!([http_server("github", true)]));
+        let recipe = parse_recipe_yaml(
+            "title: r\ninstructions: x\nmcp_servers: [github]\n",
+            Path::new("r.yaml"),
+        )
+        .unwrap();
+        let (servers, names) = merge_mcp_overlay(tmp.path(), &[recipe]).unwrap();
+        assert_eq!(names, vec!["github"]);
+        assert_eq!(servers[0].name, "github");
+    }
+
+    #[test]
+    fn test_mcp_reference_missing_errors() {
+        let tmp = TempDir::new().unwrap();
+        write_mcp(tmp.path(), serde_json::json!([]));
+        let recipe = parse_recipe_yaml(
+            "title: r\ninstructions: x\nmcp_servers: [nope]\n",
+            Path::new("r.yaml"),
+        )
+        .unwrap();
+        assert!(matches!(
+            merge_mcp_overlay(tmp.path(), &[recipe]),
+            Err(RecipeError::UnknownMcpServer { ref server, .. }) if server == "nope"
+        ));
+    }
+
+    #[test]
+    fn test_mcp_reference_disabled_errors() {
+        let tmp = TempDir::new().unwrap();
+        write_mcp(tmp.path(), serde_json::json!([http_server("off", false)]));
+        let recipe = parse_recipe_yaml(
+            "title: r\ninstructions: x\nmcp_servers: [off]\n",
+            Path::new("r.yaml"),
+        )
+        .unwrap();
+        assert!(matches!(
+            merge_mcp_overlay(tmp.path(), &[recipe]),
+            Err(RecipeError::DisabledMcpServer { ref server, .. }) if server == "off"
+        ));
+    }
+
+    #[test]
+    fn test_inline_mcp_overrides_by_name_without_disk_write() {
+        let tmp = TempDir::new().unwrap();
+        write_mcp(tmp.path(), serde_json::json!([http_server("db", true)]));
+        let raw = "title: r\ninstructions: x\nmcp_servers:\n  - name: db\n    transport:\n      type: stdio\n      command: echo\n";
+        let recipe = parse_recipe_yaml(raw, Path::new("r.yaml")).unwrap();
+        let (servers, _) = merge_mcp_overlay(tmp.path(), &[recipe]).unwrap();
+        assert!(matches!(
+            servers[0].transport,
+            crate::mcp::config::McpTransport::Stdio { .. }
+        ));
+        let on_disk = McpFileConfig::load_for_workspace(tmp.path());
+        assert!(matches!(
+            on_disk.servers[0].transport,
+            crate::mcp::config::McpTransport::StreamableHttp { .. }
+        ));
+    }
+
+    #[test]
+    fn test_inline_mcp_disabled_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let raw = "title: r\ninstructions: x\nmcp_servers:\n  - name: off\n    enabled: false\n    transport:\n      type: stdio\n      command: echo\n";
+        let recipe = parse_recipe_yaml(raw, Path::new("r.yaml")).unwrap();
+        assert!(matches!(
+            merge_mcp_overlay(tmp.path(), &[recipe]),
+            Err(RecipeError::Invalid { ref message, .. }) if message.contains("enabled")
+        ));
+    }
+
+    #[test]
+    fn test_build_plan_carries_stages_and_servers() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join(".hypercode/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_mcp(tmp.path(), serde_json::json!([http_server("github", true)]));
+        std::fs::write(
+            dir.join("child.yaml"),
+            "title: Child\ninstructions: child\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("root.yaml"),
+            "title: Root\ninstructions: root\nmcp_servers: [github]\nsub_recipes:\n  - recipe: child.yaml\n",
+        )
+        .unwrap();
+        let root = load_recipe_file(&dir.join("root.yaml")).unwrap();
+        let plan = build_plan(&root, &HashMap::new(), tmp.path()).unwrap();
+        assert_eq!(plan.stages.len(), 2);
+        assert_eq!(plan.mcp_server_names, vec!["github"]);
     }
 }
