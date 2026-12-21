@@ -1291,3 +1291,226 @@ async fn test_chatty_child_never_blocks() {
         "chatty backend must not block the turn"
     );
 }
+
+// ============================================================================
+// Task 2: permission requests
+// ============================================================================
+
+/// Read messages until a `session/request_permission` arrives; returns its id.
+async fn await_permission(rx: &mut tokio::sync::mpsc::Receiver<String>) -> i64 {
+    loop {
+        let raw = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("permission request should arrive")
+            .expect("outbound closed");
+        let msg: Value = serde_json::from_str(&raw).unwrap();
+        if msg["method"] == "session/request_permission" {
+            return msg["id"].as_i64().expect("numeric permission id");
+        }
+    }
+}
+
+/// Read messages until the JSON-RPC response (streamed updates carry no id).
+async fn await_response(rx: &mut tokio::sync::mpsc::Receiver<String>) -> Value {
+    loop {
+        let raw = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("a response should arrive")
+            .expect("outbound closed");
+        let msg: Value = serde_json::from_str(&raw).unwrap();
+        if msg.get("id").is_some() && msg.get("method").is_none() {
+            return msg;
+        }
+    }
+}
+
+/// Dispatcher whose root agent wants to write one file (gated in SmartSandbox),
+/// with a short permission timeout and the dispatcher kept observable.
+fn permission_setup(
+    timeout_ms: u64,
+) -> (
+    Arc<AcpDispatcher>,
+    tokio::sync::mpsc::Sender<String>,
+    tokio::sync::mpsc::Receiver<String>,
+    tempfile::TempDir,
+) {
+    let workspace = tempfile::TempDir::new().unwrap();
+    let root = workspace.path().to_path_buf();
+    let target = root.join("written.txt");
+    let backend = Arc::new(ToolCallBackend {
+        tool_name: "write_file".to_string(),
+        tool_args: serde_json::json!({"path": target.to_string_lossy(), "content": "hi"})
+            .to_string(),
+        tool_output: String::new(),
+        tool_error: false,
+    });
+    let factory_root = root.clone();
+    let factory: AgentFactory = Arc::new(move |_cwd| {
+        let config = AgentConfig {
+            model: "mock".to_string(),
+            api_key_id: "k".to_string(),
+            max_steps: 5,
+            approval_mode: ApprovalMode::SmartSandbox,
+            ..Default::default()
+        };
+        Agent::new(
+            config,
+            backend.clone(),
+            ToolRegistry::with_default_coding_tools(),
+            ToolContext::new(factory_root.clone()),
+        )
+    });
+    let dispatcher = Arc::new(
+        AcpDispatcher::new(factory, None, root)
+            .with_permission_timeout(Duration::from_millis(timeout_ms)),
+    );
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
+    let d = dispatcher.clone();
+    tokio::spawn(async move {
+        let mut inbound = ChannelInbound { rx: in_rx };
+        d.serve(&mut inbound, AcpOutbound::new(out_tx)).await;
+    });
+    (dispatcher, in_tx, out_rx, workspace)
+}
+
+async fn create_session(
+    tx: &tokio::sync::mpsc::Sender<String>,
+    rx: &mut tokio::sync::mpsc::Receiver<String>,
+    root: &std::path::Path,
+) -> String {
+    tx.send(
+        request(
+            serde_json::json!(1),
+            "session/new",
+            serde_json::json!({"cwd": root.to_string_lossy(), "mcpServers": []}),
+        )
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let reply = await_response(rx).await;
+    reply["result"]["sessionId"].as_str().unwrap().to_string()
+}
+
+fn prompt(id: i64, session: &str) -> String {
+    request(
+        serde_json::json!(id),
+        "session/prompt",
+        serde_json::json!({"sessionId": session, "prompt": [{"type": "text", "text": "write it"}]}),
+    )
+    .to_string()
+}
+
+fn permission_reply(id: i64, option: &str) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0", "id": id,
+        "result": {"outcome": {"outcome": "selected", "optionId": option}}
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn test_permission_allow_round_trip() {
+    let (_d, tx, mut rx, ws) = permission_setup(5_000);
+    let session = create_session(&tx, &mut rx, ws.path()).await;
+    tx.send(prompt(2, &session)).await.unwrap();
+
+    let perm_id = await_permission(&mut rx).await;
+    tx.send(permission_reply(perm_id, "allow")).await.unwrap();
+
+    let resp = await_response(&mut rx).await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+    assert!(
+        ws.path().join("written.txt").exists(),
+        "the allowed write must land"
+    );
+}
+
+#[tokio::test]
+async fn test_permission_deny() {
+    let (_d, tx, mut rx, ws) = permission_setup(5_000);
+    let session = create_session(&tx, &mut rx, ws.path()).await;
+    tx.send(prompt(3, &session)).await.unwrap();
+
+    let perm_id = await_permission(&mut rx).await;
+    tx.send(permission_reply(perm_id, "reject")).await.unwrap();
+
+    let resp = await_response(&mut rx).await;
+    assert_eq!(
+        resp["result"]["stopReason"], "end_turn",
+        "the child continues after a denial"
+    );
+    assert!(
+        !ws.path().join("written.txt").exists(),
+        "a denied write must not land"
+    );
+}
+
+#[tokio::test]
+async fn test_permission_timeout_denies() {
+    let (_d, tx, mut rx, ws) = permission_setup(50);
+    let session = create_session(&tx, &mut rx, ws.path()).await;
+    tx.send(prompt(4, &session)).await.unwrap();
+
+    let _perm_id = await_permission(&mut rx).await;
+    // No reply: the timeout must deny and the turn must still finish.
+    let resp = await_response(&mut rx).await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+    assert!(!ws.path().join("written.txt").exists());
+}
+
+#[tokio::test]
+async fn test_permission_wrong_id_ignored() {
+    let (_d, tx, mut rx, ws) = permission_setup(50);
+    let session = create_session(&tx, &mut rx, ws.path()).await;
+    tx.send(prompt(5, &session)).await.unwrap();
+
+    let perm_id = await_permission(&mut rx).await;
+    // An unrelated id must not resolve the pending request.
+    tx.send(permission_reply(perm_id + 9_999, "allow"))
+        .await
+        .unwrap();
+
+    let resp = await_response(&mut rx).await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+    assert!(
+        !ws.path().join("written.txt").exists(),
+        "the wrong-id reply must not count as an allow"
+    );
+}
+
+#[tokio::test]
+async fn test_permission_cancel_cleans_pending() {
+    let (dispatcher, tx, mut rx, ws) = permission_setup(60_000);
+    let session = create_session(&tx, &mut rx, ws.path()).await;
+    tx.send(prompt(6, &session)).await.unwrap();
+
+    let _perm_id = await_permission(&mut rx).await;
+    tx.send(notification("session/cancel", serde_json::json!({"sessionId": session})).to_string())
+        .await
+        .unwrap();
+
+    let resp = await_response(&mut rx).await;
+    assert_eq!(resp["result"]["stopReason"], "cancelled");
+    // The handler's guard removed its pending entry on cancellation.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(dispatcher.pending_len(), 0, "pending must not leak");
+}
+
+#[tokio::test]
+async fn test_permission_disconnect_denies() {
+    let (_d, tx, mut rx, ws) = permission_setup(60_000);
+    let session = create_session(&tx, &mut rx, ws.path()).await;
+    tx.send(prompt(7, &session)).await.unwrap();
+    let _perm_id = await_permission(&mut rx).await;
+
+    // The client disappears while the approval is pending: the connection
+    // close must settle the turn (deny + cancel), never hang it.
+    drop(tx);
+    let resp = tokio::time::timeout(Duration::from_secs(10), await_response(&mut rx))
+        .await
+        .expect("the turn must settle on disconnect");
+    let stop = &resp["result"]["stopReason"];
+    assert!(stop == "cancelled" || stop == "end_turn", "{resp}");
+}
