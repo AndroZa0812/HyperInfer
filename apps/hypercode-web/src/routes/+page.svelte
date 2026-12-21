@@ -250,6 +250,7 @@
 	});
 
 	let destroyed = false;
+	let connecting = false;
 
 	onDestroy(() => {
 		destroyed = true;
@@ -277,7 +278,8 @@
 	}
 
 	async function connectAcp() {
-		if (acp) return;
+		if (acp || connecting) return;
+		connecting = true;
 		const client = new AcpClient();
 		try {
 			await client.connect({
@@ -300,7 +302,9 @@
 				},
 				onClose: () => {
 					const wasConnected = acp === client;
-					acp = null;
+					// A late close of a superseded socket must not disable
+					// the live one.
+					if (acp === client) acp = null;
 					if (wasConnected && !destroyed && activeSessionId) {
 						acpReconnecting = true;
 						resyncSession(activeSessionId);
@@ -313,13 +317,18 @@
 		} catch {
 			// No ACP transport available: the REST path stays in charge.
 			client.close();
+		} finally {
+			connecting = false;
 		}
 	}
 
 	async function resyncSession(sid: string) {
+		// A turn owns the transcript while it streams; a resync would
+		// truncate the visible reply.
+		if (streaming) return;
 		try {
 			const session = await webApi.getSession(sid);
-			if (destroyed || activeSessionId !== sid) return;
+			if (destroyed || activeSessionId !== sid || streaming) return;
 			messages = session.messages;
 			commandLogs = [];
 			activeToolEvents = [];
@@ -640,6 +649,8 @@
 		if (!activeSessionId) {
 			await createNewSession();
 		}
+		// Another submit may have started a turn while we waited.
+		if (streaming) return;
 		const sid = activeSessionId!;
 
 		streamError = '';
@@ -1321,8 +1332,8 @@
 	async function cancelTurn() {
 		if (!activeSessionId) return;
 		try {
-			if (acp?.isConnected && activeSessionId) {
-				await acp.cancel(activeSessionId);
+			if (acp?.isConnected && activeSessionId && acp.cancel(activeSessionId)) {
+				// Sent over ACP.
 			} else {
 				await webApi.cancelSession(activeSessionId);
 			}
