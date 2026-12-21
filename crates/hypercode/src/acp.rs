@@ -276,6 +276,9 @@ impl TurnHandle {
     /// Atomically claim the session for one turn, minting a fresh token.
     /// `None` when a turn is already running.
     pub fn begin(&self) -> Option<CancellationToken> {
+        // Mint and store the token BEFORE publishing busy: a cancel landing
+        // right after the CAS must find the token, not None.
+        let token = CancellationToken::new();
         if self
             .busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -283,7 +286,6 @@ impl TurnHandle {
         {
             return None;
         }
-        let token = CancellationToken::new();
         *self.cancel.lock().unwrap_or_else(|p| p.into_inner()) = Some(token.clone());
         Some(token)
     }
@@ -326,6 +328,11 @@ pub trait AttachedTurn: Send + Sync {
         sink: Arc<dyn crate::agent::EventSink>,
         handler: Arc<dyn crate::agent::ApprovalHandler>,
     ) -> Result<crate::agent::TurnOutcome, crate::agent::AgentError>;
+
+    /// The session's conversation, for `session/load` replay.
+    async fn history(&self) -> Vec<hyperinfer_core::ChatMessage> {
+        Vec::new()
+    }
 }
 
 /// A session resolved from a shared source: its turn state plus the runner.
@@ -704,7 +711,7 @@ impl AcpDispatcher {
             }
             // session/cancel is a NOTIFICATION: no response is written.
             "session/cancel" => {
-                self.handle_session_cancel(params);
+                self.handle_session_cancel(params).await;
                 None
             }
             _ => Some(error_response(
@@ -821,7 +828,24 @@ impl AcpDispatcher {
         };
         if let Some(source) = &self.session_source {
             return match source.load(&session_id, &cwd).await {
-                Ok(_attached) => Some(response(id, json!({}))),
+                Ok(attached) => {
+                    // Replay the live conversation before the response so a
+                    // reconnecting client can resync.
+                    for msg in attached.runner.history().await {
+                        let kind = match msg.role {
+                            MessageRole::User => "user_message_chunk",
+                            MessageRole::Assistant if !msg.content.is_empty() => {
+                                "agent_message_chunk"
+                            }
+                            _ => continue,
+                        };
+                        let note = chunk_notification(&session_id, kind, &msg.content);
+                        if outbound.send(note.to_string()).await.is_err() {
+                            return None;
+                        }
+                    }
+                    Some(response(id, json!({})))
+                }
                 Err(e) => Some(error_response(id, errors::INVALID_PARAMS, &e, None)),
             };
         }
@@ -954,10 +978,17 @@ impl AcpDispatcher {
         Some(response(id, json!({})))
     }
 
-    fn handle_session_cancel(&self, params: Value) {
+    async fn handle_session_cancel(&self, params: Value) {
         let Some(session_id) = params.get("sessionId").and_then(|v| v.as_str()) else {
             return;
         };
+        // Shared-source mode (web): the turn handle lives in the web map.
+        if let Some(source) = &self.session_source {
+            if let Some(attached) = source.resolve(session_id).await {
+                attached.turn.cancel_active();
+            }
+            return;
+        }
         let session = self
             .sessions
             .lock()
@@ -1030,11 +1061,18 @@ impl AcpDispatcher {
                 self.permission_timeout,
             ));
             tokio::spawn(async move {
+                struct SharedTurnGuard(Arc<TurnHandle>);
+                impl Drop for SharedTurnGuard {
+                    fn drop(&mut self) {
+                        self.0.end();
+                    }
+                }
+                let _guard = SharedTurnGuard(attached.turn.clone());
                 let outcome = attached
                     .runner
                     .run_turn_with_io(prompt, token, sink, handler)
                     .await;
-                attached.turn.end();
+                // (the guard above releases the turn even on panic)
                 if is_request {
                     let _ = outbound.send(turn_reply(id, outcome).to_string()).await;
                 }

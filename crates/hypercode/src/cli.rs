@@ -2278,6 +2278,13 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             ws_context,
         )
         .with_cli_overrides(cli_overrides);
+        let server = match crate::session::SessionStore::open_default() {
+            Ok(store) => server.with_session_store(std::sync::Arc::new(store)),
+            Err(e) => {
+                eprintln!("Warning: web sessions will not persist: {e}");
+                server
+            }
+        };
         return server.serve_localhost(port).await;
     }
 

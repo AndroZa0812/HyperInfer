@@ -2947,13 +2947,13 @@ async fn send_message_handler(
             });
             return;
         };
-        if turn.is_busy() {
+        // Atomic claim: is_busy() + begin() would race two concurrent sends.
+        let Some(cancel) = turn.begin() else {
             let _ = tx.send(WebStreamEvent::Error {
                 message: "Session is busy".to_string(),
             });
             return;
-        }
-        let cancel = turn.begin().expect("checked above");
+        };
         struct TurnClaim(Arc<crate::acp::TurnHandle>);
         impl Drop for TurnClaim {
             fn drop(&mut self) {
@@ -3961,6 +3961,11 @@ async fn fork_session_handler(
         .write()
         .await
         .insert(new_id.clone(), Arc::new(Mutex::new(new_session)));
+    state
+        .turns
+        .write()
+        .await
+        .insert(new_id.clone(), Arc::new(crate::acp::TurnHandle::new()));
 
     (
         StatusCode::CREATED,
@@ -4388,6 +4393,7 @@ struct WebSessionSource {
 
 /// One turn on a live web session with the ACP IO swapped in.
 struct WebTurnRunner {
+    state: Arc<WebState>,
     session: Arc<Mutex<WebSession>>,
 }
 
@@ -4402,14 +4408,57 @@ impl crate::acp::AttachedTurn for WebTurnRunner {
     ) -> Result<crate::agent::TurnOutcome, crate::agent::AgentError> {
         let mut session = self.session.lock().await;
         session.running = true;
-        // The swap restores the REST sink/handler on drop, panic included.
+
+        // Same bookkeeping as a REST turn: offsets, then the user message.
+        let next_turn = session.agent.turn_counter() + 1;
+        let msg_len = session.messages.len();
+        let hist_len = session.agent.history().len();
+        session.turn_message_offsets.insert(next_turn, msg_len);
+        session.message_history_offsets.insert(msg_len, hist_len);
+        session.messages.push(WebChatMessage {
+            id: Uuid::new_v4().to_string(),
+            role: "user".to_string(),
+            content: prompt.clone(),
+            timestamp: Utc::now(),
+            tool_events: Vec::new(),
+            attachments: Vec::new(),
+            image_names: Vec::new(),
+            branch_index: None,
+            branch_count: None,
+        });
+
         let outcome = {
             // Scoped so the swap (and its restore) ends before the bookkeeping.
             let mut io = crate::acp::IoSwap::new(&mut session.agent, sink, handler);
             io.agent().run_turn_with_cancel(prompt, token).await
         };
         session.running = false;
+
+        if let Ok(turn) = &outcome {
+            session.messages.push(WebChatMessage {
+                id: Uuid::new_v4().to_string(),
+                role: "assistant".to_string(),
+                content: turn.final_response.clone(),
+                timestamp: Utc::now(),
+                tool_events: Vec::new(),
+                attachments: Vec::new(),
+                image_names: Vec::new(),
+                branch_index: None,
+                branch_count: None,
+            });
+        }
+        // Match the REST path's end-of-turn posture: fail closed once the
+        // ACP handler is gone (the swap already restored the previous pair).
+        session
+            .agent
+            .set_approval_handler(crate::agent::RejectAllHandler);
+        let session_id = session.id.clone();
+        persist_web_session(&self.state, &session_id, &session).await;
         outcome
+    }
+
+    async fn history(&self) -> Vec<hyperinfer_core::ChatMessage> {
+        self.session.lock().await.agent.history().to_vec()
     }
 }
 
@@ -4420,7 +4469,10 @@ impl crate::acp::SessionSource for WebSessionSource {
         let turn = self.state.turns.read().await.get(id).cloned()?;
         Some(crate::acp::AttachedSession {
             turn,
-            runner: Arc::new(WebTurnRunner { session }),
+            runner: Arc::new(WebTurnRunner {
+                state: self.state.clone(),
+                session,
+            }),
         })
     }
 
@@ -4430,13 +4482,21 @@ impl crate::acp::SessionSource for WebSessionSource {
     ) -> Result<(String, crate::acp::AttachedSession), String> {
         let id = uuid::Uuid::new_v4().to_string();
         let created_at = Utc::now();
+        // Keep the configured context (sandbox runner, LSP, output filters)
+        // and only re-root it at this session's cwd - same rule as the CLI.
+        let mut child_ctx = self.state.tool_ctx.clone();
+        child_ctx.workspace_root = cwd.to_path_buf();
+        child_ctx.sandbox_policy = crate::sandbox::SandboxPolicy::restricted_for_workspace(cwd);
+        child_ctx.protected_paths = vec![cwd.join(".git"), cwd.join(".hypercode")];
+        let ws = crate::context::WorkspaceContext::discover(cwd);
         let mut agent = Agent::new(
             self.state.agent_config.read().await.clone(),
             self.state.backend.read().await.clone(),
             self.state.tools.clone(),
-            ToolContext::new(cwd),
+            child_ctx,
         )
         .with_mcp_manager(self.state.mcp_manager.clone())
+        .with_discovered_context(&ws)
         .with_session_id(id.clone());
         if let Some(store) = &self.state.session_store {
             agent.set_session_store(Some(store.clone()), Some(id.clone()));
@@ -4475,6 +4535,7 @@ impl crate::acp::SessionSource for WebSessionSource {
             crate::acp::AttachedSession {
                 turn,
                 runner: Arc::new(WebTurnRunner {
+                    state: self.state.clone(),
                     session: session_arc,
                 }),
             },
