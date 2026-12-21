@@ -68,6 +68,117 @@ impl AcpOutbound {
             .await
             .map_err(|e| format!("outbound closed: {e}"))
     }
+
+    /// Non-blocking send for the event-sink path: a slow client must never
+    /// stall the agent loop. If the channel is full or closed, the chunk is
+    /// dropped (the client simply misses it).
+    pub fn try_send(&self, msg: String) -> Result<(), String> {
+        self.tx.try_send(msg).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => {
+                "outbound channel full (chunk dropped)".to_string()
+            }
+            mpsc::error::TrySendError::Closed(_) => "outbound channel closed".to_string(),
+        })
+    }
+}
+
+/// Event sink that forwards agent events to the ACP client as `session/update`
+/// notifications. Uses `try_send` so a slow client never blocks the agent loop.
+pub struct AcpEventSink {
+    outbound: AcpOutbound,
+    session_id: String,
+}
+
+impl AcpEventSink {
+    pub fn new(outbound: AcpOutbound, session_id: String) -> Self {
+        Self {
+            outbound,
+            session_id,
+        }
+    }
+}
+
+impl crate::agent::EventSink for AcpEventSink {
+    fn on_event(&self, event: &crate::agent::AgentEvent) {
+        match event {
+            crate::agent::AgentEvent::AssistantDelta { text } => {
+                let msg = chunk_notification(&self.session_id, "agent_message_chunk", text);
+                let _ = self.outbound.try_send(msg.to_string());
+            }
+            crate::agent::AgentEvent::ToolStarted { tool_call, target } => {
+                let title = if target.is_empty() {
+                    tool_call.name.clone()
+                } else {
+                    format!("{} ({})", tool_call.name, target)
+                };
+                let msg = notification(
+                    "session/update",
+                    json!({
+                        "sessionId": self.session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tool_call.id,
+                            "title": title,
+                            "status": "in_progress"
+                        }
+                    }),
+                );
+                let _ = self.outbound.try_send(msg.to_string());
+            }
+            crate::agent::AgentEvent::ToolExecuted { tool_call, output } => {
+                let status = if output.is_error {
+                    "failed"
+                } else {
+                    "completed"
+                };
+                // Truncate to 4096 bytes on a UTF-8 char boundary.
+                let content = truncate_utf8(&output.content, 4096);
+                let msg = notification(
+                    "session/update",
+                    json!({
+                        "sessionId": self.session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": tool_call.id,
+                            "status": status,
+                            "content": [
+                                {
+                                    "type": "content",
+                                    "content": {
+                                        "type": "text",
+                                        "text": content
+                                    }
+                                }
+                            ]
+                        }
+                    }),
+                );
+                let _ = self.outbound.try_send(msg.to_string());
+            }
+            crate::agent::AgentEvent::ContextCompacted { .. } => {
+                let msg = chunk_notification(
+                    &self.session_id,
+                    "agent_thought_chunk",
+                    "context compacted",
+                );
+                let _ = self.outbound.try_send(msg.to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Truncate `s` to at most `max_bytes` bytes, breaking on a UTF-8 char boundary.
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut byte_idx = max_bytes;
+    // Back up to the start of the current UTF-8 codepoint.
+    while byte_idx > 0 && (s.as_bytes()[byte_idx] & 0xC0) == 0x80 {
+        byte_idx -= 1;
+    }
+    s[..byte_idx].to_string()
 }
 
 /// Build a JSON-RPC request envelope.
@@ -260,7 +371,7 @@ impl AcpDispatcher {
 
         let reply = match method.as_str() {
             "initialize" => Some(self.handle_initialize(id, params)),
-            "session/new" => Some(self.handle_session_new(id, params)),
+            "session/new" => Some(self.handle_session_new(id, params, outbound)),
             "session/load" => self.handle_session_load(id, params, outbound).await,
             "session/prompt" => {
                 self.handle_session_prompt(id, params, outbound, is_request)
@@ -295,7 +406,7 @@ impl AcpDispatcher {
         )
     }
 
-    fn handle_session_new(&self, id: Value, params: Value) -> Value {
+    fn handle_session_new(&self, id: Value, params: Value, outbound: &AcpOutbound) -> Value {
         let cwd = match params.get("cwd").and_then(|v| v.as_str()) {
             Some(c) => c,
             None => return error_response(id, errors::INVALID_PARAMS, "missing cwd", None),
@@ -324,6 +435,8 @@ impl AcpDispatcher {
             let _ = store.upsert_session(&record);
             agent.set_session_store(Some(store.clone()), Some(session_id.clone()));
         }
+        // Attach the event sink so streaming updates reach the client.
+        agent.set_event_sink(AcpEventSink::new(outbound.clone(), session_id.clone()));
         let session = Arc::new(AcpSession {
             agent: tokio::sync::Mutex::new(agent),
             turn: TurnHandle::new(),
@@ -418,6 +531,8 @@ impl AcpDispatcher {
         // the restored conversation or the next prompt starts from nothing.
         let mut agent = (self.factory)(cwd);
         agent.set_session_store(Some(store.clone()), Some(session_id.clone()));
+        // Attach the event sink so streaming updates reach the client.
+        agent.set_event_sink(AcpEventSink::new(outbound.clone(), session_id.clone()));
         if let Err(e) = agent.resume_from_store(store, &session_id) {
             return Some(error_response(
                 id,

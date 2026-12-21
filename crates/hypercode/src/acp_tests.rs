@@ -6,7 +6,9 @@ use crate::agent::{Agent, AgentConfig, ApprovalMode, ChatBackend, ChatStream};
 use crate::session::SessionStore;
 use crate::tool::{ToolContext, ToolRegistry};
 use async_trait::async_trait;
-use hyperinfer_core::{ChatChunk, ChatMessage, ChatRequest, ChatResponse, HyperInferError};
+use hyperinfer_core::{
+    ChatChunk, ChatMessage, ChatRequest, ChatResponse, HyperInferError, MessageRole, ToolCall,
+};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
@@ -140,6 +142,17 @@ impl Harness {
         serde_json::from_str(&raw).expect("reply is JSON")
     }
 
+    /// Skip notifications and return the next response (has "result" or "error").
+    async fn next_response(&mut self) -> Value {
+        loop {
+            let msg = self.reply().await;
+            if msg.get("result").is_some() || msg.get("error").is_some() {
+                return msg;
+            }
+            // Otherwise it's a notification (has "method") - skip it.
+        }
+    }
+
     /// Close the client end of the connection (serve loop ends, cancels turns).
     fn close(&mut self) {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
@@ -201,7 +214,7 @@ async fn test_initialize_handshake() {
         serde_json::json!({"protocolVersion": 1}),
     ))
     .await;
-    let reply = h.reply().await;
+    let reply = h.next_response().await;
     assert_eq!(reply["result"]["protocolVersion"], 1);
     assert_eq!(reply["result"]["agentCapabilities"]["loadSession"], true);
 }
@@ -215,7 +228,7 @@ async fn test_unknown_method_is_32601() {
         serde_json::json!({}),
     ))
     .await;
-    let reply = h.reply().await;
+    let reply = h.next_response().await;
     assert_eq!(reply["error"]["code"], errors::METHOD_NOT_FOUND);
     assert_eq!(reply["id"], 2);
 }
@@ -224,7 +237,7 @@ async fn test_unknown_method_is_32601() {
 async fn test_malformed_json_keeps_serving() {
     let mut h = start(0).await;
     h.in_tx.send("{not json".to_string()).await.unwrap();
-    let reply = h.reply().await;
+    let reply = h.next_response().await;
     assert_eq!(reply["error"]["code"], errors::PARSE_ERROR);
     assert_eq!(reply["id"], Value::Null);
 
@@ -235,7 +248,7 @@ async fn test_malformed_json_keeps_serving() {
         serde_json::json!({}),
     ))
     .await;
-    let reply = h.reply().await;
+    let reply = h.next_response().await;
     assert_eq!(reply["result"]["agentCapabilities"]["loadSession"], true);
 }
 
@@ -243,7 +256,7 @@ async fn test_malformed_json_keeps_serving() {
 async fn test_missing_method_is_error() {
     let mut h = start(0).await;
     h.send(serde_json::json!({"jsonrpc": "2.0", "id": 4})).await;
-    let reply = h.reply().await;
+    let reply = h.next_response().await;
     assert_eq!(reply["error"]["code"], errors::INVALID_REQUEST);
     assert_eq!(reply["id"], 4);
 }
@@ -259,7 +272,7 @@ async fn test_session_new_confines_cwd() {
         serde_json::json!({"cwd": "/", "mcpServers": []}),
     ))
     .await;
-    let reply = h.reply().await;
+    let reply = h.next_response().await;
     assert_eq!(reply["error"]["code"], errors::INVALID_PARAMS);
 }
 
@@ -279,7 +292,7 @@ async fn test_load_unknown_session_errors() {
         serde_json::json!({"sessionId": "nope", "cwd": h.root().to_string_lossy(), "mcpServers": []}),
     ))
     .await;
-    let reply = h.reply().await;
+    let reply = h.next_response().await;
     assert_eq!(reply["error"]["code"], errors::INVALID_PARAMS);
 }
 
@@ -322,6 +335,7 @@ async fn test_load_replays_history_before_response() {
     );
 
     let second = h.reply().await;
+    assert_eq!(second["method"], "session/update");
     assert_eq!(
         second["params"]["update"]["sessionUpdate"],
         "agent_message_chunk"
@@ -331,7 +345,7 @@ async fn test_load_replays_history_before_response() {
         "first answer"
     );
 
-    let third = h.reply().await;
+    let third = h.next_response().await;
     assert!(
         third.get("result").is_some(),
         "response after the replay: {third}"
@@ -348,7 +362,7 @@ async fn test_load_empty_session_replays_nothing() {
         serde_json::json!({"sessionId": "s-2", "cwd": h.root().to_string_lossy(), "mcpServers": []}),
     ))
     .await;
-    let reply = h.reply().await;
+    let reply = h.next_response().await;
     assert_eq!(reply["result"], serde_json::json!({}));
 }
 
@@ -364,7 +378,7 @@ async fn test_prompt_returns_end_turn() {
         serde_json::json!({"sessionId": id, "prompt": [{"type": "text", "text": "hello"}]}),
     ))
     .await;
-    let reply = h.reply().await;
+    let reply = h.next_response().await;
     assert_eq!(reply["result"]["stopReason"], "end_turn");
 }
 
@@ -385,10 +399,10 @@ async fn test_second_prompt_is_busy_while_first_runs() {
         serde_json::json!({"sessionId": id, "prompt": [{"type": "text", "text": "two"}]}),
     ))
     .await;
-    let busy = h.reply().await;
+    let busy = h.next_response().await;
     assert_eq!(busy["error"]["code"], errors::SERVER_ERROR_BUSY);
     // ...and the first still completes normally.
-    let first = h.reply().await;
+    let first = h.next_response().await;
     assert_eq!(first["result"]["stopReason"], "end_turn");
 }
 
@@ -409,7 +423,7 @@ async fn test_cancel_mid_turn_returns_cancelled() {
         serde_json::json!({"sessionId": id}),
     ))
     .await;
-    let reply = h.reply().await;
+    let reply = h.next_response().await;
     assert_eq!(reply["result"]["stopReason"], "cancelled");
 }
 
@@ -440,7 +454,7 @@ async fn test_followup_prompt_after_cancel_works() {
         serde_json::json!({"sessionId": id, "prompt": [{"type": "text", "text": "again"}]}),
     ))
     .await;
-    let second = h.reply().await;
+    let second = h.next_response().await;
     assert_eq!(
         second["result"]["stopReason"], "end_turn",
         "a later turn must not inherit the cancelled token"
@@ -516,7 +530,7 @@ async fn test_close_cancels_active_turns() {
 
     // Closing the connection must cancel the in-flight turn.
     h.close();
-    let reply = h.reply().await;
+    let reply = h.next_response().await;
     assert_eq!(reply["result"]["stopReason"], "cancelled");
 }
 
@@ -538,10 +552,10 @@ async fn test_load_rejects_busy_session() {
         serde_json::json!({"sessionId": id, "cwd": h.root().to_string_lossy(), "mcpServers": []}),
     ))
     .await;
-    let reply = h.reply().await;
+    let reply = h.next_response().await;
     assert_eq!(reply["error"]["code"], errors::SERVER_ERROR_BUSY);
     // The running turn still completes.
-    let running = h.reply().await;
+    let running = h.next_response().await;
     assert_eq!(running["result"]["stopReason"], "end_turn");
 }
 
@@ -642,11 +656,16 @@ async fn test_max_steps_maps_to_max_turn_requests() {
         )
         .await
         .unwrap();
-    let raw = tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let reply: Value = serde_json::from_str(&raw).unwrap();
+    let reply = loop {
+        let raw = tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let msg: Value = serde_json::from_str(&raw).unwrap();
+        if msg.get("id").is_some() {
+            break msg; // the JSON-RPC response (streamed updates have no id)
+        }
+    };
     assert_eq!(reply["result"]["stopReason"], "max_turn_requests");
 }
 
@@ -685,7 +704,7 @@ async fn test_load_then_prompt_carries_history() {
         serde_json::json!({"sessionId": "s-9", "prompt": [{"type": "text", "text": "what number?"}]}),
     ))
     .await;
-    let reply = h.reply().await;
+    let reply = h.next_response().await;
     assert_eq!(reply["result"]["stopReason"], "end_turn");
 
     // The child prompt must have carried the resumed history.
@@ -814,11 +833,16 @@ async fn test_busy_released_after_panicking_turn() {
         )
         .await
         .unwrap();
-    let raw = tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let reply: Value = serde_json::from_str(&raw).unwrap();
+    let reply = loop {
+        let raw = tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let msg: Value = serde_json::from_str(&raw).unwrap();
+        if msg.get("id").is_some() {
+            break msg; // the JSON-RPC response (streamed updates carry no id)
+        }
+    };
     assert_eq!(
         reply["result"]["stopReason"], "end_turn",
         "a panicked turn must not leave the session busy: {reply}"
@@ -842,7 +866,7 @@ async fn test_cancel_racing_completion_is_exactly_one_response() {
     ))
     .await;
 
-    let reply = h.reply().await;
+    let reply = h.next_response().await;
     let stop = &reply["result"]["stopReason"];
     assert!(
         stop == "end_turn" || stop == "cancelled",
@@ -854,5 +878,416 @@ async fn test_cancel_racing_completion_is_exactly_one_response() {
             .await
             .is_err(),
         "a turn must answer exactly once"
+    );
+}
+
+// --- Task 1: event streaming (HYP-130) ---
+
+/// Mock backend that emits multiple text deltas.
+struct DeltaBackend {
+    deltas: Vec<String>,
+}
+
+#[async_trait]
+impl ChatBackend for DeltaBackend {
+    async fn chat(
+        &self,
+        _key: &str,
+        _request: ChatRequest,
+    ) -> Result<ChatResponse, HyperInferError> {
+        Err(HyperInferError::Config(std::io::Error::other("unused")))
+    }
+
+    async fn chat_stream(
+        &self,
+        _key: &str,
+        _request: ChatRequest,
+    ) -> Result<ChatStream, HyperInferError> {
+        let chunks: Vec<Result<ChatChunk, HyperInferError>> = self
+            .deltas
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                Ok(ChatChunk {
+                    id: "c1".to_string(),
+                    model: "mock".to_string(),
+                    delta: d.clone(),
+                    tool_calls: None,
+                    finish_reason: if i == self.deltas.len() - 1 {
+                        Some("stop".to_string())
+                    } else {
+                        None
+                    },
+                    usage: None,
+                })
+            })
+            .collect();
+        Ok(Box::pin(futures::stream::iter(chunks)))
+    }
+}
+
+/// Mock backend that emits a tool call.
+#[allow(dead_code)]
+struct ToolCallBackend {
+    tool_name: String,
+    tool_args: String,
+    tool_output: String,
+    tool_error: bool,
+}
+
+#[async_trait]
+impl ChatBackend for ToolCallBackend {
+    async fn chat(
+        &self,
+        _key: &str,
+        _request: ChatRequest,
+    ) -> Result<ChatResponse, HyperInferError> {
+        Err(HyperInferError::Config(std::io::Error::other("unused")))
+    }
+
+    async fn chat_stream(
+        &self,
+        _key: &str,
+        request: ChatRequest,
+    ) -> Result<ChatStream, HyperInferError> {
+        // First call: emit a tool call.
+        if request.messages.iter().all(|m| m.role != MessageRole::Tool) {
+            let chunk = ChatChunk {
+                id: "c1".to_string(),
+                model: "mock".to_string(),
+                delta: String::new(),
+                tool_calls: Some(vec![ToolCall {
+                    id: "tc-1".to_string(),
+                    name: self.tool_name.clone(),
+                    arguments: self.tool_args.clone(),
+                }]),
+                finish_reason: Some("tool_calls".to_string()),
+                usage: None,
+            };
+            return Ok(Box::pin(futures::stream::iter(vec![Ok(chunk)])));
+        }
+        // Second call (after tool result): emit final text.
+        let chunk = ChatChunk {
+            id: "c2".to_string(),
+            model: "mock".to_string(),
+            delta: "tool done".to_string(),
+            tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            usage: None,
+        };
+        Ok(Box::pin(futures::stream::iter(vec![Ok(chunk)])))
+    }
+}
+
+fn start_with_backend<F>(factory: F) -> Harness
+where
+    F: Fn(PathBuf) -> Agent + Send + Sync + 'static,
+{
+    let workspace = tempfile::TempDir::new().unwrap();
+    let root = workspace.path().to_path_buf();
+    let store = Arc::new(SessionStore::in_memory().unwrap());
+
+    let factory_root = root.clone();
+    let factory: AgentFactory = Arc::new(move |_cwd: PathBuf| factory(factory_root.clone()));
+
+    let dispatcher = Arc::new(AcpDispatcher::new(
+        factory,
+        Some(store.clone()),
+        root.clone(),
+    ));
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut inbound = ChannelInbound { rx: in_rx };
+        dispatcher
+            .serve(&mut inbound, AcpOutbound::new(out_tx))
+            .await;
+    });
+    Harness {
+        in_tx,
+        out_rx,
+        store,
+        workspace,
+        backend: Arc::new(MockBackend {
+            delay_ms: 0,
+            calls: AtomicUsize::new(0),
+            requests: std::sync::Mutex::new(Vec::new()),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn test_streams_assistant_deltas() {
+    let backend = Arc::new(DeltaBackend {
+        deltas: vec!["Hello ".to_string(), "world!".to_string()],
+    });
+    let h = start_with_backend(move |_cwd| {
+        let config = AgentConfig {
+            model: "mock".to_string(),
+            api_key_id: "test-key".to_string(),
+            max_steps: 5,
+            approval_mode: ApprovalMode::AutoApprove,
+            ..Default::default()
+        };
+        Agent::new(
+            config,
+            backend.clone(),
+            ToolRegistry::with_read_only_tools(),
+            ToolContext::new(_cwd),
+        )
+    });
+
+    let mut h = h;
+    let id = h.new_session().await;
+    h.send(request(
+        serde_json::json!(100),
+        "session/prompt",
+        serde_json::json!({"sessionId": id, "prompt": [{"type": "text", "text": "hi"}]}),
+    ))
+    .await;
+
+    // First delta arrives as agent_message_chunk.
+    let first = h.reply().await;
+    assert_eq!(first["method"], "session/update");
+    assert_eq!(
+        first["params"]["update"]["sessionUpdate"],
+        "agent_message_chunk"
+    );
+    assert_eq!(first["params"]["update"]["content"]["text"], "Hello ");
+
+    // Second delta arrives as agent_message_chunk.
+    let second = h.reply().await;
+    assert_eq!(
+        second["params"]["update"]["sessionUpdate"],
+        "agent_message_chunk"
+    );
+    assert_eq!(second["params"]["update"]["content"]["text"], "world!");
+
+    // Then the prompt response.
+    let third = h.next_response().await;
+    assert_eq!(third["result"]["stopReason"], "end_turn");
+}
+
+#[tokio::test]
+async fn test_tool_events_streamed() {
+    let backend = Arc::new(ToolCallBackend {
+        tool_name: "read_file".to_string(),
+        tool_args: "{\"path\":\"Cargo.toml\"}".to_string(),
+        tool_output: "file content".to_string(),
+        tool_error: false,
+    });
+    let h = start_with_backend(move |_cwd| {
+        let config = AgentConfig {
+            model: "mock".to_string(),
+            api_key_id: "test-key".to_string(),
+            max_steps: 5,
+            approval_mode: ApprovalMode::AutoApprove,
+            ..Default::default()
+        };
+        Agent::new(
+            config,
+            backend.clone(),
+            ToolRegistry::with_read_only_tools(),
+            ToolContext::new(_cwd),
+        )
+    });
+
+    let mut h = h;
+    std::fs::write(h.root().join("Cargo.toml"), "content").unwrap();
+    let id = h.new_session().await;
+    h.send(request(
+        serde_json::json!(101),
+        "session/prompt",
+        serde_json::json!({"sessionId": id, "prompt": [{"type": "text", "text": "read file"}]}),
+    ))
+    .await;
+
+    // tool_call notification.
+    let first = h.reply().await;
+    assert_eq!(first["method"], "session/update");
+    assert_eq!(first["params"]["update"]["sessionUpdate"], "tool_call");
+    assert_eq!(first["params"]["update"]["toolCallId"], "tc-1");
+    assert_eq!(first["params"]["update"]["status"], "in_progress");
+
+    // tool_call_update notification.
+    let second = h.reply().await;
+    assert_eq!(second["method"], "session/update");
+    assert_eq!(
+        second["params"]["update"]["sessionUpdate"],
+        "tool_call_update"
+    );
+    assert_eq!(second["params"]["update"]["toolCallId"], "tc-1");
+    assert_eq!(second["params"]["update"]["status"], "completed");
+    // Content must be an ARRAY of content blocks.
+    let content = &second["params"]["update"]["content"];
+    assert!(content.is_array(), "content must be an array");
+    assert_eq!(content[0]["type"], "content");
+    assert_eq!(content[0]["content"]["type"], "text");
+
+    // Then the prompt response.
+    let third = h.next_response().await;
+    assert_eq!(third["result"]["stopReason"], "end_turn");
+}
+
+#[tokio::test]
+async fn test_tool_output_truncated_utf8() {
+    // Create a tool output > 4096 bytes of multi-byte UTF-8 text.
+    let mut big_output = String::new();
+    for _ in 0..2000 {
+        big_output.push('🚀'); // 4 bytes each = 8000 bytes
+    }
+
+    let backend = Arc::new(ToolCallBackend {
+        tool_name: "read_file".to_string(),
+        tool_args: "{\"path\":\"big.txt\"}".to_string(),
+        tool_output: big_output,
+        tool_error: false,
+    });
+    let h = start_with_backend(move |_cwd| {
+        let config = AgentConfig {
+            model: "mock".to_string(),
+            api_key_id: "test-key".to_string(),
+            max_steps: 5,
+            approval_mode: ApprovalMode::AutoApprove,
+            ..Default::default()
+        };
+        Agent::new(
+            config,
+            backend.clone(),
+            ToolRegistry::with_read_only_tools(),
+            ToolContext::new(_cwd),
+        )
+    });
+
+    let mut h = h;
+    std::fs::write(h.root().join("big.txt"), "🚀".repeat(2000)).unwrap();
+    let id = h.new_session().await;
+    h.send(request(
+        serde_json::json!(102),
+        "session/prompt",
+        serde_json::json!({"sessionId": id, "prompt": [{"type": "text", "text": "read big"}]}),
+    ))
+    .await;
+
+    // Skip tool_call notification.
+    let first = h.reply().await;
+    assert_eq!(first["params"]["update"]["sessionUpdate"], "tool_call");
+
+    // tool_call_update with truncated content.
+    let second = h.reply().await;
+    assert_eq!(
+        second["params"]["update"]["sessionUpdate"],
+        "tool_call_update"
+    );
+    let text = second["params"]["update"]["content"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    // Must be <= 4096 bytes.
+    assert!(
+        text.len() <= 4096,
+        "truncated text must be <= 4096 bytes, got {}",
+        text.len()
+    );
+    // The cut is on a char boundary: lossy conversion would have inserted a
+    // replacement char, and a mid-rocket cut would have dropped content.
+    assert!(
+        !text.contains('\u{FFFD}'),
+        "truncation must not split a multi-byte char"
+    );
+    assert!(
+        text.len() >= 4000,
+        "the output should be truncated near the cap, got {}",
+        text.len()
+    );
+}
+
+#[tokio::test]
+async fn test_chatty_child_never_blocks() {
+    // Use a small channel so try_send can fail when full.
+    let workspace = tempfile::TempDir::new().unwrap();
+    let root = workspace.path().to_path_buf();
+    let store = Arc::new(SessionStore::in_memory().unwrap());
+
+    let backend = Arc::new(DeltaBackend {
+        deltas: (0..100).map(|i| format!("chunk {}", i)).collect(),
+    });
+
+    let factory_root = root.clone();
+    let factory: AgentFactory = Arc::new(move |_cwd: PathBuf| {
+        let config = AgentConfig {
+            model: "mock".to_string(),
+            api_key_id: "test-key".to_string(),
+            max_steps: 5,
+            approval_mode: ApprovalMode::AutoApprove,
+            ..Default::default()
+        };
+        Agent::new(
+            config,
+            backend.clone(),
+            ToolRegistry::with_read_only_tools(),
+            ToolContext::new(factory_root.clone()),
+        )
+    });
+
+    let dispatcher = Arc::new(AcpDispatcher::new(
+        factory,
+        Some(store.clone()),
+        root.clone(),
+    ));
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+    // Small channel: will fill up quickly with 100 deltas.
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move {
+        let mut inbound = ChannelInbound { rx: in_rx };
+        dispatcher
+            .serve(&mut inbound, AcpOutbound::new(out_tx))
+            .await;
+    });
+
+    let mut h = Harness {
+        in_tx,
+        out_rx,
+        store,
+        workspace,
+        backend: Arc::new(MockBackend {
+            delay_ms: 0,
+            calls: AtomicUsize::new(0),
+            requests: std::sync::Mutex::new(Vec::new()),
+        }),
+    };
+
+    let id = h.new_session().await;
+    h.send(request(
+        serde_json::json!(103),
+        "session/prompt",
+        serde_json::json!({"sessionId": id, "prompt": [{"type": "text", "text": "chatty"}]}),
+    ))
+    .await;
+
+    // Drain some notifications, but not all.
+    for _ in 0..10 {
+        match tokio::time::timeout(Duration::from_millis(100), h.out_rx.recv()).await {
+            Ok(Some(raw)) => {
+                let msg: Value = serde_json::from_str(&raw).unwrap();
+                if msg.get("result").is_some() {
+                    // Got the response - success!
+                    assert_eq!(msg["result"]["stopReason"], "end_turn");
+                    return;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+
+    // Even if the channel filled up and chunks were dropped, the prompt
+    // must still complete (not block forever).
+    let final_msg = tokio::time::timeout(Duration::from_secs(5), h.out_rx.recv())
+        .await
+        .expect("prompt must complete even with chatty backend");
+    let final_msg = final_msg.expect("outbound closed");
+    let final_msg: Value = serde_json::from_str(&final_msg).unwrap();
+    assert_eq!(
+        final_msg["result"]["stopReason"], "end_turn",
+        "chatty backend must not block the turn"
     );
 }
