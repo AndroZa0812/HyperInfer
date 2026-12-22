@@ -572,8 +572,15 @@ export interface HypercodeUpdateParams {
 }
 
 export type AcpMappedEvent =
-	| { type: 'assistant_delta'; text: string }
-	| { type: 'user_message'; text: string }
-	| { type: 'tool_started'; toolCallId: string; toolName: string; target: string }
-	| { type: 'tool_executed'; toolCallId: string; toolName: string; output: string; isError: boolean }
+	| { type: 'assistant_delta'; sessionId: string; text: string }
+	| { type: 'user_message'; sessionId: string; text: string }
+	| { type: 'tool_started'; sessionId: string; toolCallId: string; toolName: string; target: string }
+	| {
+			type: 'tool_executed';
+			sessionId: string;
+			toolCallId: string;
+			toolName: string;
+			output: string;
+			isError: boolean;
+	  }
 	| { type: 'hypercode_event'; sessionId: string; event: WebStreamEvent };

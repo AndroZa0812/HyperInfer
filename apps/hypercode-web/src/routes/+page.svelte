@@ -71,6 +71,8 @@
 	let commandLogs = $state<WebToolExecution[]>([]);
 	let subagents = $state<SubagentStatusEntry[]>([]);
 	let pendingApprovals = $state<PendingApprovalInfo[]>([]);
+	/// Permission options per JSON-RPC request id (the reply must use one).
+	let acpPermissionOptions = new Map<number, Array<{ optionId: string; kind?: string }>>();
 
 	// ACP transport state
 	let acp = $state<AcpClient | null>(null);
@@ -292,6 +294,7 @@
 					handleAcpEvent(event);
 				},
 				onPermission: (req) => {
+					acpPermissionOptions.set(req.requestId, req.options);
 					pendingApprovals = [
 						...pendingApprovals,
 						{
@@ -347,6 +350,9 @@
 	}
 
 	function handleAcpEvent(event: AcpMappedEvent) {
+		// Only the active session may touch the shared chat state; a
+		// background or switched session must not bleed in.
+		if (event.sessionId !== activeSessionId) return;
 		switch (event.type) {
 			case 'assistant_delta':
 				streamingDelta = (streamingDelta || '') + event.text;
@@ -355,9 +361,6 @@
 				// Replay of user message during resync - ignore
 				break;
 			case 'hypercode_event':
-				// Only the active session may touch the shared panels; a
-				// background or switched session must not bleed in.
-				if (event.sessionId !== activeSessionId) break;
 				applyStreamEvent(event.event, event.sessionId);
 				break;
 			case 'tool_started':
@@ -924,6 +927,11 @@
 			elapsedSeconds = 0;
 			activeToolRun = null;
 			pendingApprovals = [];
+			// The socket died mid-turn: onClose's resync was skipped while the
+			// turn was streaming, so recover the server transcript now.
+			if (overAcp && !acp?.isConnected && activeSessionId) {
+				await resyncSession(activeSessionId);
+			}
 		}
 	}
 
@@ -1335,8 +1343,18 @@
 	async function decideApproval(approvalId: string, approved: boolean) {
 		try {
 			if (approvalId.startsWith('acp-')) {
+				const requestId = Number(approvalId.slice(4));
+				// Answer with an option the request actually offered, preferring
+				// the one-shot kind over an always-allow/always-reject.
+				const options = acpPermissionOptions.get(requestId) ?? [];
+				const wanted = approved ? 'allow' : 'reject';
+				const optionId =
+					options.find((o) => o.kind === `${wanted}_once`)?.optionId ??
+					options.find((o) => o.kind?.startsWith(wanted))?.optionId ??
+					wanted;
+				acpPermissionOptions.delete(requestId);
 				// Keep the card when the socket is gone: nothing was answered.
-				const sent = acp?.respondPermission(Number(approvalId.slice(4)), approved ? 'allow' : 'reject');
+				const sent = acp?.respondPermission(requestId, optionId);
 				if (!sent) return;
 			} else {
 				await webApi.resolveApproval(approvalId, approved);
