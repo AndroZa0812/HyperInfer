@@ -13,13 +13,16 @@ use crate::config::{
     CliConfigOverrides, ConfigStore,
 };
 use crate::context::WorkspaceContext;
+use crate::mcp::{McpFileConfig, McpManager};
 use crate::output_filter::OutputFilterConfig;
+use crate::recipe::RecipePlan;
 use crate::sandbox::{HostRunner, OpenShellRunner};
 use crate::tool::{ToolContext, ToolRegistry};
 use crate::SessionStore;
 use async_trait::async_trait;
 use hyperinfer_client::HyperInferClient;
 use hyperinfer_core::ToolCall;
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -47,6 +50,42 @@ pub struct UpdateCommand {
     pub check: bool,
     pub version: Option<String>,
     pub yes: bool,
+}
+
+/// `hypercode run --recipe <path|name> [--param key=value]...`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunCommand {
+    pub recipe: String,
+    pub params: HashMap<String, String>,
+}
+
+/// Error type for the CLI entrypoint, so the binary can choose an exit code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliError {
+    /// Bad arguments or invalid recipe: exit code 2.
+    Usage(String),
+    /// Agent/runtime failure: exit code 1.
+    Runtime(String),
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CliError::Usage(message) | CliError::Runtime(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl From<String> for CliError {
+    fn from(message: String) -> Self {
+        CliError::Runtime(message)
+    }
+}
+
+impl From<crate::recipe::RecipeError> for CliError {
+    fn from(err: crate::recipe::RecipeError) -> Self {
+        CliError::Usage(err.to_string())
+    }
 }
 
 /// Parse an approval mode string (same mapping as the `--approval` flag).
@@ -253,6 +292,7 @@ pub struct CliOptions {
     pub resume: Option<String>,
     pub worktree: Option<String>,
     pub max_cost_usd: Option<f64>,
+    pub run_command: Option<RunCommand>,
 }
 
 impl Default for CliOptions {
@@ -291,6 +331,7 @@ impl Default for CliOptions {
             resume: None,
             worktree: None,
             max_cost_usd: None,
+            run_command: None,
         }
     }
 }
@@ -305,9 +346,21 @@ impl CliOptions {
         let mut opts = Self::default();
         let args: Vec<String> = args.into_iter().map(Into::into).collect();
         let mut i = 0;
+        let mut run_mode = false;
+        let mut run_recipe: Option<String> = None;
+        let mut run_params: HashMap<String, String> = HashMap::new();
 
         while i < args.len() {
             let arg = &args[i];
+            let next_is_run_flag = args
+                .get(i + 1)
+                .map(|next| {
+                    next == "--recipe"
+                        || next.starts_with("--recipe=")
+                        || next == "--param"
+                        || next.starts_with("--param=")
+                })
+                .unwrap_or(false);
             match arg.as_str() {
                 "-h" | "--help" => {
                     opts.show_help = true;
@@ -422,6 +475,14 @@ impl CliOptions {
                 "--acp" => {
                     opts.acp = true;
                 }
+                "run"
+                    if opts.prompt.is_none()
+                        && opts.run_command.is_none()
+                        && !run_mode
+                        && next_is_run_flag =>
+                {
+                    run_mode = true;
+                }
                 "web" | "serve" if opts.web_port.is_none() && opts.prompt.is_none() => {
                     opts.web_port = Some(3200);
                 }
@@ -500,6 +561,58 @@ impl CliOptions {
                         ));
                     }
                     opts.max_cost_usd = Some(val);
+                }
+                "--recipe" => {
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --recipe".to_string());
+                    }
+                    if !run_mode {
+                        return Err(
+                            "--recipe requires the 'run' subcommand: hypercode run --recipe <path>"
+                                .to_string(),
+                        );
+                    }
+                    run_recipe = Some(args[i].clone());
+                }
+                "--param" => {
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --param".to_string());
+                    }
+                    if !run_mode {
+                        return Err("--param requires the 'run' subcommand".to_string());
+                    }
+                    let raw = &args[i];
+                    let (key, value) = raw
+                        .split_once('=')
+                        .ok_or_else(|| format!("Invalid --param '{}': expected key=value", raw))?;
+                    if key.is_empty() {
+                        return Err(format!("Invalid --param '{}': empty key", raw));
+                    }
+                    run_params.insert(key.to_string(), value.to_string());
+                }
+                other if other.starts_with("--recipe=") => {
+                    if !run_mode {
+                        return Err(
+                            "--recipe requires the 'run' subcommand: hypercode run --recipe <path>"
+                                .to_string(),
+                        );
+                    }
+                    run_recipe = Some(other["--recipe=".len()..].to_string());
+                }
+                other if other.starts_with("--param=") => {
+                    if !run_mode {
+                        return Err("--param requires the 'run' subcommand".to_string());
+                    }
+                    let raw = &other["--param=".len()..];
+                    let (key, value) = raw
+                        .split_once('=')
+                        .ok_or_else(|| format!("Invalid --param '{}': expected key=value", raw))?;
+                    if key.is_empty() {
+                        return Err(format!("Invalid --param '{}': empty key", raw));
+                    }
+                    run_params.insert(key.to_string(), value.to_string());
                 }
                 other if other.starts_with('-') => {
                     return Err(format!("Unknown flag: '{}'. Use --help for usage.", other));
@@ -744,6 +857,31 @@ impl CliOptions {
             i += 1;
         }
 
+        if run_mode {
+            let recipe = run_recipe.ok_or_else(|| "Missing --recipe for 'run'".to_string())?;
+            opts.run_command = Some(RunCommand {
+                recipe,
+                params: run_params,
+            });
+        }
+        if opts.run_command.is_some() {
+            if opts.prompt.is_some() {
+                return Err("--recipe cannot be combined with -p/--prompt".to_string());
+            }
+            if opts.resume.is_some() {
+                return Err("--recipe cannot be combined with --resume".to_string());
+            }
+            if opts.web_port.is_some() {
+                return Err("--recipe cannot be combined with web/serve".to_string());
+            }
+            if opts.a2a_port.is_some() || opts.a2a_stdio {
+                return Err("--recipe cannot be combined with A2A modes".to_string());
+            }
+            if opts.acp {
+                return Err("--recipe cannot be combined with --acp".to_string());
+            }
+        }
+
         Ok(opts)
     }
 
@@ -754,6 +892,7 @@ HyperCode — Provider-agnostic coding agent harness built on HyperInfer
 
 USAGE:
     hypercode [OPTIONS] [PROMPT]
+    hypercode run --recipe <PATH|NAME> [--param KEY=VALUE]...
     hypercode providers [list|add <preset>|use <name>|remove <name>]
     hypercode config list|set|unset|path
     hypercode models [--provider <NAME>] [--search <TERM>]
@@ -764,6 +903,8 @@ OPTIONS:
     -m, --model <MODEL>          Architect model name (e.g., gpt-4o, claude-3-5-sonnet-20241022,
                                  gemini-2.5-pro, antigravity/gemini-2.5-pro, qwen2.5-coder)
     -p, --prompt <PROMPT>        Run a single-shot task and exit
+        --recipe <PATH|NAME>    Run a YAML recipe headlessly (requires 'run')
+        --param <KEY=VALUE>     Recipe parameter (repeatable)
     -w, --workspace <PATH>       Workspace root directory (default: current directory)
         --approval <MODE>        Approval mode: smart (default), mutations, all, auto, chat
         --openshell <NAME>       Run bash commands inside an NVIDIA OpenShell sandbox
@@ -2073,7 +2214,68 @@ async fn process_repl_input(
 }
 
 /// Entrypoint for running the `hypercode` CLI (single-shot or interactive REPL).
-pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
+/// Explicit CLI flags win over recipe stage settings.
+pub fn apply_cli_precedence(plan: &mut RecipePlan, model_explicit: bool, approval_explicit: bool) {
+    if model_explicit {
+        for stage in &mut plan.stages {
+            stage.model = None;
+        }
+    }
+    if approval_explicit {
+        for stage in &mut plan.stages {
+            stage.approval_mode = None;
+        }
+    }
+}
+
+/// Run every stage of a plan in order, restoring the agent's model and
+/// approval mode afterwards even on failure.
+pub async fn run_recipe_plan(agent: &mut Agent, plan: &RecipePlan) -> Result<Vec<String>, String> {
+    let original_model = agent.model().to_string();
+    let original_approval = agent.approval_mode();
+    let mut responses = Vec::new();
+    let mut result = Ok(());
+
+    for stage in &plan.stages {
+        agent.set_model(
+            stage
+                .model
+                .clone()
+                .unwrap_or_else(|| original_model.clone()),
+        );
+        let approval = match &stage.approval_mode {
+            Some(mode) => match ApprovalMode::parse_str(mode) {
+                Some(mode) => mode,
+                None => {
+                    result = Err(format!(
+                        "unknown approval mode '{}' in recipe '{}'",
+                        mode, stage.recipe_title
+                    ));
+                    break;
+                }
+            },
+            None => original_approval,
+        };
+        agent.set_approval_mode(approval);
+
+        match agent.run_turn(stage.instructions.clone()).await {
+            Ok(outcome) => responses.push(outcome.final_response),
+            Err(err) => {
+                result = Err(format!(
+                    "recipe stage '{}' failed: {}",
+                    stage.recipe_title, err
+                ));
+                break;
+            }
+        }
+    }
+
+    agent.set_model(original_model);
+    agent.set_approval_mode(original_approval);
+    result.map(|_| responses)
+}
+
+pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
     if opts.show_help {
         println!("{}", CliOptions::help_text());
         return Ok(());
@@ -2138,11 +2340,8 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         return Ok(());
     }
 
-    let eff = resolve_effective_config(&persisted, &cli_overrides, |key| std::env::var(key).ok())?;
-
-    let (client, mut model) = build_client_and_model(&opts).await?;
-
-    // Handle worktree isolation
+    // Resolve the workspace: worktree isolation and recipe paths both depend
+    // on the effective workspace root.
     let (tool_ctx, workspace_path) = if let Some(ref wt_name) = opts.worktree {
         let wt = crate::worktree::WorktreeManager::create(&opts.workspace, wt_name)
             .map_err(|e| format!("Failed to create worktree '{}': {}", wt_name, e))?;
@@ -2156,6 +2355,21 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         let base_tool_ctx = ToolContext::new(&opts.workspace);
         (base_tool_ctx, opts.workspace.clone())
     };
+
+    // Resolve a recipe (if any) before building the client so its model and
+    // approval settings can participate in this run.
+    let mut recipe_plan: Option<RecipePlan> = None;
+    if let Some(run) = &opts.run_command {
+        let recipe_path = crate::recipe::resolve_recipe_path(&workspace_path, &run.recipe)?;
+        let root = crate::recipe::load_recipe_file(&recipe_path)?;
+        let mut plan = crate::recipe::build_plan(&root, &run.params, &workspace_path)?;
+        apply_cli_precedence(&mut plan, opts.model.is_some(), opts.approval_mode_explicit);
+        recipe_plan = Some(plan);
+    }
+
+    let eff = resolve_effective_config(&persisted, &cli_overrides, |key| std::env::var(key).ok())?;
+
+    let (client, mut model) = build_client_and_model(&opts).await?;
 
     let ws_context = WorkspaceContext::discover(&workspace_path);
 
@@ -2215,7 +2429,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
             tool_ctx,
             ws_context,
         );
-        return server.serve_stdio().await;
+        return server.serve_stdio().await.map_err(CliError::from);
     }
 
     if opts.acp {
@@ -2285,7 +2499,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
                 server
             }
         };
-        return server.serve_localhost(port).await;
+        return server.serve_localhost(port).await.map_err(CliError::from);
     }
 
     if let Some(port) = opts.a2a_port {
@@ -2323,7 +2537,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         if let Some(manager) = &lsp_manager {
             manager.shutdown().await;
         }
-        return result;
+        return result.map_err(CliError::from);
     }
 
     let event_sink = TerminalEventSink::new();
@@ -2336,8 +2550,12 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
         tool_ctx,
     )
     .with_discovered_context(&ws_context)
-    .with_approval_handler(TerminalApprovalHandler)
-    .with_event_sink(event_sink.clone());
+    .with_approval_handler(TerminalApprovalHandler);
+    agent = if recipe_plan.is_some() {
+        agent.with_event_sink(crate::agent::NoopEventSink)
+    } else {
+        agent.with_event_sink(event_sink.clone())
+    };
 
     // Session store: best-effort open, attach to agent
     let store = match crate::session::SessionStore::open_default() {
@@ -2406,10 +2624,10 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
                             // If the user explicitly passed an id/prefix (not the "latest" default),
                             // return an error so they can read the list in their shell.
                             if et != "latest" {
-                                return Err(format!(
+                                return Err(CliError::Runtime(format!(
                                     "No session found matching '{}'. Recent sessions for this workspace are listed above; re-run hypercode --resume <prefix>.",
                                     et
-                                ));
+                                )));
                             }
                             None
                         }
@@ -2479,6 +2697,37 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), String> {
     } else if let Some(ref store) = store {
         let new_id = uuid::Uuid::new_v4().to_string();
         agent.set_session_store(Some(store.clone()), Some(new_id));
+    }
+
+    // Recipe mode (`hypercode run --recipe ...`): headless stage execution.
+    if let Some(plan) = recipe_plan {
+        let result = async {
+            if !plan.mcp_servers.is_empty() {
+                let catalog_mode = agent.mcp_manager().is_catalog_mode().await;
+                let manager = std::sync::Arc::new(McpManager::with_config(
+                    &workspace_path,
+                    McpFileConfig {
+                        catalog_mode,
+                        servers: plan.mcp_servers.clone(),
+                    },
+                ));
+                for name in &plan.mcp_server_names {
+                    manager.connect_server(name).await?;
+                }
+                agent.set_mcp_manager(manager);
+                agent.sync_mcp_tools().await;
+            }
+            run_recipe_plan(&mut agent, &plan).await
+        }
+        .await;
+        if let Some(manager) = &lsp_manager {
+            manager.shutdown().await;
+        }
+        let responses = result.map_err(CliError::Runtime)?;
+        for response in responses {
+            println!("{}", response);
+        }
+        return Ok(());
     }
 
     // Single-shot mode (`hypercode -p "..."`)
@@ -3775,5 +4024,193 @@ mod tests {
         let day_ago = now - chrono::Duration::days(2);
         let rel = relative_time_from(day_ago);
         assert!(rel.contains("d ago"));
+    }
+
+    #[test]
+    fn test_parse_run_recipe() {
+        let opts =
+            CliOptions::parse_from(["run", "--recipe", "x.yaml", "--param", "a=1", "--param=b=2"])
+                .unwrap();
+        let run = opts.run_command.unwrap();
+        assert_eq!(run.recipe, "x.yaml");
+        assert_eq!(run.params["a"], "1");
+        assert_eq!(run.params["b"], "2");
+    }
+
+    #[test]
+    fn test_parse_run_recipe_equals_and_param_first() {
+        let opts = CliOptions::parse_from(["run", "--recipe=x.yaml", "--param=a=1"]).unwrap();
+        let run = opts.run_command.unwrap();
+        assert_eq!(run.recipe, "x.yaml");
+        assert_eq!(run.params["a"], "1");
+
+        let opts = CliOptions::parse_from(["run", "--param", "a=1", "--recipe", "x.yaml"]).unwrap();
+        assert_eq!(opts.run_command.unwrap().recipe, "x.yaml");
+    }
+
+    #[test]
+    fn test_run_without_recipe_is_still_a_prompt() {
+        let opts = CliOptions::parse_from(["run"]).unwrap();
+        assert_eq!(opts.prompt.as_deref(), Some("run"));
+        assert!(opts.run_command.is_none());
+    }
+
+    #[test]
+    fn test_recipe_requires_run_subcommand() {
+        assert!(CliOptions::parse_from(["--recipe", "x.yaml"]).is_err());
+    }
+
+    #[test]
+    fn test_run_recipe_conflicts_with_prompt_and_resume() {
+        assert!(CliOptions::parse_from(["run", "--recipe", "x.yaml", "-p", "hi"]).is_err());
+        assert!(CliOptions::parse_from(["run", "--recipe", "x.yaml", "--resume"]).is_err());
+    }
+
+    #[test]
+    fn test_run_recipe_rejects_web_and_a2a() {
+        assert!(CliOptions::parse_from(["run", "--recipe", "x.yaml", "web"]).is_err());
+        assert!(
+            CliOptions::parse_from(["run", "--recipe", "x.yaml", "--a2a-port", "9000"]).is_err()
+        );
+        assert!(CliOptions::parse_from(["run", "--recipe", "x.yaml", "--acp"]).is_err());
+    }
+
+    #[test]
+    fn test_usage_and_runtime_map_to_distinct_exit_codes() {
+        let code = |e: &CliError| match e {
+            CliError::Usage(_) => 2,
+            CliError::Runtime(_) => 1,
+        };
+        assert_eq!(code(&CliError::Usage("bad".into())), 2);
+        assert_eq!(code(&CliError::Runtime("boom".into())), 1);
+        assert!(matches!(
+            CliError::from("boom".to_string()),
+            CliError::Runtime(_)
+        ));
+    }
+
+    #[test]
+    fn test_recipe_validation_maps_to_usage() {
+        let err: CliError = crate::recipe::RecipeError::NotFound("x".into()).into();
+        assert!(matches!(err, CliError::Usage(_)));
+    }
+
+    #[test]
+    fn test_cli_flags_override_recipe_stage_settings() {
+        let stage = || crate::recipe::RecipeStage {
+            recipe_title: "a".into(),
+            source_path: None,
+            instructions: "x".into(),
+            model: Some("m".into()),
+            approval_mode: Some("all".into()),
+        };
+        let mut plan = RecipePlan {
+            title: "p".into(),
+            stages: vec![stage()],
+            mcp_servers: vec![],
+            mcp_server_names: vec![],
+        };
+
+        apply_cli_precedence(&mut plan, true, false);
+        assert!(plan.stages[0].model.is_none());
+        assert_eq!(plan.stages[0].approval_mode.as_deref(), Some("all"));
+
+        let mut plan = RecipePlan {
+            title: "p".into(),
+            stages: vec![stage()],
+            mcp_servers: vec![],
+            mcp_server_names: vec![],
+        };
+        apply_cli_precedence(&mut plan, false, true);
+        assert_eq!(plan.stages[0].model.as_deref(), Some("m"));
+        assert!(plan.stages[0].approval_mode.is_none());
+    }
+
+    struct ScriptedBackend {
+        requests: Arc<std::sync::Mutex<Vec<hyperinfer_core::ChatRequest>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::agent::ChatBackend for ScriptedBackend {
+        async fn chat(
+            &self,
+            _key: &str,
+            _req: hyperinfer_core::ChatRequest,
+        ) -> Result<hyperinfer_core::ChatResponse, hyperinfer_core::HyperInferError> {
+            Err(hyperinfer_core::HyperInferError::Config(
+                std::io::Error::other("unused"),
+            ))
+        }
+
+        async fn chat_stream(
+            &self,
+            _key: &str,
+            req: hyperinfer_core::ChatRequest,
+        ) -> Result<crate::agent::ChatStream, hyperinfer_core::HyperInferError> {
+            self.requests.lock().unwrap().push(req);
+            let chunk = hyperinfer_core::ChatChunk {
+                id: "c".into(),
+                model: "mock".into(),
+                delta: "done".into(),
+                tool_calls: None,
+                finish_reason: Some("stop".into()),
+                usage: None,
+            };
+            Ok(Box::pin(futures::stream::iter(vec![Ok(chunk)])))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_run_recipe_plan_orders_stages_and_restores_settings() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Arc::new(ScriptedBackend {
+            requests: requests.clone(),
+        });
+        let mut agent = Agent::new(
+            AgentConfig {
+                model: "base".into(),
+                approval_mode: ApprovalMode::SmartSandbox,
+                ..Default::default()
+            },
+            backend,
+            ToolRegistry::new(),
+            ToolContext::new(tmp.path()),
+        );
+        let plan = RecipePlan {
+            title: "p".into(),
+            stages: vec![
+                crate::recipe::RecipeStage {
+                    recipe_title: "a".into(),
+                    source_path: None,
+                    instructions: "stage one".into(),
+                    model: Some("m1".into()),
+                    approval_mode: Some("all".into()),
+                },
+                crate::recipe::RecipeStage {
+                    recipe_title: "b".into(),
+                    source_path: None,
+                    instructions: "stage two".into(),
+                    model: None,
+                    approval_mode: None,
+                },
+            ],
+            mcp_servers: vec![],
+            mcp_server_names: vec![],
+        };
+
+        let responses = run_recipe_plan(&mut agent, &plan).await.unwrap();
+        assert_eq!(responses, vec!["done", "done"]);
+        assert_eq!(agent.model(), "base");
+        assert_eq!(agent.approval_mode(), ApprovalMode::SmartSandbox);
+
+        let recorded = requests.lock().unwrap();
+        let prompts: Vec<&str> = recorded
+            .iter()
+            .map(|req| req.messages.last().unwrap().content.as_str())
+            .collect();
+        let models: Vec<&str> = recorded.iter().map(|req| req.model.as_str()).collect();
+        assert_eq!(prompts, vec!["stage one", "stage two"]);
+        assert_eq!(models, vec!["m1", "base"]);
     }
 }

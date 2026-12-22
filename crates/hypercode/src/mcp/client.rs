@@ -41,8 +41,13 @@ impl McpManager {
     pub fn load_for_workspace(workspace_root: impl Into<PathBuf>) -> Self {
         let root = workspace_root.into();
         let config = McpFileConfig::load_for_workspace(&root);
+        Self::with_config(root, config)
+    }
+
+    /// Build a manager from an in-memory configuration without touching disk.
+    pub fn with_config(workspace_root: impl Into<PathBuf>, config: McpFileConfig) -> Self {
         Self {
-            workspace_root: root,
+            workspace_root: workspace_root.into(),
             config: Arc::new(RwLock::new(config)),
             runtime: Arc::new(RwLock::new(HashMap::new())),
             loaded_skills: Arc::new(RwLock::new(HashSet::new())),

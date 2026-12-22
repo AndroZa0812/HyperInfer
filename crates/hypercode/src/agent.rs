@@ -589,6 +589,12 @@ impl Agent {
         self
     }
 
+    /// Replace the MCP manager, returning the previous one so callers can
+    /// restore it (used by recipe runs).
+    pub fn set_mcp_manager(&mut self, manager: Arc<McpManager>) -> Arc<McpManager> {
+        std::mem::replace(&mut self.mcp_manager, manager)
+    }
+
     pub fn mcp_manager(&self) -> &Arc<McpManager> {
         &self.mcp_manager
     }

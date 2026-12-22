@@ -1,5 +1,6 @@
 //! `.hypercode/workflows/*.toml` parameterized workflow templates.
 
+use crate::recipe::RecipeError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -103,55 +104,80 @@ pub fn find_workflow(workspace_root: &Path, name: &str) -> Option<WorkflowTempla
         .find(|t| t.name == name)
 }
 
+impl From<RecipeError> for WorkflowError {
+    fn from(err: RecipeError) -> Self {
+        match err {
+            RecipeError::MissingRequiredParam { recipe, param } => {
+                WorkflowError::MissingRequiredParam {
+                    workflow: recipe,
+                    param,
+                }
+            }
+            other => WorkflowError::ParseError(other.to_string()),
+        }
+    }
+}
+
+impl From<WorkflowParam> for crate::recipe::RecipeParameter {
+    fn from(param: WorkflowParam) -> Self {
+        Self {
+            name: param.name,
+            description: param.description,
+            param_type: crate::recipe::ParameterType::String,
+            required: param.required,
+            default: param.default,
+            values: Vec::new(),
+        }
+    }
+}
+
+impl From<WorkflowTemplate> for crate::recipe::Recipe {
+    fn from(template: WorkflowTemplate) -> Self {
+        Self {
+            title: template.name,
+            description: template.description,
+            model: None,
+            approval_mode: None,
+            instructions: template.prompt,
+            parameters: template.params.into_iter().map(Into::into).collect(),
+            mcp_servers: Vec::new(),
+            sub_recipes: Vec::new(),
+            source_path: template.source_path,
+        }
+    }
+}
+
+impl From<&WorkflowTemplate> for crate::recipe::Recipe {
+    fn from(template: &WorkflowTemplate) -> Self {
+        template.clone().into()
+    }
+}
+
 /// Render a workflow template with the given parameter values.
+///
+/// Workflows are a thin TOML front-end over the recipe engine: they render in
+/// legacy mode, which preserves unresolved `{{param}}` tokens.
 pub fn render_workflow(
     template: &WorkflowTemplate,
     values: &HashMap<String, String>,
 ) -> Result<String, WorkflowError> {
-    let mut resolved = values.clone();
-
-    for param in &template.params {
-        if !resolved.contains_key(&param.name) {
-            if let Some(default) = &param.default {
-                resolved.insert(param.name.clone(), default.clone());
-            } else if param.required {
-                return Err(WorkflowError::MissingRequiredParam {
-                    workflow: template.name.clone(),
-                    param: param.name.clone(),
-                });
-            }
-        }
-    }
-
-    let mut result = template.prompt.clone();
-    for (key, value) in &resolved {
-        let placeholder = format!("{{{{{}}}}}", key);
-        result = result.replace(&placeholder, value);
-    }
-
-    Ok(result)
+    let recipe = crate::recipe::Recipe::from(template);
+    let resolved =
+        crate::recipe::resolve_parameters(&recipe, values, crate::recipe::RenderPolicy::Legacy)?;
+    Ok(crate::recipe::render_template(
+        &recipe.instructions,
+        &resolved,
+        crate::recipe::RenderPolicy::Legacy,
+        &recipe.title,
+    )?)
 }
 
 /// Parse `key=value` argument tokens into a HashMap.
+///
+/// Delegates to [`crate::recipe::parse_key_value_args`], which owns the
+/// canonical implementation.
 pub fn parse_key_value_args(args: &[&str]) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for arg in args {
-        if let Some(eq_pos) = arg.find('=') {
-            let key = &arg[..eq_pos];
-            let value = &arg[eq_pos + 1..];
-            let value = value.trim();
-            let value = if value.len() >= 2
-                && ((value.starts_with('"') && value.ends_with('"'))
-                    || (value.starts_with('\'') && value.ends_with('\'')))
-            {
-                value[1..value.len() - 1].to_string()
-            } else {
-                value.to_string()
-            };
-            map.insert(key.to_string(), value);
-        }
-    }
-    map
+    crate::recipe::parse_key_value_args(args)
 }
 
 #[cfg(test)]
@@ -291,5 +317,69 @@ prompt = "Hello {{name}}!"
         let args = vec!["msg='hello world'"];
         let map = parse_key_value_args(&args);
         assert_eq!(map.get("msg"), Some(&"hello world".to_string()));
+    }
+
+    #[test]
+    fn test_workflow_converts_to_recipe() {
+        let wf = WorkflowTemplate {
+            name: "review".into(),
+            description: "d".into(),
+            params: vec![WorkflowParam {
+                name: "pr".into(),
+                description: String::new(),
+                required: true,
+                default: None,
+            }],
+            prompt: "Review {{pr}}".into(),
+            source_path: None,
+        };
+        let recipe = crate::recipe::Recipe::from(wf);
+        assert_eq!(recipe.title, "review");
+        assert_eq!(recipe.instructions, "Review {{pr}}");
+        assert_eq!(recipe.parameters[0].name, "pr");
+        assert_eq!(
+            recipe.parameters[0].param_type,
+            crate::recipe::ParameterType::String
+        );
+    }
+
+    #[test]
+    fn test_render_workflow_preserves_literal_optional_param() {
+        let wf = WorkflowTemplate {
+            name: "greet".into(),
+            description: String::new(),
+            params: vec![WorkflowParam {
+                name: "name".into(),
+                description: String::new(),
+                required: false,
+                default: None,
+            }],
+            prompt: "Hello {{name}}".into(),
+            source_path: None,
+        };
+        assert_eq!(
+            render_workflow(&wf, &HashMap::new()).unwrap(),
+            "Hello {{name}}"
+        );
+    }
+
+    #[test]
+    fn test_render_workflow_missing_required_still_matches_error() {
+        let wf = WorkflowTemplate {
+            name: "greet".into(),
+            description: String::new(),
+            params: vec![WorkflowParam {
+                name: "name".into(),
+                description: String::new(),
+                required: true,
+                default: None,
+            }],
+            prompt: "Hello {{name}}".into(),
+            source_path: None,
+        };
+        assert!(matches!(
+            render_workflow(&wf, &HashMap::new()),
+            Err(WorkflowError::MissingRequiredParam { .. })
+        ));
     }
 }

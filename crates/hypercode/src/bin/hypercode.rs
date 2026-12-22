@@ -1,6 +1,6 @@
 //! `hypercode` — Interactive CLI and single-shot coding agent powered by HyperInfer.
 
-use hypercode::cli::{run_cli, CliOptions};
+use hypercode::cli::{run_cli, CliError, CliOptions};
 
 #[tokio::main]
 async fn main() {
@@ -16,6 +16,10 @@ async fn main() {
 
     if let Err(err) = run_cli(opts).await {
         eprintln!("\x1b[31;1mError:\x1b[0m {}", err);
-        std::process::exit(1);
+        let code = match err {
+            CliError::Usage(_) => 2,
+            CliError::Runtime(_) => 1,
+        };
+        std::process::exit(code);
     }
 }
