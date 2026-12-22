@@ -445,6 +445,8 @@ mod tests {
         assert!(json["paths"]["/v1/embeddings"].is_object());
         assert!(json["components"]["schemas"]["EmbeddingRequest"].is_object());
         assert!(json["components"]["schemas"]["EmbeddingResponse"].is_object());
+        assert!(json["components"]["schemas"]["Truncation"].is_object());
+        assert!(json["components"]["schemas"]["TruncationMode"].is_object());
     }
 
     #[derive(Clone)]

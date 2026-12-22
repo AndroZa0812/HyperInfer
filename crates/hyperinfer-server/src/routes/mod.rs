@@ -148,6 +148,8 @@ pub async fn auth_config_handler<D: Database + 'static, C: ConfigStore>() -> imp
         hyperinfer_core::EmbeddingUsage,
         hyperinfer_core::EmbeddingResponse,
         hyperinfer_core::EncodingFormat,
+        hyperinfer_core::Truncation,
+        hyperinfer_core::TruncationMode,
     )),
     tags(
         (name = "teams", description = "Team management"),

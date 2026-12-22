@@ -106,6 +106,7 @@ pub enum TruncationMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Truncation {
+    #[serde(default)]
     pub mode: TruncationMode,
     /// Maximum tokens to keep per input; must be greater than 0.
     pub max_tokens: u32,
@@ -529,6 +530,11 @@ mod tests {
         let parsed: Truncation = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, truncation);
         assert_eq!(TruncationMode::default(), TruncationMode::End);
+
+        // `mode` is optional and defaults to `end`.
+        let parsed: Truncation = serde_json::from_str(r#"{"max_tokens": 512}"#).unwrap();
+        assert_eq!(parsed.mode, TruncationMode::End);
+        assert_eq!(parsed.max_tokens, 512);
     }
 
     #[test]
