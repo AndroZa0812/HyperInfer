@@ -858,7 +858,17 @@ impl HyperInferClient {
 
         // Gateway-enforced truncation, before rate limiting and routing.
         if let Some(truncation) = request.truncation {
-            hyperinfer_core::truncate_input(&mut request.input, truncation, &request.model).await?;
+            let stats =
+                hyperinfer_core::truncate_input(&mut request.input, truncation, &request.model)
+                    .await?;
+            if stats.truncated_inputs > 0 {
+                tracing::debug!(
+                    truncated_inputs = stats.truncated_inputs,
+                    original_tokens = stats.original_tokens,
+                    kept_tokens = stats.kept_tokens,
+                    "Embedding input truncated"
+                );
+            }
         }
 
         // Estimate tokens for rate limiting (sum of text lengths / 4, min 1)

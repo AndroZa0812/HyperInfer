@@ -129,7 +129,7 @@ where
 
     // 3. Gateway-enforced truncation.
     if let Some(truncation) = request.truncation {
-        hyperinfer_core::truncate_input(&mut request.input, truncation, &request.model)
+        let stats = hyperinfer_core::truncate_input(&mut request.input, truncation, &request.model)
             .await
             .map_err(|e| match e {
                 HyperInferError::Config(ref io)
@@ -147,6 +147,14 @@ where
                     "internal_error",
                 ),
             })?;
+        if stats.truncated_inputs > 0 {
+            tracing::debug!(
+                truncated_inputs = stats.truncated_inputs,
+                original_tokens = stats.original_tokens,
+                kept_tokens = stats.kept_tokens,
+                "Embedding input truncated"
+            );
+        }
     }
 
     // 4. Estimate tokens for quota accounting.
