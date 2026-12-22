@@ -888,21 +888,9 @@ pub struct ProxyError {
 
 impl axum::response::IntoResponse for ProxyError {
     fn into_response(self) -> axum::response::Response {
-        let status = match self.code {
-            400 => axum::http::StatusCode::BAD_REQUEST,
-            401 => axum::http::StatusCode::UNAUTHORIZED,
-            404 => axum::http::StatusCode::NOT_FOUND,
-            429 => axum::http::StatusCode::TOO_MANY_REQUESTS,
-            500 => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            502 => axum::http::StatusCode::BAD_GATEWAY,
-            503 => axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        (
-            status,
-            axum::Json(serde_json::json!({ "error": self.error })),
-        )
-            .into_response()
+        let status = axum::http::StatusCode::from_u16(self.code)
+            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        (status, axum::Json(self)).into_response()
     }
 }
 
@@ -915,7 +903,7 @@ pub async fn authenticate_api_key<D: Database>(
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let api_key = auth_header.strip_prefix("Bearer ").unwrap_or(auth_header);
+    let api_key = auth_header.strip_prefix("Bearer ").unwrap_or("");
 
     match validate_api_key(db, api_key).await {
         Ok(auth) => Ok(auth),
@@ -1617,5 +1605,24 @@ mod tests {
         assert_eq!(body["id"], "ok");
 
         let _ = tokio::join!(server_handle);
+    }
+
+    #[tokio::test]
+    async fn test_proxy_error_into_response_preserves_status_and_code() {
+        use axum::response::IntoResponse;
+
+        let response = ProxyError {
+            error: "Access denied to model".to_string(),
+            code: 403,
+        }
+        .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"], "Access denied to model");
+        assert_eq!(json["code"], 403);
     }
 }

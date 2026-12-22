@@ -183,7 +183,7 @@ where
     let model_aliases = state.config.read().await.model_aliases.clone();
     let selected = proxy::select_deployment_for_model(
         &state.db,
-        &request.model,
+        &resolved.target_model,
         &deployments,
         &model_aliases,
         Some(&auth),
@@ -519,6 +519,21 @@ mod tests {
         .await
         .unwrap();
 
+        // Public gateway model whose name differs from the deployment's model.
+        db.create_gateway_model(hyperinfer_core::CreateGatewayModelRequest {
+            name: "public-embed".to_string(),
+            display_name: None,
+            target_model: "test-embed".to_string(),
+            provider: "mock".to_string(),
+            visibility: "public".to_string(),
+            is_active: true,
+            deployment_ids: Vec::new(),
+            aliases: Vec::new(),
+            description: None,
+        })
+        .await
+        .unwrap();
+
         let proxy_router = Arc::new(proxy::ProxyRouter::new_in_memory().await);
         proxy_router.providers().register(MockEmbedProvider);
 
@@ -567,6 +582,28 @@ mod tests {
         assert_eq!(json["data"].as_array().unwrap().len(), 2);
         assert_eq!(json["data"][0]["embedding"][0], 0.5);
         assert_eq!(json["usage"]["prompt_tokens"], 7);
+
+        // An alias whose public name differs from the target model still routes.
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/embeddings")
+            .header("Authorization", format!("Bearer {}", raw_key))
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"model": "public-embed", "input": "hi"}).to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "alias request failed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
 
         // A missing key must be rejected before any upstream call.
         let request = axum::http::Request::builder()

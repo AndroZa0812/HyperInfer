@@ -143,7 +143,7 @@ The `HyperInferClient` exposes an `embed` method that mirrors the chat flow (rou
 use hyperinfer_client::HyperInferClient;
 use hyperinfer_core::embeddings::{EmbeddingInput, EmbeddingRequest};
 
-let client = HyperInferClient::new("http://localhost:8080");
+let client = HyperInferClient::new_local(config).await?; // config: hyperinfer_core::Config
 let request = EmbeddingRequest {
     model: "text-embedding-3-small".to_string(),
     input: EmbeddingInput::Single("Hello, world!".to_string()),

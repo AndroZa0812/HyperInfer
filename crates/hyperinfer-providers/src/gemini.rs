@@ -699,6 +699,12 @@ impl LlmProvider for GeminiProvider {
         request: &EmbeddingRequest,
         api_key: &str,
     ) -> Result<EmbeddingResponse, HyperInferError> {
+        if self.antigravity_mode {
+            return Err(HyperInferError::Unsupported(
+                "antigravity does not support embeddings".to_string(),
+            ));
+        }
+
         let model = request
             .model
             .strip_prefix("models/")
@@ -1305,6 +1311,21 @@ mod tests {
         let total_chars: usize = texts.iter().map(|t| t.chars().count()).sum();
         let estimated = ((total_chars / 4).max(1)) as u32;
         assert_eq!(estimated, 4);
+    }
+
+    #[tokio::test]
+    async fn test_gemini_antigravity_embed_unsupported() {
+        let agy = GeminiProvider::new_antigravity().unwrap();
+        let request = hyperinfer_core::EmbeddingRequest {
+            model: "text-embedding-004".to_string(),
+            input: hyperinfer_core::EmbeddingInput::Single("hi".to_string()),
+            ..Default::default()
+        };
+        let err = agy.embed(&request, "key").await.unwrap_err();
+        assert!(matches!(
+            err,
+            hyperinfer_core::HyperInferError::Unsupported(_)
+        ));
     }
 
     #[test]
