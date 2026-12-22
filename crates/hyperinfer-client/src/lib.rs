@@ -852,9 +852,14 @@ impl HyperInferClient {
     pub async fn embed(
         &self,
         key: &str,
-        request: EmbeddingRequest,
+        mut request: EmbeddingRequest,
     ) -> Result<EmbeddingResponse, HyperInferError> {
         request.validate()?;
+
+        // Gateway-enforced truncation, before rate limiting and routing.
+        if let Some(truncation) = request.truncation {
+            hyperinfer_core::truncate_input(&mut request.input, truncation, &request.model).await?;
+        }
 
         // Estimate tokens for rate limiting (sum of text lengths / 4, min 1)
         let estimated_tokens = request.input.estimated_tokens();
@@ -1527,6 +1532,135 @@ mod tests {
             Err(e) => panic!("Expected ApiError, got: {:?}", e),
             Ok(_) => panic!("Expected error, got Ok"),
         }
+    }
+
+    #[derive(Clone)]
+    struct CapturingEmbedProvider {
+        name: String,
+        seen: Arc<std::sync::Mutex<Vec<EmbeddingInput>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for CapturingEmbedProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        async fn chat(
+            &self,
+            _req: &ChatRequest,
+            _api_key: &str,
+        ) -> Result<ChatResponse, HyperInferError> {
+            Err(HyperInferError::Unsupported(
+                "chat not supported".to_string(),
+            ))
+        }
+        fn stream(
+            &self,
+            _req: &ChatRequest,
+            _api_key: &str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn futures::Stream<Item = Result<hyperinfer_core::ChatChunk, HyperInferError>>
+                    + Send
+                    + 'static,
+            >,
+        > {
+            Box::pin(futures::stream::empty())
+        }
+        async fn embed(
+            &self,
+            req: &EmbeddingRequest,
+            _api_key: &str,
+        ) -> Result<EmbeddingResponse, HyperInferError> {
+            self.seen.lock().unwrap().push(req.input.clone());
+            Ok(EmbeddingResponse {
+                object: "list".to_string(),
+                data: vec![EmbeddingData {
+                    object: "embedding".to_string(),
+                    index: 0,
+                    embedding: vec![0.5],
+                }],
+                model: req.model.clone(),
+                usage: EmbeddingUsage {
+                    prompt_tokens: 1,
+                    total_tokens: 1,
+                },
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_embed_applies_truncation_before_provider() {
+        use hyperinfer_core::{Truncation, TruncationMode};
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let client = HyperInferClient::new_local(Config {
+            api_keys: std::collections::HashMap::new(),
+            routing_rules: Vec::new(),
+            quotas: std::collections::HashMap::new(),
+            model_aliases: std::collections::HashMap::new(),
+            default_provider: None,
+        })
+        .await
+        .unwrap();
+
+        client
+            .register_provider(CapturingEmbedProvider {
+                name: "mock".to_string(),
+                seen: seen.clone(),
+            })
+            .await;
+        client
+            .load_deployments(vec![Deployment {
+                id: "dep-trunc".to_string(),
+                name: "trunc".to_string(),
+                model: "test-embed".to_string(),
+                provider: "mock".to_string(),
+                base_url: "".to_string(),
+                api_key_ref: "test-key".to_string(),
+                is_active: true,
+                weight: 1,
+                priority: 0,
+                max_tpm: None,
+                max_rpm: None,
+                cost_per_1k_input_tokens: None,
+                cost_per_1k_output_tokens: None,
+                metadata: serde_json::Value::Null,
+                sort_order: 0,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            }])
+            .await;
+
+        let request = EmbeddingRequest {
+            model: "test-embed".to_string(),
+            input: EmbeddingInput::Single("x".repeat(1000)),
+            truncation: Some(Truncation {
+                mode: TruncationMode::End,
+                max_tokens: 5,
+            }),
+            ..Default::default()
+        };
+        client.embed("test-key", request).await.unwrap();
+
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert!(seen[0].texts()[0].len() < 1000);
+        }
+
+        // Error mode over budget propagates instead of forwarding.
+        let request = EmbeddingRequest {
+            model: "test-embed".to_string(),
+            input: EmbeddingInput::Single("x".repeat(1000)),
+            truncation: Some(Truncation {
+                mode: TruncationMode::Error,
+                max_tokens: 5,
+            }),
+            ..Default::default()
+        };
+        assert!(client.embed("test-key", request).await.is_err());
     }
 
     #[tokio::test]
