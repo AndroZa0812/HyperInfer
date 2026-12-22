@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::HyperInferError;
+use crate::tokenizer::{OpenAiTokenizer, TokenCountInput, Tokenizer};
 use crate::types::Usage;
 
 /// Input for an embedding request. Can be a single string or an array of strings.
@@ -74,6 +75,59 @@ pub struct EmbeddingRequest {
     pub encoding_format: Option<EncodingFormat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// Gateway-enforced truncation applied before dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation: Option<Truncation>,
+    /// Best-effort vendor-specific parameters merged into the upstream body.
+    /// Not validated and carries no compatibility promise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(value_type = Option<std::collections::HashMap<String, serde_json::Value>>)
+    )]
+    pub provider_options: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// How the gateway truncates an input that exceeds the token budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TruncationMode {
+    /// Fail when the input exceeds `max_tokens`.
+    Error,
+    /// Keep the beginning, drop the end.
+    #[default]
+    End,
+    /// Keep the end, drop the beginning.
+    Start,
+}
+
+/// Gateway-enforced truncation settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Truncation {
+    #[serde(default)]
+    pub mode: TruncationMode,
+    /// Maximum tokens to keep per input; must be greater than 0.
+    pub max_tokens: u32,
+}
+
+/// Provider option keys the gateway owns and never forwards.
+pub const RESERVED_PROVIDER_OPTIONS: &[&str] = &[
+    "model",
+    "input",
+    "dimensions",
+    "encoding_format",
+    "truncation",
+    "user",
+];
+
+/// Summary of a gateway truncation pass.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TruncationStats {
+    pub truncated_inputs: usize,
+    pub original_tokens: usize,
+    pub kept_tokens: usize,
 }
 
 impl EmbeddingRequest {
@@ -107,8 +161,173 @@ impl EmbeddingRequest {
                 )));
             }
         }
+        if let Some(truncation) = self.truncation {
+            if truncation.max_tokens == 0 {
+                return Err(HyperInferError::Config(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "truncation.max_tokens must be greater than 0",
+                )));
+            }
+        }
+        if let Some(options) = &self.provider_options {
+            for key in options.keys() {
+                if RESERVED_PROVIDER_OPTIONS.contains(&key.as_str()) {
+                    return Err(HyperInferError::Config(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("provider_options key '{key}' is reserved"),
+                    )));
+                }
+            }
+        }
         Ok(())
     }
+}
+
+/// Truncate the input using HyperInfer's local tokenizer.
+///
+/// The guarantee is "at most `max_tokens` tokens as measured by the local
+/// tokenizer", not the upstream model's exact tokenization.
+pub async fn truncate_input(
+    input: &mut EmbeddingInput,
+    truncation: Truncation,
+    model: &str,
+) -> Result<TruncationStats, HyperInferError> {
+    truncate_input_with(input, truncation, model, &OpenAiTokenizer).await
+}
+
+/// Truncate the input using the supplied tokenizer.
+pub async fn truncate_input_with(
+    input: &mut EmbeddingInput,
+    truncation: Truncation,
+    model: &str,
+    tokenizer: &dyn Tokenizer,
+) -> Result<TruncationStats, HyperInferError> {
+    if truncation.max_tokens == 0 {
+        return Err(invalid_input(
+            "truncation.max_tokens must be greater than 0",
+        ));
+    }
+
+    let mut stats = TruncationStats::default();
+    match input {
+        EmbeddingInput::Single(text) => {
+            truncate_one(tokenizer, model, text, 0, truncation, &mut stats).await?;
+        }
+        EmbeddingInput::Multiple(texts) => {
+            for (index, text) in texts.iter_mut().enumerate() {
+                truncate_one(tokenizer, model, text, index, truncation, &mut stats).await?;
+            }
+        }
+    }
+    Ok(stats)
+}
+
+fn invalid_input(message: impl Into<String>) -> HyperInferError {
+    HyperInferError::Config(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        message.into(),
+    ))
+}
+
+async fn count_text(
+    tokenizer: &dyn Tokenizer,
+    model: &str,
+    text: &str,
+) -> Result<usize, HyperInferError> {
+    tokenizer
+        .count_tokens(&TokenCountInput::Prompt {
+            model: model.to_string(),
+            text: text.to_string(),
+        })
+        .await
+        .map(|r| r.count)
+        .map_err(|e| {
+            HyperInferError::Config(std::io::Error::other(format!("tokenizer error: {e}")))
+        })
+}
+
+async fn truncate_one(
+    tokenizer: &dyn Tokenizer,
+    model: &str,
+    text: &mut String,
+    index: usize,
+    truncation: Truncation,
+    stats: &mut TruncationStats,
+) -> Result<(), HyperInferError> {
+    let original = count_text(tokenizer, model, text).await?;
+    stats.original_tokens += original;
+
+    let max = truncation.max_tokens as usize;
+    if original <= max {
+        stats.kept_tokens += original;
+        return Ok(());
+    }
+
+    if truncation.mode == TruncationMode::Error {
+        return Err(invalid_input(format!(
+            "input[{index}] has {original} tokens, exceeding max_tokens {max}"
+        )));
+    }
+
+    let offsets: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()))
+        .collect();
+
+    let cut = match truncation.mode {
+        TruncationMode::End => {
+            // Largest prefix under the budget.
+            let (mut lo, mut hi, mut best) = (0usize, offsets.len() - 1, 0usize);
+            while lo <= hi {
+                let mid = (lo + hi) / 2;
+                if count_text(tokenizer, model, &text[..offsets[mid]]).await? <= max {
+                    best = mid;
+                    lo = mid + 1;
+                } else if mid == 0 {
+                    break;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            offsets[best]
+        }
+        TruncationMode::Start => {
+            // Smallest suffix start under the budget.
+            let last = offsets.len() - 1;
+            let (mut lo, mut hi, mut best) = (0usize, last, last);
+            while lo <= hi {
+                let mid = (lo + hi) / 2;
+                if count_text(tokenizer, model, &text[offsets[mid]..]).await? <= max {
+                    best = mid;
+                    if mid == 0 {
+                        break;
+                    }
+                    hi = mid - 1;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            offsets[best]
+        }
+        TruncationMode::Error => unreachable!("handled above"),
+    };
+
+    let truncated: String = match truncation.mode {
+        TruncationMode::End => text[..cut].to_string(),
+        _ => text[cut..].to_string(),
+    };
+    if truncated.is_empty() {
+        return Err(invalid_input(format!(
+            "max_tokens {max} is too small for input[{index}]"
+        )));
+    }
+
+    let kept = count_text(tokenizer, model, &truncated).await?;
+    *text = truncated;
+    stats.kept_tokens += kept;
+    stats.truncated_inputs += 1;
+    Ok(())
 }
 
 /// A single embedding result.
@@ -198,6 +417,14 @@ mod tests {
             dimensions: Some(256),
             encoding_format: Some(EncodingFormat::Base64),
             user: Some("test-user".to_string()),
+            truncation: Some(Truncation {
+                mode: TruncationMode::Start,
+                max_tokens: 64,
+            }),
+            provider_options: Some(serde_json::Map::from_iter([(
+                "output_dtype".to_string(),
+                serde_json::json!("int8"),
+            )])),
         };
         let json = serde_json::to_string(&req).unwrap();
         let parsed: EmbeddingRequest = serde_json::from_str(&json).unwrap();
@@ -279,5 +506,209 @@ mod tests {
         let usage = resp.to_usage();
         assert_eq!(usage.input_tokens, 100);
         assert_eq!(usage.output_tokens, 0);
+    }
+
+    async fn count(text: &str) -> usize {
+        OpenAiTokenizer
+            .count_tokens(&TokenCountInput::Prompt {
+                model: "m".to_string(),
+                text: text.to_string(),
+            })
+            .await
+            .unwrap()
+            .count
+    }
+
+    #[test]
+    fn test_truncation_serde_roundtrip() {
+        let truncation = Truncation {
+            mode: TruncationMode::Start,
+            max_tokens: 128,
+        };
+        let json = serde_json::to_string(&truncation).unwrap();
+        assert!(json.contains("\"start\""));
+        let parsed: Truncation = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, truncation);
+        assert_eq!(TruncationMode::default(), TruncationMode::End);
+
+        // `mode` is optional and defaults to `end`.
+        let parsed: Truncation = serde_json::from_str(r#"{"max_tokens": 512}"#).unwrap();
+        assert_eq!(parsed.mode, TruncationMode::End);
+        assert_eq!(parsed.max_tokens, 512);
+    }
+
+    #[test]
+    fn test_validate_rejects_truncation_zero() {
+        let req = EmbeddingRequest {
+            model: "model".to_string(),
+            input: EmbeddingInput::Single("hello".to_string()),
+            truncation: Some(Truncation {
+                mode: TruncationMode::End,
+                max_tokens: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(req.validate().is_err());
+    }
+
+    #[test]
+    fn test_validate_rejects_reserved_provider_option() {
+        let mut options = serde_json::Map::new();
+        options.insert("model".to_string(), serde_json::json!("other"));
+        let req = EmbeddingRequest {
+            model: "model".to_string(),
+            input: EmbeddingInput::Single("hello".to_string()),
+            provider_options: Some(options),
+            ..Default::default()
+        };
+        assert!(req.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_truncate_end_keeps_head_under_budget() {
+        let mut input = EmbeddingInput::Single(format!("HEAD_UNIQUE{}", "x".repeat(1000)));
+        let stats = truncate_input(
+            &mut input,
+            Truncation {
+                mode: TruncationMode::End,
+                max_tokens: 5,
+            },
+            "m",
+        )
+        .await
+        .unwrap();
+
+        let text = input.texts()[0].to_string();
+        assert!(text.starts_with("HEAD_UNIQUE"));
+        assert!(text.len() < 1011);
+        assert!(count(&text).await <= 5);
+        assert_eq!(stats.truncated_inputs, 1);
+    }
+
+    #[tokio::test]
+    async fn test_truncate_start_keeps_tail() {
+        let mut input = EmbeddingInput::Single(format!("{}UNIQUE_TAIL", "x".repeat(1000)));
+        truncate_input(
+            &mut input,
+            Truncation {
+                mode: TruncationMode::Start,
+                max_tokens: 5,
+            },
+            "m",
+        )
+        .await
+        .unwrap();
+
+        let text = input.texts()[0].to_string();
+        assert!(text.ends_with("UNIQUE_TAIL"));
+        assert!(text.len() < 1011);
+        assert!(count(&text).await <= 5);
+    }
+
+    #[tokio::test]
+    async fn test_truncate_error_only_when_over() {
+        let long = "x".repeat(1000);
+        let mut input = EmbeddingInput::Single(long);
+        let err = truncate_input(
+            &mut input,
+            Truncation {
+                mode: TruncationMode::Error,
+                max_tokens: 5,
+            },
+            "m",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeding max_tokens"));
+
+        let mut short = EmbeddingInput::Single("hi".to_string());
+        assert!(truncate_input(
+            &mut short,
+            Truncation {
+                mode: TruncationMode::Error,
+                max_tokens: 5,
+            },
+            "m",
+        )
+        .await
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_truncate_noop_when_under_budget() {
+        let mut input = EmbeddingInput::Single("hello world".to_string());
+        let original = input.texts()[0].to_string();
+        let stats = truncate_input(
+            &mut input,
+            Truncation {
+                mode: TruncationMode::End,
+                max_tokens: 1000,
+            },
+            "m",
+        )
+        .await
+        .unwrap();
+        assert_eq!(input.texts()[0], original);
+        assert_eq!(stats.truncated_inputs, 0);
+    }
+
+    #[tokio::test]
+    async fn test_truncate_multibyte_is_valid_utf8() {
+        let mut input = EmbeddingInput::Single("日本語のテキスト".repeat(100));
+        truncate_input(
+            &mut input,
+            Truncation {
+                mode: TruncationMode::End,
+                max_tokens: 3,
+            },
+            "m",
+        )
+        .await
+        .unwrap();
+        let text = input.texts()[0].to_string();
+        assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+        assert!(count(&text).await <= 3);
+    }
+
+    struct TwoTokensPerChar;
+
+    #[async_trait::async_trait]
+    impl Tokenizer for TwoTokensPerChar {
+        async fn count_tokens(
+            &self,
+            input: &TokenCountInput,
+        ) -> Result<crate::tokenizer::TokenCountResult, String> {
+            let text = match input {
+                TokenCountInput::Prompt { text, .. } => text,
+                TokenCountInput::Messages { .. } => "",
+            };
+            Ok(crate::tokenizer::TokenCountResult {
+                count: text.chars().count() * 2,
+                source: crate::tokenizer::TokenizerSource::Naive,
+                max_model_len: None,
+                cached: false,
+            })
+        }
+
+        fn source(&self) -> crate::tokenizer::TokenizerSource {
+            crate::tokenizer::TokenizerSource::Naive
+        }
+    }
+
+    #[tokio::test]
+    async fn test_truncate_max_tokens_too_small_errors() {
+        let mut input = EmbeddingInput::Single("hello".to_string());
+        let err = truncate_input_with(
+            &mut input,
+            Truncation {
+                mode: TruncationMode::End,
+                max_tokens: 1,
+            },
+            "m",
+            &TwoTokensPerChar,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("too small"));
     }
 }

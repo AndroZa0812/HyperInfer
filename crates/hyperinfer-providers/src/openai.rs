@@ -223,6 +223,14 @@ pub(crate) fn embedding_request_to_openai_body(request: &EmbeddingRequest) -> se
     if let Some(user) = &request.user {
         body.insert("user".to_string(), serde_json::json!(user));
     }
+    if let Some(options) = &request.provider_options {
+        for (key, value) in options {
+            if hyperinfer_core::RESERVED_PROVIDER_OPTIONS.contains(&key.as_str()) {
+                continue;
+            }
+            body.insert(key.clone(), value.clone());
+        }
+    }
     serde_json::Value::Object(body)
 }
 
@@ -972,6 +980,7 @@ mod tests {
             dimensions: None,
             encoding_format: None,
             user: None,
+            ..Default::default()
         };
         let body = embedding_request_to_openai_body(&req);
         assert_eq!(body["model"], "text-embedding-3-small");
@@ -983,10 +992,31 @@ mod tests {
             dimensions: None,
             encoding_format: None,
             user: None,
+            ..Default::default()
         };
         let body2 = embedding_request_to_openai_body(&req2);
         assert!(body2["input"].is_array());
         assert_eq!(body2["input"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_openai_embedding_body_forwards_provider_options() {
+        let mut options = serde_json::Map::new();
+        options.insert("output_dtype".to_string(), serde_json::json!("int8"));
+        options.insert("dimensions".to_string(), serde_json::json!(999));
+        options.insert("truncation".to_string(), serde_json::json!({"mode": "end"}));
+        let req = EmbeddingRequest {
+            model: "text-embedding-3-small".to_string(),
+            input: EmbeddingInput::Single("hello".to_string()),
+            dimensions: Some(256),
+            provider_options: Some(options),
+            ..Default::default()
+        };
+        let body = embedding_request_to_openai_body(&req);
+        assert_eq!(body["output_dtype"], "int8");
+        // The typed field wins over a passthrough attempt.
+        assert_eq!(body["dimensions"], 256);
+        assert!(body.get("truncation").is_none());
     }
 
     #[test]
@@ -997,6 +1027,7 @@ mod tests {
             dimensions: Some(256),
             encoding_format: None,
             user: Some("user-123".to_string()),
+            ..Default::default()
         };
         let body = embedding_request_to_openai_body(&req);
         assert_eq!(body["dimensions"], 256);

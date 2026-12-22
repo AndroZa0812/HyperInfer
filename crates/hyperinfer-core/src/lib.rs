@@ -26,8 +26,9 @@ pub use catalog::{
 };
 pub use cost::{CostCalculator, TokenCostWeights, WeightedUsage};
 pub use embeddings::{
-    EmbeddingData, EmbeddingInput, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage,
-    EncodingFormat,
+    truncate_input, truncate_input_with, EmbeddingData, EmbeddingInput, EmbeddingRequest,
+    EmbeddingResponse, EmbeddingUsage, EncodingFormat, Truncation, TruncationMode, TruncationStats,
+    RESERVED_PROVIDER_OPTIONS,
 };
 pub use error::{ConfigError, DbError, HyperInferError};
 pub use plugin::{GatewayPlugin, PluginAction, PluginContext, PluginPipeline};

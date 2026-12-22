@@ -29,6 +29,8 @@ Embeddings use the same virtual-key authentication and quota system as chat comp
 | `dimensions` | `integer` | No | Output vector dimensionality. Supported by OpenAI `text-embedding-3-*` and Gemini models. |
 | `encoding_format` | `string` | No | `"float"` (default) or `"base64"`. Base64 encodes the response vectors; upstreams are always queried for floats. |
 | `user` | `string` | No | Optional identifier for deduplication or analytics. |
+| `truncation` | `object` | No | Gateway-enforced truncation: `{ "mode": "error" \| "end" \| "start", "max_tokens": N }`. |
+| `provider_options` | `object` | No | Best-effort vendor-specific parameters merged into the upstream request body. |
 
 ## 4. Examples
 
@@ -104,9 +106,45 @@ Response:
 }
 ```
 
-## 5. Supported Providers & Models
+## 5. Truncation & Custom Parameters
 
-### 5.1. OpenAI & OpenAI-Compatible Endpoints
+### 5.1. Gateway-Enforced Truncation
+
+`truncation` is applied by HyperInfer itself before the request is dispatched, so every provider behaves the same way regardless of what it natively supports:
+
+```json
+{
+  "model": "text-embedding-3-small",
+  "input": "A very long document ...",
+  "truncation": { "mode": "end", "max_tokens": 512 }
+}
+```
+
+| Mode | Behavior |
+| :--- | :--- |
+| `error` | Reject the request with `400` when an input exceeds `max_tokens`. |
+| `end` (default) | Keep the beginning of the input, drop the end. |
+| `start` | Keep the end of the input, drop the beginning. |
+
+The guarantee is **"at most N tokens as measured by HyperInfer's local tokenizer"**, not the upstream model's exact tokenization. The gateway finds the cut with a boundary search over the text, so it is deterministic and provider-independent. A `max_tokens` too small to keep any text is rejected rather than sending an empty input.
+
+### 5.2. Provider Options (Best Effort)
+
+`provider_options` is an escape hatch for vendor-specific parameters such as output dtype, normalization or provider-native truncation:
+
+```json
+{
+  "model": "text-embedding-3-small",
+  "input": "hello",
+  "provider_options": { "output_dtype": "int8", "normalize": true }
+}
+```
+
+These keys are merged into the upstream request body as-is. They are **not validated and carry no compatibility promise**; they can stop working when an upstream changes. Gateway-owned keys (`model`, `input`, `dimensions`, `encoding_format`, `truncation`, `user`) are rejected, and Gemini's own wire keys (`content`, `outputDimensionality`) can never be overwritten.
+
+## 6. Supported Providers & Models
+
+### 6.1. OpenAI & OpenAI-Compatible Endpoints
 
 Any provider that implements the OpenAI `/v1/embeddings` API works through HyperInfer's OpenAI-compatible provider. This includes:
 
@@ -119,7 +157,7 @@ Any provider that implements the OpenAI `/v1/embeddings` API works through Hyper
 
 Configure these as deployments with `provider: "openai"` and the appropriate `base_url`.
 
-### 5.2. Gemini
+### 6.2. Gemini
 
 Gemini embedding models are supported through the Gemini provider using the `:embedContent` (single input) and `:batchEmbedContents` (multiple inputs) endpoints.
 
@@ -127,7 +165,7 @@ Gemini embedding models are supported through the Gemini provider using the `:em
 - Model names are normalized automatically (the `models/` prefix is added if missing).
 - Gemini batches are chunked into groups of 100 requests internally.
 
-## 6. Notes & Caveats
+## 7. Notes & Caveats
 
 - **Gemini usage estimation**: Gemini does not report token usage for embeddings. HyperInfer estimates token counts as `characters ÷ 4` for quota enforcement and cost accounting.
 - **Base64 encoding**: When `encoding_format: "base64"` is requested, the gateway encodes the response vectors. Upstream providers are always queried for float values, so there is a single encoding boundary.
@@ -135,7 +173,7 @@ Gemini embedding models are supported through the Gemini provider using the `:em
 - **Non-streaming**: Embeddings are always returned as complete responses; there is no streaming variant.
 - **Vector count validation**: If a provider returns a different number of vectors than inputs, the response is rejected as an error rather than silently dropping inputs.
 
-## 7. Using from the Rust Client
+## 8. Using from the Rust Client
 
 The `HyperInferClient` exposes an `embed` method that mirrors the chat flow (routing, telemetry, error handling):
 
@@ -150,6 +188,7 @@ let request = EmbeddingRequest {
     dimensions: None,
     encoding_format: None,
     user: None,
+    ..Default::default()
 };
 
 let response = client.embed("sk-virtual-abc123", request).await?;
