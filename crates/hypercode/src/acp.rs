@@ -108,12 +108,16 @@ impl AcpEventSink {
     }
 }
 
+/// Extension method carrying HyperCode UI events; unknown `_` methods are
+/// ignored by ACP peers by spec.
+pub const EXTENSION_UPDATE_METHOD: &str = "_hypercode/update";
+
 /// A `_hypercode/update` extension notification carrying a HyperCode UI
-/// event. ACP clients that do not know the method ignore it by spec.
+/// event.
 pub fn extension_notification(session_id: &str, event: &crate::web::WebStreamEvent) -> String {
     json!({
         "jsonrpc": "2.0",
-        "method": "_hypercode/update",
+        "method": EXTENSION_UPDATE_METHOD,
         "params": {"sessionId": session_id, "event": event}
     })
     .to_string()
@@ -605,6 +609,8 @@ pub struct AcpDispatcher {
     permission_timeout: Duration,
     /// Shared session lookup (web mode); None keeps the private map.
     session_source: Option<Arc<dyn SessionSource>>,
+    /// Whether the client advertised HyperCode's extension updates.
+    client_extensions: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AcpDispatcher {
@@ -623,6 +629,7 @@ impl AcpDispatcher {
             next_permission_id: Arc::new(std::sync::atomic::AtomicI64::new(1)),
             permission_timeout: Duration::from_secs(600),
             session_source: None,
+            client_extensions: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -779,12 +786,29 @@ impl AcpDispatcher {
         }
     }
 
-    fn handle_initialize(&self, id: Value, _params: Value) -> Value {
+    fn handle_initialize(&self, id: Value, params: Value) -> Value {
+        let extensions = params
+            .get("clientCapabilities")
+            .and_then(|c| c.get("_meta"))
+            .and_then(|m| m.get("hypercode"))
+            .and_then(|h| h.get("extensions"))
+            .and_then(|e| e.as_array())
+            .map(|list| {
+                list.iter()
+                    .any(|v| v.as_str() == Some(EXTENSION_UPDATE_METHOD))
+            })
+            .unwrap_or(false);
+        self.client_extensions
+            .store(extensions, std::sync::atomic::Ordering::Relaxed);
+        let mut capabilities = json!({"loadSession": self.store.is_some()});
+        if extensions {
+            capabilities["_meta"] = json!({"hypercode": {"extensions": [EXTENSION_UPDATE_METHOD]}});
+        }
         response(
             id,
             json!({
                 "protocolVersion": ACP_PROTOCOL_VERSION,
-                "agentCapabilities": {"loadSession": self.store.is_some()}
+                "agentCapabilities": capabilities
             }),
         )
     }
@@ -828,7 +852,8 @@ impl AcpDispatcher {
         agent.set_event_sink(AcpEventSink::new(
             outbound.clone(),
             session_id.clone(),
-            false,
+            self.client_extensions
+                .load(std::sync::atomic::Ordering::Relaxed),
         ));
         // Attach the approval handler so permission requests reach the client.
         agent.set_approval_handler(AcpApprovalHandler::new(
@@ -967,7 +992,8 @@ impl AcpDispatcher {
         agent.set_event_sink(AcpEventSink::new(
             outbound.clone(),
             session_id.clone(),
-            false,
+            self.client_extensions
+                .load(std::sync::atomic::Ordering::Relaxed),
         ));
         // Attach the approval handler so permission requests reach the client.
         agent.set_approval_handler(AcpApprovalHandler::new(
@@ -1122,7 +1148,8 @@ impl AcpDispatcher {
             let sink = Arc::new(AcpEventSink::new(
                 outbound.clone(),
                 session_id.clone(),
-                false,
+                self.client_extensions
+                    .load(std::sync::atomic::Ordering::Relaxed),
             ));
             let handler = Arc::new(AcpApprovalHandler::new(
                 outbound.clone(),

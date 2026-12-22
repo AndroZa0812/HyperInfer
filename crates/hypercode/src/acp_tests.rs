@@ -1628,3 +1628,38 @@ async fn test_standard_updates_are_not_duplicated() {
         "the delta must not also be an extension"
     );
 }
+
+#[tokio::test]
+async fn test_initialize_echoes_advertised_extensions() {
+    let mut h = start(0).await;
+    h.send(request(
+        serde_json::json!(1),
+        "initialize",
+        serde_json::json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "_meta": { "hypercode": { "extensions": ["_hypercode/update"] } }
+            }
+        }),
+    ))
+    .await;
+    let reply = h.next_response().await;
+    assert_eq!(
+        reply["result"]["agentCapabilities"]["_meta"]["hypercode"]["extensions"][0],
+        "_hypercode/update"
+    );
+}
+
+#[tokio::test]
+async fn test_initialize_without_capabilities_echoes_nothing() {
+    // Regression guard for the gating: nothing is echoed unless advertised.
+    let mut h = start(0).await;
+    h.send(request(
+        serde_json::json!(1),
+        "initialize",
+        serde_json::json!({"protocolVersion": 1}),
+    ))
+    .await;
+    let reply = h.next_response().await;
+    assert!(reply["result"]["agentCapabilities"].get("_meta").is_none());
+}
