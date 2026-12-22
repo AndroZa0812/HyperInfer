@@ -89,6 +89,8 @@ impl AcpOutbound {
 pub struct AcpEventSink {
     outbound: AcpOutbound,
     session_id: String,
+    /// Whether the client advertised HyperCode's extension updates.
+    extensions: bool,
     /// Tool-call ids already announced: a denied call emits ToolExecuted
     /// without ToolStarted, and ACP tool_call_update may only update an
     /// existing tool call.
@@ -96,13 +98,25 @@ pub struct AcpEventSink {
 }
 
 impl AcpEventSink {
-    pub fn new(outbound: AcpOutbound, session_id: String) -> Self {
+    pub fn new(outbound: AcpOutbound, session_id: String, extensions: bool) -> Self {
         Self {
             outbound,
             session_id,
+            extensions,
             started: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
+}
+
+/// A `_hypercode/update` extension notification carrying a HyperCode UI
+/// event. ACP clients that do not know the method ignore it by spec.
+pub fn extension_notification(session_id: &str, event: &crate::web::WebStreamEvent) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "_hypercode/update",
+        "params": {"sessionId": session_id, "event": event}
+    })
+    .to_string()
 }
 
 impl crate::agent::EventSink for AcpEventSink {
@@ -194,7 +208,7 @@ impl crate::agent::EventSink for AcpEventSink {
                 );
                 let _ = self.outbound.try_send(msg.to_string());
             }
-            crate::agent::AgentEvent::ContextCompacted { .. } => {
+            crate::agent::AgentEvent::ContextCompacted { .. } if !self.extensions => {
                 let msg = chunk_notification(
                     &self.session_id,
                     "agent_thought_chunk",
@@ -202,7 +216,25 @@ impl crate::agent::EventSink for AcpEventSink {
                 );
                 let _ = self.outbound.try_send(msg.to_string());
             }
-            _ => {}
+            crate::agent::AgentEvent::VerificationGatesCompleted {
+                results,
+                all_passed,
+            } if self.extensions => {
+                for ev in crate::web::verification_gates_events(results, *all_passed) {
+                    let _ = self
+                        .outbound
+                        .try_send(extension_notification(&self.session_id, &ev));
+                }
+            }
+            _ => {
+                if self.extensions {
+                    if let Some(ev) = crate::web::web_event(event) {
+                        let _ = self
+                            .outbound
+                            .try_send(extension_notification(&self.session_id, &ev));
+                    }
+                }
+            }
         }
     }
 }
@@ -793,7 +825,11 @@ impl AcpDispatcher {
             agent.set_session_store(Some(store.clone()), Some(session_id.clone()));
         }
         // Attach the event sink so streaming updates reach the client.
-        agent.set_event_sink(AcpEventSink::new(outbound.clone(), session_id.clone()));
+        agent.set_event_sink(AcpEventSink::new(
+            outbound.clone(),
+            session_id.clone(),
+            false,
+        ));
         // Attach the approval handler so permission requests reach the client.
         agent.set_approval_handler(AcpApprovalHandler::new(
             outbound.clone(),
@@ -928,7 +964,11 @@ impl AcpDispatcher {
         let mut agent = (self.factory)(cwd);
         agent.set_session_store(Some(store.clone()), Some(session_id.clone()));
         // Attach the event sink so streaming updates reach the client.
-        agent.set_event_sink(AcpEventSink::new(outbound.clone(), session_id.clone()));
+        agent.set_event_sink(AcpEventSink::new(
+            outbound.clone(),
+            session_id.clone(),
+            false,
+        ));
         // Attach the approval handler so permission requests reach the client.
         agent.set_approval_handler(AcpApprovalHandler::new(
             outbound.clone(),
@@ -1079,7 +1119,11 @@ impl AcpDispatcher {
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(session_id.clone(), token.clone());
             let outbound = outbound.clone();
-            let sink = Arc::new(AcpEventSink::new(outbound.clone(), session_id.clone()));
+            let sink = Arc::new(AcpEventSink::new(
+                outbound.clone(),
+                session_id.clone(),
+                false,
+            ));
             let handler = Arc::new(AcpApprovalHandler::new(
                 outbound.clone(),
                 session_id.clone(),

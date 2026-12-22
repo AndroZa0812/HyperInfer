@@ -1577,3 +1577,54 @@ async fn test_denied_tool_call_announced() {
         }
     }
 }
+
+// --- HYP-133: HyperCode extension updates ---
+
+fn subagent_started() -> crate::agent::AgentEvent {
+    crate::agent::AgentEvent::SubagentStarted {
+        id: "sa-1".into(),
+        role: "researcher".into(),
+        profile: crate::tools::subagent::SubagentProfile::Explore,
+        model: "mock".into(),
+        isolation: "none".into(),
+    }
+}
+
+#[tokio::test]
+async fn test_extension_carries_unmapped_events_when_enabled() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let sink = AcpEventSink::new(AcpOutbound::new(tx), "s1".into(), true);
+    crate::agent::EventSink::on_event(&sink, &subagent_started());
+    let msg: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(msg["method"], "_hypercode/update");
+    assert_eq!(msg["params"]["sessionId"], "s1");
+    assert_eq!(msg["params"]["event"]["type"], "subagent_update");
+    assert_eq!(msg["params"]["event"]["role"], "researcher");
+}
+
+#[tokio::test]
+async fn test_extension_not_sent_when_not_advertised() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let sink = AcpEventSink::new(AcpOutbound::new(tx), "s1".into(), false);
+    crate::agent::EventSink::on_event(&sink, &subagent_started());
+    assert!(
+        rx.try_recv().is_err(),
+        "no extension frame without the capability"
+    );
+}
+
+#[tokio::test]
+async fn test_standard_updates_are_not_duplicated() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let sink = AcpEventSink::new(AcpOutbound::new(tx), "s1".into(), true);
+    crate::agent::EventSink::on_event(
+        &sink,
+        &crate::agent::AgentEvent::AssistantDelta { text: "hi".into() },
+    );
+    let msg: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(msg["method"], "session/update");
+    assert!(
+        rx.try_recv().is_err(),
+        "the delta must not also be an extension"
+    );
+}
