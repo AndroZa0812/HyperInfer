@@ -20,7 +20,7 @@ name = "hyperinfer-server"
 path = "src/main.rs"
 
 [dependencies]
-hyperinfer-core = { path = "../hyperinfer-core", version = "0.3.2" }
+hyperinfer-core = { path = "../hyperinfer-core", version = "0.3.2", features = ["openapi"] }
 hyperinfer-client = { path = "../hyperinfer-client", version = "0.3.2" }
 hyperinfer-providers = { path = "../hyperinfer-providers", version = "0.3.2", features = ["anthropic", "gemini"] }
 hyperinfer-router = { path = "../hyperinfer-router", version = "0.3.2" }

@@ -13,6 +13,7 @@ categories = ["api-bindings", "web-programming"]
 
 [features]
 test-mocks = ["mockall"]
+openapi = ["dep:utoipa"]
 
 [dependencies]
 async-trait = "0.1"
@@ -32,6 +33,7 @@ tracing = "0.1"
 futures-util = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
 mockall = { version = "0.14", optional = true }
+utoipa = { version = "6", optional = true }
 uuid = { version = "1.23", features = ["v4"] }
 sha2 = "0.11"
 hex = "0.4"

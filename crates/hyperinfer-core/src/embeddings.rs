@@ -7,6 +7,7 @@ use crate::types::Usage;
 
 /// Input for an embedding request. Can be a single string or an array of strings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(untagged)]
 pub enum EmbeddingInput {
     Single(String),
@@ -53,6 +54,7 @@ impl EmbeddingInput {
 
 /// Encoding format for the embedding output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum EncodingFormat {
     #[default]
@@ -62,6 +64,7 @@ pub enum EncodingFormat {
 
 /// Request body for POST /v1/embeddings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct EmbeddingRequest {
     pub model: String,
     pub input: EmbeddingInput,
@@ -110,6 +113,7 @@ impl EmbeddingRequest {
 
 /// A single embedding result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct EmbeddingData {
     pub index: u32,
     pub embedding: Vec<f32>,
@@ -123,6 +127,7 @@ fn embedding_object() -> String {
 
 /// Usage information for an embedding request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct EmbeddingUsage {
     #[serde(default)]
     pub prompt_tokens: u32,
@@ -132,6 +137,7 @@ pub struct EmbeddingUsage {
 
 /// Response body for POST /v1/embeddings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct EmbeddingResponse {
     #[serde(default)]
     pub id: String,

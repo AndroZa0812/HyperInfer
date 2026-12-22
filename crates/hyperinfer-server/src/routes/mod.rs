@@ -126,6 +126,7 @@ pub async fn auth_config_handler<D: Database + 'static, C: ConfigStore>() -> imp
         provider_instances::create_provider_instance,
         provider_instances::update_provider_instance,
         provider_instances::delete_provider_instance,
+        embeddings::embeddings_handler,
     ),
     components(schemas(
         teams::CreateTeamRequest,
@@ -141,6 +142,12 @@ pub async fn auth_config_handler<D: Database + 'static, C: ConfigStore>() -> imp
         provider_instances::UpdateProviderInstanceRequestBody,
         provider_instances::ProviderInstanceView,
         provider_instances::PublicProviderInstanceView,
+        hyperinfer_core::EmbeddingInput,
+        hyperinfer_core::EmbeddingRequest,
+        hyperinfer_core::EmbeddingData,
+        hyperinfer_core::EmbeddingUsage,
+        hyperinfer_core::EmbeddingResponse,
+        hyperinfer_core::EncodingFormat,
     )),
     tags(
         (name = "teams", description = "Team management"),
@@ -151,6 +158,7 @@ pub async fn auth_config_handler<D: Database + 'static, C: ConfigStore>() -> imp
         (name = "quotas", description = "Quota management"),
         (name = "auth", description = "Authentication"),
         (name = "providers", description = "Provider instance management"),
+        (name = "embeddings", description = "OpenAI-compatible embeddings"),
     ),
     info(
         title = "HyperInfer Control Plane API",

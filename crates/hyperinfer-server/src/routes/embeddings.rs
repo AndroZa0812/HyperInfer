@@ -87,6 +87,20 @@ pub fn embedding_response_to_json(
 }
 
 /// OpenAI-compatible embeddings endpoint.
+#[utoipa::path(
+    post,
+    path = "/v1/embeddings",
+    request_body = EmbeddingRequest,
+    responses(
+        (status = 200, description = "Embeddings generated"),
+        (status = 400, description = "Invalid request"),
+        (status = 401, description = "Invalid API key"),
+        (status = 404, description = "Model not found"),
+        (status = 429, description = "Rate limit exceeded"),
+        (status = 502, description = "Upstream provider error")
+    ),
+    tag = "embeddings"
+)]
 pub async fn embeddings_handler<D, C>(
     State(state): State<AppState<D, C>>,
     headers: axum::http::HeaderMap,
@@ -387,5 +401,181 @@ mod tests {
         });
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(body.0["error"]["message"], "auth failed");
+    }
+
+    #[test]
+    fn test_openapi_includes_embeddings() {
+        use utoipa::OpenApi as _;
+
+        let doc = crate::routes::ApiDoc::openapi();
+        let json = serde_json::to_value(&doc).unwrap();
+        assert!(json["paths"]["/v1/embeddings"].is_object());
+        assert!(json["components"]["schemas"]["EmbeddingRequest"].is_object());
+        assert!(json["components"]["schemas"]["EmbeddingResponse"].is_object());
+    }
+
+    #[derive(Clone)]
+    struct MockEmbedProvider;
+
+    #[async_trait::async_trait]
+    impl hyperinfer_providers::LlmProvider for MockEmbedProvider {
+        fn name(&self) -> &str {
+            "mock"
+        }
+
+        async fn chat(
+            &self,
+            _request: &hyperinfer_core::ChatRequest,
+            _api_key: &str,
+        ) -> Result<hyperinfer_core::ChatResponse, hyperinfer_core::HyperInferError> {
+            Err(hyperinfer_core::HyperInferError::Unsupported(
+                "chat not used in embeddings test".into(),
+            ))
+        }
+
+        fn stream(
+            &self,
+            _request: &hyperinfer_core::ChatRequest,
+            _api_key: &str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn futures::Stream<
+                        Item = Result<hyperinfer_core::ChatChunk, hyperinfer_core::HyperInferError>,
+                    > + Send
+                    + 'static,
+            >,
+        > {
+            Box::pin(futures::stream::empty())
+        }
+
+        async fn embed(
+            &self,
+            request: &EmbeddingRequest,
+            _api_key: &str,
+        ) -> Result<EmbeddingResponse, hyperinfer_core::HyperInferError> {
+            let texts = request.input.texts();
+            Ok(EmbeddingResponse {
+                id: "mock-embed-1".to_string(),
+                object: "list".to_string(),
+                model: request.model.clone(),
+                data: texts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| EmbeddingData {
+                        index: i as u32,
+                        embedding: vec![0.5, 0.25],
+                        object: "embedding".to_string(),
+                    })
+                    .collect(),
+                usage: EmbeddingUsage {
+                    prompt_tokens: 7,
+                    total_tokens: 7,
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_embeddings_endpoint_end_to_end() {
+        use crate::standalone::{InMemoryConfigStore, InMemoryDb};
+        use crate::state::hash_key;
+        use axum::body::Body;
+        use axum::routing::post;
+        use axum::Router;
+        use hyperinfer_core::{Config, CreateDeploymentRequest, Database};
+        use std::sync::Arc;
+        use tokio::sync::RwLock;
+        use tower::ServiceExt;
+
+        let db = InMemoryDb::new();
+        let team = db.create_team("Team", 10_000).await.unwrap();
+        let user = db
+            .create_user(&team.id, "user@test.local", "member", None)
+            .await
+            .unwrap();
+        let raw_key = "test-virtual-key";
+        db.create_api_key(&hash_key(raw_key), &user.id, &team.id, None)
+            .await
+            .unwrap();
+        db.create_deployment(CreateDeploymentRequest {
+            name: "mock-embed".to_string(),
+            provider: "mock".to_string(),
+            model: "test-embed".to_string(),
+            api_key_ref: Some("upstream-key".to_string()),
+            provider_instance_id: None,
+            base_url: String::new(),
+            is_active: true,
+            weight: 1,
+            priority: 0,
+            max_tpm: None,
+            max_rpm: None,
+            cost_per_1k_input_tokens: None,
+            cost_per_1k_output_tokens: None,
+            metadata: None,
+            sort_order: None,
+        })
+        .await
+        .unwrap();
+
+        let proxy_router = Arc::new(proxy::ProxyRouter::new_in_memory().await);
+        proxy_router.providers().register(MockEmbedProvider);
+
+        let config = Arc::new(RwLock::new(Config {
+            api_keys: std::collections::HashMap::new(),
+            routing_rules: Vec::new(),
+            quotas: std::collections::HashMap::new(),
+            model_aliases: std::collections::HashMap::new(),
+            default_provider: None,
+        }));
+        let state = AppState {
+            config: config.clone(),
+            db,
+            config_manager: InMemoryConfigStore::new(config),
+            admin_token: Arc::new("admin".to_string()),
+            jwt_secret: Arc::new("secret".to_string()),
+            proxy_router: Some(proxy_router),
+            rate_limiter: None,
+            plugins: hyperinfer_core::PluginPipeline::new(),
+        };
+
+        let app = Router::new()
+            .route("/v1/embeddings", post(embeddings_handler))
+            .with_state(state);
+
+        let body = serde_json::json!({
+            "model": "test-embed",
+            "input": ["hello", "world"]
+        });
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/embeddings")
+            .header("Authorization", format!("Bearer {}", raw_key))
+            .header("Content-Type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["object"], "list");
+        assert_eq!(json["data"].as_array().unwrap().len(), 2);
+        assert_eq!(json["data"][0]["embedding"][0], 0.5);
+        assert_eq!(json["usage"]["prompt_tokens"], 7);
+
+        // A missing key must be rejected before any upstream call.
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/embeddings")
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"model": "test-embed", "input": "hi"}).to_string(),
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 }
