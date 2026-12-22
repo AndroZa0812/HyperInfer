@@ -724,7 +724,13 @@ impl LlmProvider for GeminiProvider {
             let chunk = &input_texts[offset..end];
 
             let is_batch = chunk.len() > 1;
-            let body = build_gemini_embed_body(model, chunk, request.dimensions, is_batch);
+            let body = build_gemini_embed_body(
+                model,
+                chunk,
+                request.dimensions,
+                is_batch,
+                request.provider_options.as_ref(),
+            );
 
             let url = if is_batch {
                 format!(
@@ -792,6 +798,7 @@ pub(crate) fn build_gemini_embed_body(
     texts: &[String],
     dimensions: Option<u32>,
     batch: bool,
+    provider_options: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> serde_json::Value {
     if batch {
         let requests: Vec<serde_json::Value> = texts
@@ -809,6 +816,7 @@ pub(crate) fn build_gemini_embed_body(
                 if let Some(dim) = dimensions {
                     req.insert("outputDimensionality".to_string(), serde_json::json!(dim));
                 }
+                merge_gemini_options(&mut req, provider_options);
                 serde_json::Value::Object(req)
             })
             .collect();
@@ -822,7 +830,28 @@ pub(crate) fn build_gemini_embed_body(
         if let Some(dim) = dimensions {
             body.insert("outputDimensionality".to_string(), serde_json::json!(dim));
         }
+        merge_gemini_options(&mut body, provider_options);
         serde_json::Value::Object(body)
+    }
+}
+
+/// Merge caller passthrough options without letting them clobber Gemini's
+/// own wire keys or any gateway-owned field.
+fn merge_gemini_options(
+    body: &mut serde_json::Map<String, serde_json::Value>,
+    options: Option<&serde_json::Map<String, serde_json::Value>>,
+) {
+    let Some(options) = options else {
+        return;
+    };
+    for (key, value) in options {
+        if matches!(key.as_str(), "model" | "content" | "outputDimensionality") {
+            continue;
+        }
+        if hyperinfer_core::RESERVED_PROVIDER_OPTIONS.contains(&key.as_str()) {
+            continue;
+        }
+        body.insert(key.clone(), value.clone());
     }
 }
 
@@ -1252,8 +1281,13 @@ mod tests {
 
     #[test]
     fn test_gemini_embed_body_single() {
-        let body =
-            build_gemini_embed_body("text-embedding-004", &["hello".to_string()], None, false);
+        let body = build_gemini_embed_body(
+            "text-embedding-004",
+            &["hello".to_string()],
+            None,
+            false,
+            None,
+        );
         assert_eq!(body["content"]["parts"][0]["text"], "hello");
         assert!(body.get("outputDimensionality").is_none());
     }
@@ -1261,11 +1295,38 @@ mod tests {
     #[test]
     fn test_gemini_embed_body_batch_with_dimensions() {
         let texts = vec!["a".to_string(), "b".to_string()];
-        let body = build_gemini_embed_body("text-embedding-004", &texts, Some(256), true);
+        let body = build_gemini_embed_body("text-embedding-004", &texts, Some(256), true, None);
         assert!(body["requests"].is_array());
         assert_eq!(body["requests"].as_array().unwrap().len(), 2);
         assert_eq!(body["requests"][0]["model"], "models/text-embedding-004");
         assert_eq!(body["requests"][0]["outputDimensionality"], 256);
+    }
+
+    #[test]
+    fn test_gemini_embed_body_forwards_options_without_clobbering() {
+        let mut options = serde_json::Map::new();
+        options.insert("normalize".to_string(), serde_json::json!(true));
+        options.insert("content".to_string(), serde_json::json!("hijack"));
+        options.insert("outputDimensionality".to_string(), serde_json::json!(1));
+
+        let body = build_gemini_embed_body(
+            "text-embedding-004",
+            &["hello".to_string()],
+            Some(256),
+            false,
+            Some(&options),
+        );
+        assert_eq!(body["normalize"], true);
+        assert_eq!(body["outputDimensionality"], 256);
+        assert_eq!(body["content"]["parts"][0]["text"], "hello");
+
+        let texts = vec!["a".to_string(), "b".to_string()];
+        let body =
+            build_gemini_embed_body("text-embedding-004", &texts, None, true, Some(&options));
+        assert_eq!(body["requests"][0]["normalize"], true);
+        assert_eq!(body["requests"][1]["normalize"], true);
+        assert!(body["requests"][0].get("outputDimensionality").is_none());
+        assert_eq!(body["requests"][0]["content"]["parts"][0]["text"], "a");
     }
 
     #[test]
