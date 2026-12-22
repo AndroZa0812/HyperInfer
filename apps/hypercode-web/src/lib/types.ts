@@ -562,8 +562,15 @@ export interface PermissionRequestParams {
 }
 
 // Mapped event shapes the UI consumes (from ACP session/update)
+// _hypercode/update extension notification params
+export interface HypercodeUpdateParams {
+	sessionId: string;
+	event: WebStreamEvent;
+}
+
 export type AcpMappedEvent =
 	| { type: 'assistant_delta'; text: string }
 	| { type: 'user_message'; text: string }
 	| { type: 'tool_started'; toolCallId: string; toolName: string; target: string }
-	| { type: 'tool_executed'; toolCallId: string; toolName: string; output: string; isError: boolean };
+	| { type: 'tool_executed'; toolCallId: string; toolName: string; output: string; isError: boolean }
+	| { type: 'hypercode_event'; sessionId: string; event: WebStreamEvent };
