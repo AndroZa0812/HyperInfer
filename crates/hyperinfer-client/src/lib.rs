@@ -1397,6 +1397,7 @@ mod tests {
             dimensions: None,
             encoding_format: None,
             user: None,
+            ..Default::default()
         };
 
         let response = client.embed("test-key", request).await.unwrap();
@@ -1423,6 +1424,7 @@ mod tests {
             dimensions: None,
             encoding_format: None,
             user: None,
+            ..Default::default()
         };
 
         let result = client.embed("test-key", request).await;
@@ -1513,6 +1515,7 @@ mod tests {
             dimensions: None,
             encoding_format: None,
             user: None,
+            ..Default::default()
         };
 
         let result = client.embed("test-key", request).await;

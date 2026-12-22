@@ -972,6 +972,7 @@ mod tests {
             dimensions: None,
             encoding_format: None,
             user: None,
+            ..Default::default()
         };
         let body = embedding_request_to_openai_body(&req);
         assert_eq!(body["model"], "text-embedding-3-small");
@@ -983,6 +984,7 @@ mod tests {
             dimensions: None,
             encoding_format: None,
             user: None,
+            ..Default::default()
         };
         let body2 = embedding_request_to_openai_body(&req2);
         assert!(body2["input"].is_array());
@@ -997,6 +999,7 @@ mod tests {
             dimensions: Some(256),
             encoding_format: None,
             user: Some("user-123".to_string()),
+            ..Default::default()
         };
         let body = embedding_request_to_openai_body(&req);
         assert_eq!(body["dimensions"], 256);
