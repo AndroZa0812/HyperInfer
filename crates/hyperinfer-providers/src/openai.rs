@@ -3,8 +3,9 @@ use super::reserved_headers::is_universally_reserved_header;
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use hyperinfer_core::{
-    ChatChunk, ChatMessage, ChatRequest, ChatResponse, Choice, HyperInferError, MessageRole,
-    ToolCall, Usage,
+    ChatChunk, ChatMessage, ChatRequest, ChatResponse, Choice, EmbeddingData, EmbeddingInput,
+    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, HyperInferError, MessageRole, ToolCall,
+    Usage,
 };
 use reqwest::Client;
 use std::pin::Pin;
@@ -61,6 +62,15 @@ impl OpenAiProvider {
     /// The extra headers attached to every request (empty by default).
     pub fn extra_headers(&self) -> &[(String, String)] {
         &self.extra_headers
+    }
+
+    fn v1_endpoint(&self, path: &str) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        if base.ends_with("/v1") {
+            format!("{base}/{path}")
+        } else {
+            format!("{base}/v1/{path}")
+        }
     }
 }
 
@@ -203,6 +213,127 @@ pub(crate) fn chat_request_to_openai_body(request: &ChatRequest) -> serde_json::
     serde_json::Value::Object(body)
 }
 
+pub(crate) fn embedding_request_to_openai_body(request: &EmbeddingRequest) -> serde_json::Value {
+    let mut body = serde_json::Map::new();
+    body.insert("model".to_string(), serde_json::json!(request.model));
+    body.insert("input".to_string(), serde_json::json!(request.input));
+    if let Some(dimensions) = request.dimensions {
+        body.insert("dimensions".to_string(), serde_json::json!(dimensions));
+    }
+    if let Some(user) = &request.user {
+        body.insert("user".to_string(), serde_json::json!(user));
+    }
+    serde_json::Value::Object(body)
+}
+
+pub(crate) fn parse_openai_embedding_response(
+    body: serde_json::Value,
+    expected_count: usize,
+) -> Result<EmbeddingResponse, HyperInferError> {
+    #[derive(serde::Deserialize)]
+    struct OpenAiEmbeddingResponse {
+        #[serde(default)]
+        id: String,
+        data: Vec<OpenAiEmbeddingData>,
+        #[serde(default)]
+        usage: OpenAiEmbeddingUsage,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct OpenAiEmbeddingData {
+        index: u32,
+        embedding: serde_json::Value,
+    }
+
+    #[derive(serde::Deserialize, Default)]
+    struct OpenAiEmbeddingUsage {
+        #[serde(default)]
+        prompt_tokens: u32,
+        #[serde(default)]
+        total_tokens: u32,
+    }
+
+    let data: OpenAiEmbeddingResponse =
+        serde_json::from_value(body).map_err(|e| HyperInferError::ApiError {
+            status: 502,
+            message: format!("failed to parse OpenAI embedding response: {}", e),
+        })?;
+
+    if data.data.len() != expected_count {
+        return Err(HyperInferError::ApiError {
+            status: 502,
+            message: format!(
+                "OpenAI returned {} embeddings but expected {}",
+                data.data.len(),
+                expected_count
+            ),
+        });
+    }
+
+    let mut seen_indices = std::collections::HashSet::new();
+    for item in &data.data {
+        if item.index >= expected_count as u32 {
+            return Err(HyperInferError::ApiError {
+                status: 502,
+                message: format!(
+                    "OpenAI returned embedding with index {} but expected < {}",
+                    item.index, expected_count
+                ),
+            });
+        }
+        if !seen_indices.insert(item.index) {
+            return Err(HyperInferError::ApiError {
+                status: 502,
+                message: format!("OpenAI returned duplicate embedding index {}", item.index),
+            });
+        }
+    }
+
+    let mut embeddings = Vec::with_capacity(expected_count);
+    for item in data.data {
+        let values = match &item.embedding {
+            serde_json::Value::Array(arr) => arr
+                .iter()
+                .map(|v| match v {
+                    serde_json::Value::Number(n) => {
+                        n.as_f64().ok_or_else(|| HyperInferError::ApiError {
+                            status: 502,
+                            message: "embedding value is not a number".to_string(),
+                        })
+                    }
+                    _ => Err(HyperInferError::ApiError {
+                        status: 502,
+                        message: "embedding value is not a number".to_string(),
+                    }),
+                })
+                .collect::<Result<Vec<f64>, _>>()?,
+            _ => {
+                return Err(HyperInferError::ApiError {
+                    status: 502,
+                    message: "embedding is not an array of floats".to_string(),
+                });
+            }
+        };
+        embeddings.push(EmbeddingData {
+            index: item.index,
+            embedding: values.into_iter().map(|v| v as f32).collect(),
+            object: "embedding".to_string(),
+        });
+    }
+    embeddings.sort_by_key(|e| e.index);
+
+    Ok(EmbeddingResponse {
+        id: data.id,
+        object: "list".to_string(),
+        model: String::new(),
+        data: embeddings,
+        usage: EmbeddingUsage {
+            prompt_tokens: data.usage.prompt_tokens,
+            total_tokens: data.usage.total_tokens,
+        },
+    })
+}
+
 #[async_trait]
 impl LlmProvider for OpenAiProvider {
     fn name(&self) -> &str {
@@ -217,11 +348,7 @@ impl LlmProvider for OpenAiProvider {
         &self,
         api_key: &str,
     ) -> Result<Vec<hyperinfer_core::DiscoveredModel>, HyperInferError> {
-        let url = if self.base_url.ends_with("/v1") {
-            format!("{}/models", self.base_url)
-        } else {
-            format!("{}/v1/models", self.base_url)
-        };
+        let url = self.v1_endpoint("models");
         let req = self.http_client.get(&url);
         let req = apply_extra_headers(req, &self.extra_headers);
         let resp = req.bearer_auth(api_key).send().await?;
@@ -613,6 +740,46 @@ impl LlmProvider for OpenAiProvider {
 
         Box::pin(stream)
     }
+
+    async fn embed(
+        &self,
+        request: &EmbeddingRequest,
+        api_key: &str,
+    ) -> Result<EmbeddingResponse, HyperInferError> {
+        let url = self.v1_endpoint("embeddings");
+        let body = embedding_request_to_openai_body(request);
+
+        let mut req_builder = self
+            .http_client
+            .post(&url)
+            .header("Content-Type", "application/json");
+        req_builder = apply_extra_headers(req_builder, &self.extra_headers);
+        if !api_key.is_empty() {
+            req_builder = req_builder.header("Authorization", format!("Bearer {}", api_key));
+        }
+
+        let response = req_builder.json(&body).send().await?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let error_text = response.text().await.unwrap_or_default();
+            return Err(HyperInferError::ApiError {
+                status: status.as_u16(),
+                message: error_text,
+            });
+        }
+
+        let raw: serde_json::Value = response.json().await?;
+
+        let input_count = match &request.input {
+            EmbeddingInput::Single(_) => 1,
+            EmbeddingInput::Multiple(texts) => texts.len(),
+        };
+
+        let mut resp = parse_openai_embedding_response(raw, input_count)?;
+        resp.model = request.model.clone();
+        Ok(resp)
+    }
 }
 
 #[cfg(test)]
@@ -773,5 +940,145 @@ mod tests {
             "https://example.com/img.png"
         );
         assert_eq!(content[1]["image_url"]["detail"], "high");
+    }
+
+    #[test]
+    fn test_openai_v1_endpoint_normalizes() {
+        let p1 = OpenAiProvider::with_name_base_url_and_headers(
+            "openai",
+            "https://api.openai.com",
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            p1.v1_endpoint("embeddings"),
+            "https://api.openai.com/v1/embeddings"
+        );
+
+        let p2 = OpenAiProvider::with_name_base_url_and_headers("openai", "http://x/v1", vec![])
+            .unwrap();
+        assert_eq!(p2.v1_endpoint("embeddings"), "http://x/v1/embeddings");
+
+        let p3 = OpenAiProvider::with_name_base_url_and_headers("openai", "http://x/v1/", vec![])
+            .unwrap();
+        assert_eq!(p3.v1_endpoint("embeddings"), "http://x/v1/embeddings");
+    }
+
+    #[test]
+    fn test_openai_embedding_body_string_and_array() {
+        let req = EmbeddingRequest {
+            model: "text-embedding-3-small".to_string(),
+            input: EmbeddingInput::Single("hello".to_string()),
+            dimensions: None,
+            encoding_format: None,
+            user: None,
+        };
+        let body = embedding_request_to_openai_body(&req);
+        assert_eq!(body["model"], "text-embedding-3-small");
+        assert_eq!(body["input"], "hello");
+
+        let req2 = EmbeddingRequest {
+            model: "text-embedding-3-small".to_string(),
+            input: EmbeddingInput::Multiple(vec!["a".to_string(), "b".to_string()]),
+            dimensions: None,
+            encoding_format: None,
+            user: None,
+        };
+        let body2 = embedding_request_to_openai_body(&req2);
+        assert!(body2["input"].is_array());
+        assert_eq!(body2["input"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_openai_embedding_body_dimensions_and_user_no_encoding_format() {
+        let req = EmbeddingRequest {
+            model: "text-embedding-3-small".to_string(),
+            input: EmbeddingInput::Single("hello".to_string()),
+            dimensions: Some(256),
+            encoding_format: None,
+            user: Some("user-123".to_string()),
+        };
+        let body = embedding_request_to_openai_body(&req);
+        assert_eq!(body["dimensions"], 256);
+        assert_eq!(body["user"], "user-123");
+        assert!(body.get("encoding_format").is_none());
+    }
+
+    #[test]
+    fn test_openai_embedding_parse_sorts_and_reads_usage() {
+        let body = serde_json::json!({
+            "id": "emb-1",
+            "data": [
+                {"index": 1, "embedding": [0.2, 0.3]},
+                {"index": 0, "embedding": [0.1, 0.2]}
+            ],
+            "usage": {"prompt_tokens": 10, "total_tokens": 10}
+        });
+        let resp = parse_openai_embedding_response(body, 2).unwrap();
+        assert_eq!(resp.id, "emb-1");
+        assert_eq!(resp.data.len(), 2);
+        assert_eq!(resp.data[0].index, 0);
+        assert_eq!(resp.data[1].index, 1);
+        assert_eq!(resp.usage.prompt_tokens, 10);
+        assert_eq!(resp.usage.total_tokens, 10);
+    }
+
+    #[test]
+    fn test_openai_embedding_parse_rejects_duplicate_index() {
+        let body = serde_json::json!({
+            "id": "emb-1",
+            "data": [
+                {"index": 0, "embedding": [0.1]},
+                {"index": 0, "embedding": [0.2]}
+            ]
+        });
+        let err = parse_openai_embedding_response(body, 2).unwrap_err();
+        assert!(err.to_string().contains("duplicate"));
+    }
+
+    #[test]
+    fn test_openai_embedding_parse_rejects_out_of_range_index() {
+        let body = serde_json::json!({
+            "id": "emb-1",
+            "data": [
+                {"index": 0, "embedding": [0.1]},
+                {"index": 5, "embedding": [0.2]}
+            ]
+        });
+        let err = parse_openai_embedding_response(body, 2).unwrap_err();
+        assert!(err.to_string().contains("index"));
+    }
+
+    #[test]
+    fn test_openai_embedding_parse_rejects_count_mismatch() {
+        let body = serde_json::json!({
+            "id": "emb-1",
+            "data": [
+                {"index": 0, "embedding": [0.1]}
+            ]
+        });
+        let err = parse_openai_embedding_response(body, 2).unwrap_err();
+        assert!(err.to_string().contains("returned 1"));
+    }
+
+    #[test]
+    fn test_openai_embedding_parse_rejects_base64_string() {
+        let body = serde_json::json!({
+            "id": "emb-1",
+            "data": [
+                {"index": 0, "embedding": "base64string"}
+            ]
+        });
+        let err = parse_openai_embedding_response(body, 1).unwrap_err();
+        assert!(err.to_string().contains("not an array"));
+    }
+
+    #[test]
+    fn test_openai_embedding_parse_missing_data_is_error() {
+        let body = serde_json::json!({
+            "id": "emb-1"
+        });
+        let err = parse_openai_embedding_response(body, 1).unwrap_err();
+        assert!(err.to_string().contains("data"));
     }
 }
