@@ -1577,3 +1577,89 @@ async fn test_denied_tool_call_announced() {
         }
     }
 }
+
+// --- HYP-133: HyperCode extension updates ---
+
+fn subagent_started() -> crate::agent::AgentEvent {
+    crate::agent::AgentEvent::SubagentStarted {
+        id: "sa-1".into(),
+        role: "researcher".into(),
+        profile: crate::tools::subagent::SubagentProfile::Explore,
+        model: "mock".into(),
+        isolation: "none".into(),
+    }
+}
+
+#[tokio::test]
+async fn test_extension_carries_unmapped_events_when_enabled() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let sink = AcpEventSink::new(AcpOutbound::new(tx), "s1".into(), true);
+    crate::agent::EventSink::on_event(&sink, &subagent_started());
+    let msg: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(msg["method"], "_hypercode/update");
+    assert_eq!(msg["params"]["sessionId"], "s1");
+    assert_eq!(msg["params"]["event"]["type"], "subagent_update");
+    assert_eq!(msg["params"]["event"]["role"], "researcher");
+}
+
+#[tokio::test]
+async fn test_extension_not_sent_when_not_advertised() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let sink = AcpEventSink::new(AcpOutbound::new(tx), "s1".into(), false);
+    crate::agent::EventSink::on_event(&sink, &subagent_started());
+    assert!(
+        rx.try_recv().is_err(),
+        "no extension frame without the capability"
+    );
+}
+
+#[tokio::test]
+async fn test_standard_updates_are_not_duplicated() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let sink = AcpEventSink::new(AcpOutbound::new(tx), "s1".into(), true);
+    crate::agent::EventSink::on_event(
+        &sink,
+        &crate::agent::AgentEvent::AssistantDelta { text: "hi".into() },
+    );
+    let msg: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(msg["method"], "session/update");
+    assert!(
+        rx.try_recv().is_err(),
+        "the delta must not also be an extension"
+    );
+}
+
+#[tokio::test]
+async fn test_initialize_echoes_advertised_extensions() {
+    let mut h = start(0).await;
+    h.send(request(
+        serde_json::json!(1),
+        "initialize",
+        serde_json::json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "_meta": { "hypercode": { "extensions": ["_hypercode/update"] } }
+            }
+        }),
+    ))
+    .await;
+    let reply = h.next_response().await;
+    assert_eq!(
+        reply["result"]["agentCapabilities"]["_meta"]["hypercode"]["extensions"][0],
+        "_hypercode/update"
+    );
+}
+
+#[tokio::test]
+async fn test_initialize_without_capabilities_echoes_nothing() {
+    // Regression guard for the gating: nothing is echoed unless advertised.
+    let mut h = start(0).await;
+    h.send(request(
+        serde_json::json!(1),
+        "initialize",
+        serde_json::json!({"protocolVersion": 1}),
+    ))
+    .await;
+    let reply = h.next_response().await;
+    assert!(reply["result"]["agentCapabilities"].get("_meta").is_none());
+}

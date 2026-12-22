@@ -4,11 +4,15 @@ import type {
 	JsonRpcNotification,
 	JsonRpcRequest,
 	JsonRpcResponse,
+	HypercodeUpdateParams,
 	PermissionRequest,
 	PermissionRequestParams,
 	PromptBlock,
 	SessionUpdateParams
 } from './types';
+
+/// Extension method carrying HyperCode UI events over ACP.
+export const EXTENSION_UPDATE_METHOD = '_hypercode/update';
 
 interface Deferred {
 	resolve: (value: unknown) => void;
@@ -83,7 +87,12 @@ export class AcpClient {
 	}
 
 	initialize(): Promise<{ protocolVersion: number }> {
-		return this.request('initialize', { protocolVersion: 1 }) as Promise<{
+		return this.request('initialize', {
+			protocolVersion: 1,
+			clientCapabilities: {
+				_meta: { hypercode: { extensions: [EXTENSION_UPDATE_METHOD] } }
+			}
+		}) as Promise<{
 			protocolVersion: number;
 		}>;
 	}
@@ -150,6 +159,16 @@ export class AcpClient {
 		if (matchResponse(this.pending, msg)) return;
 		if (isNotification(msg) && msg.method === 'session/update') {
 			this.handleSessionUpdate(msg.params as SessionUpdateParams);
+		} else if (isNotification(msg) && msg.method === EXTENSION_UPDATE_METHOD) {
+			const params = msg.params as Partial<HypercodeUpdateParams> | null;
+			// Malformed extension params are ignored, never thrown.
+			if (params?.sessionId && params.event) {
+				this.opts?.onUpdate({
+					type: 'hypercode_event',
+					sessionId: params.sessionId,
+					event: params.event
+				});
+			}
 		} else if (isRequest(msg) && msg.method === 'session/request_permission') {
 			this.opts?.onPermission({
 				...(msg.params as PermissionRequestParams),
