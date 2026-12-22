@@ -93,15 +93,24 @@ impl RouterEngine {
         self.inner.rebuild_pool(router_deployments).await;
     }
 
-    /// Select a deployment for a request using routing strategies
+    /// Select a deployment for a model using routing strategies.
+    /// This is the model-only probe used by both chat and embeddings.
+    pub async fn select_deployment_for_model(
+        &self,
+        model: &str,
+    ) -> Result<RoutingResult, RoutingError> {
+        let ctx = RoutingContext::default();
+        self.inner
+            .select_deployment(model, self.state.as_ref(), &ctx)
+            .await
+    }
+
+    /// Select a deployment for a chat request (delegates to model-only probe).
     pub async fn select_deployment(
         &self,
         request: &ChatRequest,
     ) -> Result<RoutingResult, RoutingError> {
-        let ctx = RoutingContext::default();
-        self.inner
-            .select_deployment(&request.model, self.state.as_ref(), &ctx)
-            .await
+        self.select_deployment_for_model(&request.model).await
     }
 
     /// Record a successful request for metrics
