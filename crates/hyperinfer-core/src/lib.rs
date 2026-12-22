@@ -7,6 +7,7 @@
 
 pub mod catalog;
 pub mod cost;
+pub mod embeddings;
 pub mod error;
 pub mod plugin;
 pub mod provider_presets;
@@ -20,10 +21,14 @@ pub mod traits;
 pub mod types;
 
 pub use catalog::{
-    default_cache_path, DiscoveredModel, ModelCatalog, ModelPricing, ModelSpec,
+    default_cache_path, DiscoveredModel, ModelCatalog, ModelModality, ModelPricing, ModelSpec,
     DEFAULT_CACHE_TTL_SECS, DEFAULT_CATALOG_URL,
 };
 pub use cost::{CostCalculator, TokenCostWeights, WeightedUsage};
+pub use embeddings::{
+    EmbeddingData, EmbeddingInput, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage,
+    EncodingFormat,
+};
 pub use error::{ConfigError, DbError, HyperInferError};
 pub use plugin::{GatewayPlugin, PluginAction, PluginContext, PluginPipeline};
 pub use provider_presets::{

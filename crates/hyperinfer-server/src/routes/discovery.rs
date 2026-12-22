@@ -57,6 +57,7 @@ pub fn parse_ollama_tags(raw: &str) -> Result<Vec<DiscoveredModel>, String> {
             display_name: None,
             context_window: None,
             pricing: None,
+            modality: Default::default(),
         });
     }
 
@@ -140,6 +141,7 @@ pub fn parse_openai_models(provider: &str, raw: &str) -> Result<Vec<DiscoveredMo
             display_name: None,
             context_window,
             pricing: None,
+            modality: Default::default(),
         });
     }
 

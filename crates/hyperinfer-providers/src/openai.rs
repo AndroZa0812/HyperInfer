@@ -272,6 +272,7 @@ impl LlmProvider for OpenAiProvider {
                     display_name,
                     context_window,
                     pricing,
+                    modality: Default::default(),
                 });
             }
         }

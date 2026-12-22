@@ -396,6 +396,7 @@ impl LlmProvider for AnthropicProvider {
                     display_name,
                     context_window: None,
                     pricing: None,
+                    modality: Default::default(),
                 });
             }
         }

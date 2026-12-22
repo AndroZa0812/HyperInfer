@@ -20,6 +20,17 @@ pub const DEFAULT_CATALOG_URL: &str = "https://models.dev/api.json";
 /// Default on-disk cache TTL (12 hours).
 pub const DEFAULT_CACHE_TTL_SECS: u64 = 12 * 60 * 60;
 
+/// The modality of a model (chat, embedding, image, audio).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelModality {
+    #[default]
+    Chat,
+    Embedding,
+    Image,
+    Audio,
+}
+
 /// Per-model pricing expressed in USD per 1 million tokens.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ModelPricing {
@@ -71,6 +82,8 @@ pub struct ModelSpec {
     pub tool_call: bool,
     #[serde(default)]
     pub source: String,
+    #[serde(default)]
+    pub modality: ModelModality,
 }
 
 /// Model returned by a live provider's `list_models()` API endpoint.
@@ -84,6 +97,8 @@ pub struct DiscoveredModel {
     pub context_window: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<ModelPricing>,
+    #[serde(default)]
+    pub modality: ModelModality,
 }
 
 /// In-memory catalog of models indexed by `(provider, id)` and `id`.
@@ -172,12 +187,16 @@ impl ModelCatalog {
             let norm_provider = normalize_provider(provider_key);
 
             for (model_key, model_val) in models_obj {
-                // Skip non-chat/embedding-only entries if explicitly typed as embedding/image/audio
-                if let Some(kind) = model_val.get("type").and_then(|t| t.as_str()) {
-                    if matches!(kind, "embedding" | "image" | "audio" | "tts" | "stt") {
-                        continue;
+                // Determine modality from type field; skip non-chat/embedding types
+                let modality = if let Some(kind) = model_val.get("type").and_then(|t| t.as_str()) {
+                    match kind {
+                        "embedding" => ModelModality::Embedding,
+                        "image" | "audio" | "tts" | "stt" => continue,
+                        _ => ModelModality::Chat,
                     }
-                }
+                } else {
+                    ModelModality::Chat
+                };
 
                 let id = model_val
                     .get("id")
@@ -231,6 +250,7 @@ impl ModelCatalog {
                     reasoning,
                     tool_call,
                     source: "models.dev".to_string(),
+                    modality,
                 });
             }
         }
@@ -310,6 +330,7 @@ impl ModelCatalog {
                 reasoning: false,
                 tool_call: true,
                 source: "openrouter".to_string(),
+                modality: ModelModality::Chat,
             });
         }
 
@@ -458,6 +479,21 @@ impl ModelCatalog {
         best.map(|(_, spec)| spec)
     }
 
+    /// List all models with a specific modality.
+    pub fn models_by_modality(&self, modality: ModelModality) -> Vec<&ModelSpec> {
+        self.by_provider_model
+            .values()
+            .filter(|m| m.modality == modality)
+            .collect()
+    }
+
+    /// Look up a chat model by optional provider and model ID.
+    /// Returns None if the model exists but is not a chat model.
+    pub fn get_chat(&self, provider: Option<&str>, model_id: &str) -> Option<&ModelSpec> {
+        self.get(provider, model_id)
+            .filter(|m| m.modality == ModelModality::Chat)
+    }
+
     /// List all models belonging to a specific provider (handles `gemini` / `google` normalization).
     pub fn list_by_provider(&self, provider: &str) -> Vec<&ModelSpec> {
         let norm = normalize_provider(provider);
@@ -567,12 +603,18 @@ mod tests {
     }"#;
 
     #[test]
-    fn test_parse_models_dev_and_skip_embeddings() {
+    fn test_parse_models_dev_includes_embeddings() {
         let cat = ModelCatalog::from_models_dev_json(SAMPLE_MODELS_DEV).unwrap();
-        assert_eq!(cat.len(), 2);
-        assert!(cat.get(Some("openai"), "text-embedding-ada-002").is_none());
+        assert_eq!(cat.len(), 3);
 
+        // Embedding model is now included with correct modality
+        let emb = cat.get(Some("openai"), "text-embedding-ada-002").unwrap();
+        assert_eq!(emb.modality, ModelModality::Embedding);
+        assert_eq!(emb.pricing.as_ref().unwrap().input_per_1m_usd, 0.1);
+
+        // Chat model still parses correctly
         let gpt = cat.get(Some("openai"), "gpt-6.2").unwrap();
+        assert_eq!(gpt.modality, ModelModality::Chat);
         assert_eq!(gpt.context_window, Some(1_000_000));
         assert_eq!(gpt.pricing.as_ref().unwrap().input_per_1m_usd, 8.0);
         assert_eq!(
@@ -583,7 +625,75 @@ mod tests {
         // Google normalizes to gemini
         let gem = cat.get(Some("gemini"), "gemini-3.5-flash-lite").unwrap();
         assert_eq!(gem.provider, "gemini");
+        assert_eq!(gem.modality, ModelModality::Chat);
         assert_eq!(gem.context_window, Some(1_048_576));
+    }
+
+    #[test]
+    fn test_get_chat_filters_embeddings() {
+        let cat = ModelCatalog::from_models_dev_json(SAMPLE_MODELS_DEV).unwrap();
+
+        // get_chat returns None for embedding model
+        assert!(cat
+            .get_chat(Some("openai"), "text-embedding-ada-002")
+            .is_none());
+
+        // get_chat returns Some for chat model
+        assert!(cat.get_chat(Some("openai"), "gpt-6.2").is_some());
+
+        // get() still returns the embedding model
+        assert!(cat.get(Some("openai"), "text-embedding-ada-002").is_some());
+    }
+
+    #[test]
+    fn test_models_by_modality() {
+        let cat = ModelCatalog::from_models_dev_json(SAMPLE_MODELS_DEV).unwrap();
+
+        let chat_models = cat.models_by_modality(ModelModality::Chat);
+        assert_eq!(chat_models.len(), 2);
+
+        let emb_models = cat.models_by_modality(ModelModality::Embedding);
+        assert_eq!(emb_models.len(), 1);
+        assert_eq!(emb_models[0].id, "text-embedding-ada-002");
+    }
+
+    #[test]
+    fn test_cached_json_without_modality_defaults_to_chat() {
+        // Old cached JSON without modality field should deserialize as Chat
+        let old_json = r#"{
+            "by_provider_model": {
+                "openai:gpt-4": {
+                    "id": "gpt-4",
+                    "provider": "openai",
+                    "name": "GPT-4",
+                    "context_window": 8192,
+                    "max_output_tokens": 4096,
+                    "pricing": null,
+                    "reasoning": false,
+                    "tool_call": true,
+                    "source": "models.dev"
+                }
+            },
+            "by_model": {
+                "gpt-4": {
+                    "id": "gpt-4",
+                    "provider": "openai",
+                    "name": "GPT-4",
+                    "context_window": 8192,
+                    "max_output_tokens": 4096,
+                    "pricing": null,
+                    "reasoning": false,
+                    "tool_call": true,
+                    "source": "models.dev"
+                }
+            },
+            "source": "models.dev",
+            "updated_at_secs": 1700000000
+        }"#;
+
+        let cat: ModelCatalog = serde_json::from_str(old_json).unwrap();
+        let spec = cat.get(Some("openai"), "gpt-4").unwrap();
+        assert_eq!(spec.modality, ModelModality::Chat);
     }
 
     #[test]

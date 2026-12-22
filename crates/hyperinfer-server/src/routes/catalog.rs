@@ -785,6 +785,7 @@ pub async fn discover_provider_models(
             reasoning: false,
             tool_call: false,
             source: source.clone(),
+            modality: Default::default(),
         };
 
         // Upsert into catalog

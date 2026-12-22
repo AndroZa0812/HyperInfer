@@ -536,6 +536,7 @@ impl LlmProvider for GeminiProvider {
                     display_name,
                     context_window,
                     pricing: None,
+                    modality: Default::default(),
                 });
             }
         }
