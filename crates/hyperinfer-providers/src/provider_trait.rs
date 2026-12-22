@@ -1,6 +1,9 @@
 use async_trait::async_trait;
 use futures::Stream;
-use hyperinfer_core::{ChatChunk, ChatRequest, ChatResponse, DiscoveredModel};
+use hyperinfer_core::{
+    ChatChunk, ChatRequest, ChatResponse, DiscoveredModel, EmbeddingRequest, EmbeddingResponse,
+    HyperInferError,
+};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -55,6 +58,21 @@ pub trait LlmProvider: dyn_clone::DynClone + Send + Sync {
         _api_key: &str,
     ) -> Result<Vec<DiscoveredModel>, hyperinfer_core::HyperInferError> {
         Ok(Vec::new())
+    }
+
+    /// Generate embeddings for the given input(s).
+    ///
+    /// Default implementation returns `Unsupported` — providers that support
+    /// embeddings must override this method.
+    async fn embed(
+        &self,
+        _request: &EmbeddingRequest,
+        _api_key: &str,
+    ) -> Result<EmbeddingResponse, HyperInferError> {
+        Err(HyperInferError::Unsupported(format!(
+            "embeddings not supported by provider '{}'",
+            self.name()
+        )))
     }
 }
 

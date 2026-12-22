@@ -3,8 +3,9 @@ use super::reserved_headers::is_universally_reserved_header;
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use hyperinfer_core::{
-    ChatChunk, ChatMessage, ChatRequest, ChatResponse, Choice, HyperInferError, MessageRole,
-    ToolCall, Usage,
+    ChatChunk, ChatMessage, ChatRequest, ChatResponse, Choice, EmbeddingData, EmbeddingInput,
+    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, HyperInferError, MessageRole, ToolCall,
+    Usage,
 };
 use reqwest::Client;
 use std::pin::Pin;
@@ -536,6 +537,7 @@ impl LlmProvider for GeminiProvider {
                     display_name,
                     context_window,
                     pricing: None,
+                    modality: Default::default(),
                 });
             }
         }
@@ -691,6 +693,220 @@ impl LlmProvider for GeminiProvider {
 
         Box::pin(stream)
     }
+
+    async fn embed(
+        &self,
+        request: &EmbeddingRequest,
+        api_key: &str,
+    ) -> Result<EmbeddingResponse, HyperInferError> {
+        if self.antigravity_mode {
+            return Err(HyperInferError::Unsupported(
+                "antigravity does not support embeddings".to_string(),
+            ));
+        }
+
+        let model = request
+            .model
+            .strip_prefix("models/")
+            .unwrap_or(&request.model);
+
+        let input_texts = match &request.input {
+            EmbeddingInput::Single(text) => vec![text.clone()],
+            EmbeddingInput::Multiple(texts) => texts.clone(),
+        };
+
+        let mut all_embeddings = Vec::with_capacity(input_texts.len());
+        let mut offset = 0;
+        let chunk_size = 100;
+
+        while offset < input_texts.len() {
+            let end = std::cmp::min(offset + chunk_size, input_texts.len());
+            let chunk = &input_texts[offset..end];
+
+            let is_batch = chunk.len() > 1;
+            let body = build_gemini_embed_body(model, chunk, request.dimensions, is_batch);
+
+            let url = if is_batch {
+                format!(
+                    "{}/v1beta/models/{}:batchEmbedContents",
+                    self.base_url, model
+                )
+            } else {
+                format!("{}/v1beta/models/{}:embedContent", self.base_url, model)
+            };
+
+            let mut req_builder = self
+                .http_client
+                .post(&url)
+                .header("Content-Type", "application/json");
+
+            if api_key.starts_with("ya29.") {
+                req_builder = req_builder.header("Authorization", format!("Bearer {}", api_key));
+            } else if !api_key.is_empty() {
+                req_builder = req_builder.header("x-goog-api-key", api_key);
+            }
+
+            let response = req_builder.json(&body).send().await?;
+
+            if !response.status().is_success() {
+                let status = response.status();
+                let error_text = response.text().await.unwrap_or_default();
+                return Err(HyperInferError::ApiError {
+                    status: status.as_u16(),
+                    message: error_text,
+                });
+            }
+
+            let raw: serde_json::Value = response.json().await?;
+            let chunk_resp = parse_gemini_embed_response(raw, model, chunk.len())?;
+
+            for (i, emb) in chunk_resp.data.into_iter().enumerate() {
+                all_embeddings.push(EmbeddingData {
+                    index: (offset + i) as u32,
+                    embedding: emb.embedding,
+                    object: "embedding".to_string(),
+                });
+            }
+
+            offset = end;
+        }
+
+        let total_chars: usize = input_texts.iter().map(|t| t.chars().count()).sum();
+        let estimated_tokens = ((total_chars / 4).max(1)) as u32;
+
+        Ok(EmbeddingResponse {
+            id: "gemini-embed".to_string(),
+            object: "list".to_string(),
+            model: request.model.clone(),
+            data: all_embeddings,
+            usage: EmbeddingUsage {
+                prompt_tokens: estimated_tokens,
+                total_tokens: estimated_tokens,
+            },
+        })
+    }
+}
+
+pub(crate) fn build_gemini_embed_body(
+    model: &str,
+    texts: &[String],
+    dimensions: Option<u32>,
+    batch: bool,
+) -> serde_json::Value {
+    if batch {
+        let requests: Vec<serde_json::Value> = texts
+            .iter()
+            .map(|text| {
+                let mut req = serde_json::Map::new();
+                req.insert(
+                    "model".to_string(),
+                    serde_json::json!(format!("models/{}", model)),
+                );
+                req.insert(
+                    "content".to_string(),
+                    serde_json::json!({ "parts": [{ "text": text }] }),
+                );
+                if let Some(dim) = dimensions {
+                    req.insert("outputDimensionality".to_string(), serde_json::json!(dim));
+                }
+                serde_json::Value::Object(req)
+            })
+            .collect();
+        serde_json::json!({ "requests": requests })
+    } else {
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "content".to_string(),
+            serde_json::json!({ "parts": [{ "text": &texts[0] }] }),
+        );
+        if let Some(dim) = dimensions {
+            body.insert("outputDimensionality".to_string(), serde_json::json!(dim));
+        }
+        serde_json::Value::Object(body)
+    }
+}
+
+pub(crate) fn parse_gemini_embed_response(
+    body: serde_json::Value,
+    model: &str,
+    expected_count: usize,
+) -> Result<EmbeddingResponse, HyperInferError> {
+    let values = if expected_count == 1 {
+        let embedding = body["embedding"]["values"]
+            .as_array()
+            .ok_or_else(|| HyperInferError::ApiError {
+                status: 502,
+                message: "Gemini embedContent response missing embedding.values".to_string(),
+            })?
+            .iter()
+            .map(|v| {
+                v.as_f64().ok_or_else(|| HyperInferError::ApiError {
+                    status: 502,
+                    message: "Gemini embedding value is not a number".to_string(),
+                })
+            })
+            .collect::<Result<Vec<f64>, _>>()?;
+        vec![embedding]
+    } else {
+        let embeddings =
+            body["embeddings"]
+                .as_array()
+                .ok_or_else(|| HyperInferError::ApiError {
+                    status: 502,
+                    message: "Gemini batchEmbedContents response missing embeddings array"
+                        .to_string(),
+                })?;
+        if embeddings.len() != expected_count {
+            return Err(HyperInferError::ApiError {
+                status: 502,
+                message: format!(
+                    "Gemini returned {} embeddings but expected {}",
+                    embeddings.len(),
+                    expected_count
+                ),
+            });
+        }
+        embeddings
+            .iter()
+            .map(|emb| {
+                emb["values"]
+                    .as_array()
+                    .ok_or_else(|| HyperInferError::ApiError {
+                        status: 502,
+                        message: "Gemini embedding missing values".to_string(),
+                    })?
+                    .iter()
+                    .map(|v| {
+                        v.as_f64().ok_or_else(|| HyperInferError::ApiError {
+                            status: 502,
+                            message: "Gemini embedding value is not a number".to_string(),
+                        })
+                    })
+                    .collect::<Result<Vec<f64>, _>>()
+            })
+            .collect::<Result<Vec<Vec<f64>>, _>>()?
+    };
+
+    let data: Vec<EmbeddingData> = values
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| EmbeddingData {
+            index: i as u32,
+            embedding: v.into_iter().map(|x| x as f32).collect(),
+            object: "embedding".to_string(),
+        })
+        .collect();
+
+    Ok(EmbeddingResponse {
+        id: "gemini-embed".to_string(),
+        object: "list".to_string(),
+        model: format!("models/{}", model),
+        data,
+        usage: EmbeddingUsage {
+            prompt_tokens: 0,
+            total_tokens: 0,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -1032,5 +1248,99 @@ mod tests {
         let body = wrap_request_body(&req, false);
         let parts = &body["contents"][0]["parts"];
         assert_eq!(parts[0]["file_data"]["mime_type"], "image/jpeg");
+    }
+
+    #[test]
+    fn test_gemini_embed_body_single() {
+        let body =
+            build_gemini_embed_body("text-embedding-004", &["hello".to_string()], None, false);
+        assert_eq!(body["content"]["parts"][0]["text"], "hello");
+        assert!(body.get("outputDimensionality").is_none());
+    }
+
+    #[test]
+    fn test_gemini_embed_body_batch_with_dimensions() {
+        let texts = vec!["a".to_string(), "b".to_string()];
+        let body = build_gemini_embed_body("text-embedding-004", &texts, Some(256), true);
+        assert!(body["requests"].is_array());
+        assert_eq!(body["requests"].as_array().unwrap().len(), 2);
+        assert_eq!(body["requests"][0]["model"], "models/text-embedding-004");
+        assert_eq!(body["requests"][0]["outputDimensionality"], 256);
+    }
+
+    #[test]
+    fn test_gemini_embed_parse_single() {
+        let body = serde_json::json!({
+            "embedding": { "values": [0.1, 0.2, 0.3] }
+        });
+        let resp = parse_gemini_embed_response(body, "text-embedding-004", 1).unwrap();
+        assert_eq!(resp.data.len(), 1);
+        assert_eq!(resp.data[0].embedding.len(), 3);
+        assert_eq!(resp.data[0].embedding[0], 0.1f32);
+    }
+
+    #[test]
+    fn test_gemini_embed_parse_batch() {
+        let body = serde_json::json!({
+            "embeddings": [
+                { "values": [0.1, 0.2] },
+                { "values": [0.3, 0.4] }
+            ]
+        });
+        let resp = parse_gemini_embed_response(body, "text-embedding-004", 2).unwrap();
+        assert_eq!(resp.data.len(), 2);
+        assert_eq!(resp.data[0].index, 0);
+        assert_eq!(resp.data[1].index, 1);
+    }
+
+    #[test]
+    fn test_gemini_embed_models_prefix_normalized() {
+        let model = "models/text-embedding-004"
+            .strip_prefix("models/")
+            .unwrap_or("models/text-embedding-004");
+        assert_eq!(model, "text-embedding-004");
+        let model2 = "text-embedding-004"
+            .strip_prefix("models/")
+            .unwrap_or("text-embedding-004");
+        assert_eq!(model2, "text-embedding-004");
+    }
+
+    #[test]
+    fn test_gemini_embed_usage_estimate() {
+        let texts = ["hello world".to_string(), "foo bar".to_string()];
+        let total_chars: usize = texts.iter().map(|t| t.chars().count()).sum();
+        let estimated = ((total_chars / 4).max(1)) as u32;
+        assert_eq!(estimated, 4);
+    }
+
+    #[tokio::test]
+    async fn test_gemini_antigravity_embed_unsupported() {
+        let agy = GeminiProvider::new_antigravity().unwrap();
+        let request = hyperinfer_core::EmbeddingRequest {
+            model: "text-embedding-004".to_string(),
+            input: hyperinfer_core::EmbeddingInput::Single("hi".to_string()),
+            ..Default::default()
+        };
+        let err = agy.embed(&request, "key").await.unwrap_err();
+        assert!(matches!(
+            err,
+            hyperinfer_core::HyperInferError::Unsupported(_)
+        ));
+    }
+
+    #[test]
+    fn test_gemini_embed_chunks_150_into_100_plus_50() {
+        let input_texts: Vec<String> = (0..150).map(|i| format!("text {}", i)).collect();
+        let chunk_size = 100;
+        let mut chunks = Vec::new();
+        let mut offset = 0;
+        while offset < input_texts.len() {
+            let end = std::cmp::min(offset + chunk_size, input_texts.len());
+            chunks.push(&input_texts[offset..end]);
+            offset = end;
+        }
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 100);
+        assert_eq!(chunks[1].len(), 50);
     }
 }

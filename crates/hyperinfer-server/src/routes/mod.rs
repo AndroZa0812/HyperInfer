@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod deployments;
 pub mod discovery;
 pub mod discovery_impl;
+pub mod embeddings;
 pub mod gateway_models;
 pub mod gateway_settings;
 pub mod keys;
@@ -125,6 +126,7 @@ pub async fn auth_config_handler<D: Database + 'static, C: ConfigStore>() -> imp
         provider_instances::create_provider_instance,
         provider_instances::update_provider_instance,
         provider_instances::delete_provider_instance,
+        embeddings::embeddings_handler,
     ),
     components(schemas(
         teams::CreateTeamRequest,
@@ -140,6 +142,12 @@ pub async fn auth_config_handler<D: Database + 'static, C: ConfigStore>() -> imp
         provider_instances::UpdateProviderInstanceRequestBody,
         provider_instances::ProviderInstanceView,
         provider_instances::PublicProviderInstanceView,
+        hyperinfer_core::EmbeddingInput,
+        hyperinfer_core::EmbeddingRequest,
+        hyperinfer_core::EmbeddingData,
+        hyperinfer_core::EmbeddingUsage,
+        hyperinfer_core::EmbeddingResponse,
+        hyperinfer_core::EncodingFormat,
     )),
     tags(
         (name = "teams", description = "Team management"),
@@ -150,6 +158,7 @@ pub async fn auth_config_handler<D: Database + 'static, C: ConfigStore>() -> imp
         (name = "quotas", description = "Quota management"),
         (name = "auth", description = "Authentication"),
         (name = "providers", description = "Provider instance management"),
+        (name = "embeddings", description = "OpenAI-compatible embeddings"),
     ),
     info(
         title = "HyperInfer Control Plane API",
@@ -351,6 +360,7 @@ where
             "/v1/chat/completions",
             post(routing::chat_completions_handler),
         )
+        .route("/v1/embeddings", post(embeddings::embeddings_handler))
         .route("/v1/messages", post(multi_sdk::anthropic_messages_handler))
         .route("/v1/responses", post(multi_sdk::openai_responses_handler))
         .route(

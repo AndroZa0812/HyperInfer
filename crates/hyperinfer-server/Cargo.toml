@@ -20,7 +20,7 @@ name = "hyperinfer-server"
 path = "src/main.rs"
 
 [dependencies]
-hyperinfer-core = { path = "../hyperinfer-core", version = "0.3.2" }
+hyperinfer-core = { path = "../hyperinfer-core", version = "0.3.2", features = ["openapi"] }
 hyperinfer-client = { path = "../hyperinfer-client", version = "0.3.2" }
 hyperinfer-providers = { path = "../hyperinfer-providers", version = "0.3.2", features = ["anthropic", "gemini"] }
 hyperinfer-router = { path = "../hyperinfer-router", version = "0.3.2" }
@@ -63,6 +63,7 @@ serde_json = "1.0.149"
 reqwest = { version = "0.12", features = ["json"] }
 regex = "1"
 url = "2"
+base64 = "0.22"
 utoipa = { version = "6", features = ["axum_extras"] }
 utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
 

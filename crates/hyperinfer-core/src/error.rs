@@ -30,6 +30,9 @@ pub enum HyperInferError {
 
     #[error("Streaming not supported by provider: {0}")]
     UnsupportedStreaming(String),
+
+    #[error("Unsupported by provider: {0}")]
+    Unsupported(String),
 }
 
 #[derive(Debug, Error)]

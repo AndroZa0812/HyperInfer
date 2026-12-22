@@ -27,8 +27,8 @@ pub use telemetry::Telemetry;
 
 use futures::{Stream, StreamExt};
 use hyperinfer_core::{
-    rate_limiting::RateLimiter, ChatChunk, ChatRequest, ChatResponse, Config, HyperInferError,
-    PluginAction, PluginContext, PluginPipeline, Provider,
+    rate_limiting::RateLimiter, ChatChunk, ChatRequest, ChatResponse, Config, EmbeddingRequest,
+    EmbeddingResponse, HyperInferError, PluginAction, PluginContext, PluginPipeline, Provider,
 };
 use hyperinfer_providers::{
     anthropic::AnthropicProvider, gemini::GeminiProvider, openai::OpenAiProvider, LlmProvider,
@@ -844,11 +844,175 @@ impl HyperInferClient {
 
         Ok(Box::pin(stream))
     }
+
+    /// Embed input text(s) using the configured provider.
+    ///
+    /// Mirrors the `chat` flow (rate limiting, deployment routing, telemetry)
+    /// but without exact-match caching or streaming.
+    pub async fn embed(
+        &self,
+        key: &str,
+        request: EmbeddingRequest,
+    ) -> Result<EmbeddingResponse, HyperInferError> {
+        request.validate()?;
+
+        // Estimate tokens for rate limiting (sum of text lengths / 4, min 1)
+        let estimated_tokens = request.input.estimated_tokens();
+
+        // Rate limit check with quota
+        let key_quota = {
+            let config = self.config.read().await;
+            config.quotas.get(key).cloned()
+        };
+        let allowed = self
+            .rate_limiter
+            .is_allowed_with_quota(key, estimated_tokens, key_quota.as_ref())
+            .await;
+        if let Err(e) = allowed {
+            return Err(HyperInferError::RateLimit(e.to_string()));
+        }
+        if !allowed.unwrap() {
+            return Err(HyperInferError::RateLimit(
+                "Rate limit exceeded".to_string(),
+            ));
+        }
+
+        // Create OTel span
+        let span = tracing::info_span!(
+            "gen_ai.embeddings",
+            gen_ai.operation.name = "embeddings",
+            gen_ai.request.model = %request.model,
+        );
+
+        async move {
+            let start = std::time::Instant::now();
+
+            // Try deployment-based routing first
+            let deployment_result = self
+                .router_engine
+                .select_deployment_for_model(&request.model)
+                .await;
+
+            let (model, provider_name, llm_provider, api_key, deployment_id) =
+                if let Ok(routing_result) = deployment_result {
+                    let deployment = &routing_result.deployment;
+                    let default_url = default_base_url_for_provider(&deployment.provider);
+                    let base_url = deployment.base_url.as_deref().unwrap_or(&default_url);
+                    let api_key = deployment.api_key_ref.clone();
+
+                    let llm_provider = match resolve_provider(
+                        &self.provider_registry,
+                        &deployment.provider,
+                        base_url,
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.router_engine.record_failure(&deployment.id).await;
+                            return Err(e);
+                        }
+                    };
+
+                    (
+                        deployment.model.clone(),
+                        deployment.provider.to_string(),
+                        llm_provider,
+                        api_key,
+                        Some(deployment.id.clone()),
+                    )
+                } else {
+                    // Fallback to existing Router-based flow
+                    let config = self.config.read().await;
+                    let resolved = self.router.resolve(&request.model, &config);
+
+                    let (model, provider) = resolved.ok_or_else(|| {
+                        HyperInferError::Config(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!(
+                                "Unknown model: '{}'. No routing rule or alias found.",
+                                request.model
+                            ),
+                        ))
+                    })?;
+
+                    let provider_name = provider.to_string();
+                    let api_key =
+                        config
+                            .api_keys
+                            .get(&provider_name)
+                            .cloned()
+                            .ok_or_else(|| {
+                                HyperInferError::Config(std::io::Error::new(
+                                    std::io::ErrorKind::NotFound,
+                                    format!("API key not found for provider: {:?}", provider),
+                                ))
+                            })?;
+
+                    let llm_provider = {
+                        let registry = self.provider_registry.clone();
+                        registry.get(&provider_name).ok_or_else(|| {
+                            HyperInferError::Config(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                format!("Provider '{}' not found in registry", provider_name),
+                            ))
+                        })?
+                    };
+
+                    (model, provider_name, llm_provider, api_key, None)
+                };
+
+            // Enrich span with resolved provider and model
+            crate::telemetry_otlp::set_gen_ai_attributes(
+                &tracing::Span::current(),
+                &provider_name,
+                &model,
+                "embeddings",
+            );
+
+            // Execute embed call
+            let mut resolved_request = request.clone();
+            resolved_request.model = model.clone();
+
+            let response = match llm_provider.embed(&resolved_request, &api_key).await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    if let Some(id) = &deployment_id {
+                        self.router_engine.record_failure(id).await;
+                    }
+                    let mut plugin_ctx = PluginContext {
+                        model: request.model.clone(),
+                        ..Default::default()
+                    };
+                    self.plugins
+                        .run_on_error(&mut plugin_ctx, &e.to_string())
+                        .await;
+                    return Err(e);
+                }
+            };
+
+            // Record success
+            if let Some(id) = &deployment_id {
+                let latency = start.elapsed().as_secs_f64() * 1000.0;
+                let prompt_tokens = response.usage.prompt_tokens as u64;
+                self.router_engine
+                    .record_success(id, latency, prompt_tokens)
+                    .await;
+            }
+
+            Ok(response)
+        }
+        .instrument(span)
+        .await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyperinfer_core::Deployment;
+    use hyperinfer_core::EmbeddingData;
+    use hyperinfer_core::EmbeddingInput;
+    use hyperinfer_core::EmbeddingUsage;
+    use hyperinfer_core::Provider;
 
     #[test]
     fn test_default_base_url_for_provider() {
@@ -1131,5 +1295,287 @@ mod tests {
         };
         let response = client3.chat("test-key", request).await.unwrap();
         assert_eq!(response.choices[0].message.content, "mock response");
+    }
+
+    // Embedding tests
+
+    #[derive(Clone)]
+    struct MockEmbedProvider {
+        name: String,
+        response: EmbeddingResponse,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for MockEmbedProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        async fn chat(
+            &self,
+            _req: &ChatRequest,
+            _api_key: &str,
+        ) -> Result<ChatResponse, HyperInferError> {
+            Err(HyperInferError::Unsupported(
+                "chat not supported on mock embed provider".to_string(),
+            ))
+        }
+        fn stream(
+            &self,
+            _req: &ChatRequest,
+            _api_key: &str,
+        ) -> Pin<Box<dyn Stream<Item = Result<ChatChunk, HyperInferError>> + Send>> {
+            Box::pin(futures::stream::empty())
+        }
+        async fn embed(
+            &self,
+            _req: &EmbeddingRequest,
+            _api_key: &str,
+        ) -> Result<EmbeddingResponse, HyperInferError> {
+            Ok(self.response.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_embed_uses_deployment_provider() {
+        let client = HyperInferClient::new_local(Config {
+            api_keys: std::collections::HashMap::new(),
+            routing_rules: Vec::new(),
+            quotas: std::collections::HashMap::new(),
+            model_aliases: std::collections::HashMap::new(),
+            default_provider: None,
+        })
+        .await
+        .unwrap();
+
+        let canned = EmbeddingResponse {
+            id: "emb-test-1".to_string(),
+            object: "list".to_string(),
+            data: vec![EmbeddingData {
+                object: "embedding".to_string(),
+                index: 0,
+                embedding: vec![0.1, 0.2, 0.3],
+            }],
+            model: "text-embedding-3-small".to_string(),
+            usage: EmbeddingUsage {
+                prompt_tokens: 10,
+                total_tokens: 10,
+            },
+        };
+
+        client
+            .register_provider(MockEmbedProvider {
+                name: "mock".to_string(),
+                response: canned.clone(),
+            })
+            .await;
+
+        client
+            .load_deployments(vec![Deployment {
+                id: "dep-embed-1".to_string(),
+                name: "embed-test".to_string(),
+                model: "text-embedding-3-small".to_string(),
+                provider: "mock".to_string(),
+                base_url: "".to_string(),
+                api_key_ref: "test-key".to_string(),
+                is_active: true,
+                weight: 1,
+                priority: 0,
+                max_tpm: None,
+                max_rpm: None,
+                cost_per_1k_input_tokens: None,
+                cost_per_1k_output_tokens: None,
+                metadata: serde_json::Value::Null,
+                sort_order: 0,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            }])
+            .await;
+
+        let request = EmbeddingRequest {
+            model: "text-embedding-3-small".to_string(),
+            input: EmbeddingInput::Single("hello world".to_string()),
+            dimensions: None,
+            encoding_format: None,
+            user: None,
+        };
+
+        let response = client.embed("test-key", request).await.unwrap();
+        assert_eq!(response.data.len(), 1);
+        assert_eq!(response.data[0].embedding, vec![0.1, 0.2, 0.3]);
+        assert_eq!(response.usage.prompt_tokens, 10);
+    }
+
+    #[tokio::test]
+    async fn test_embed_unknown_model_errors() {
+        let client = HyperInferClient::new_local(Config {
+            api_keys: std::collections::HashMap::new(),
+            routing_rules: Vec::new(),
+            quotas: std::collections::HashMap::new(),
+            model_aliases: std::collections::HashMap::new(),
+            default_provider: None,
+        })
+        .await
+        .unwrap();
+
+        let request = EmbeddingRequest {
+            model: "nonexistent-model".to_string(),
+            input: EmbeddingInput::Single("hello".to_string()),
+            dimensions: None,
+            encoding_format: None,
+            user: None,
+        };
+
+        let result = client.embed("test-key", request).await;
+        assert!(result.is_err());
+    }
+
+    #[derive(Clone)]
+    struct FailingEmbedProvider {
+        name: String,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for FailingEmbedProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        async fn chat(
+            &self,
+            _req: &ChatRequest,
+            _api_key: &str,
+        ) -> Result<ChatResponse, HyperInferError> {
+            Err(HyperInferError::Unsupported(
+                "chat not supported".to_string(),
+            ))
+        }
+        fn stream(
+            &self,
+            _req: &ChatRequest,
+            _api_key: &str,
+        ) -> Pin<Box<dyn Stream<Item = Result<ChatChunk, HyperInferError>> + Send>> {
+            Box::pin(futures::stream::empty())
+        }
+        async fn embed(
+            &self,
+            _req: &EmbeddingRequest,
+            _api_key: &str,
+        ) -> Result<EmbeddingResponse, HyperInferError> {
+            Err(HyperInferError::ApiError {
+                status: 500,
+                message: "Internal server error".to_string(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_embed_provider_error_propagates() {
+        let client = HyperInferClient::new_local(Config {
+            api_keys: std::collections::HashMap::new(),
+            routing_rules: Vec::new(),
+            quotas: std::collections::HashMap::new(),
+            model_aliases: std::collections::HashMap::new(),
+            default_provider: None,
+        })
+        .await
+        .unwrap();
+
+        client
+            .register_provider(FailingEmbedProvider {
+                name: "failing".to_string(),
+            })
+            .await;
+
+        client
+            .load_deployments(vec![Deployment {
+                id: "dep-embed-err".to_string(),
+                name: "embed-err-test".to_string(),
+                model: "text-embedding-3-small".to_string(),
+                provider: "failing".to_string(),
+                base_url: "".to_string(),
+                api_key_ref: "test-key".to_string(),
+                is_active: true,
+                weight: 1,
+                priority: 0,
+                max_tpm: None,
+                max_rpm: None,
+                cost_per_1k_input_tokens: None,
+                cost_per_1k_output_tokens: None,
+                metadata: serde_json::Value::Null,
+                sort_order: 0,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            }])
+            .await;
+
+        let request = EmbeddingRequest {
+            model: "text-embedding-3-small".to_string(),
+            input: EmbeddingInput::Single("hello".to_string()),
+            dimensions: None,
+            encoding_format: None,
+            user: None,
+        };
+
+        let result = client.embed("test-key", request).await;
+        assert!(result.is_err());
+        match result {
+            Err(HyperInferError::ApiError { status, .. }) => {
+                assert_eq!(status, 500);
+            }
+            Err(e) => panic!("Expected ApiError, got: {:?}", e),
+            Ok(_) => panic!("Expected error, got Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_select_deployment_for_model_matches_chat_wrapper() {
+        let client = HyperInferClient::new_local(Config {
+            api_keys: std::collections::HashMap::new(),
+            routing_rules: Vec::new(),
+            quotas: std::collections::HashMap::new(),
+            model_aliases: std::collections::HashMap::new(),
+            default_provider: None,
+        })
+        .await
+        .unwrap();
+
+        client
+            .load_deployments(vec![Deployment {
+                id: "dep-compare".to_string(),
+                name: "compare-test".to_string(),
+                model: "gpt-4".to_string(),
+                provider: "openai".to_string(),
+                base_url: "".to_string(),
+                api_key_ref: "test-key".to_string(),
+                is_active: true,
+                weight: 1,
+                priority: 0,
+                max_tpm: None,
+                max_rpm: None,
+                cost_per_1k_input_tokens: None,
+                cost_per_1k_output_tokens: None,
+                metadata: serde_json::Value::Null,
+                sort_order: 0,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            }])
+            .await;
+
+        // Test the new model-only probe
+        let result_model = client
+            .router_engine
+            .select_deployment_for_model("gpt-4")
+            .await;
+        assert!(result_model.is_ok());
+        assert_eq!(result_model.unwrap().deployment.id, "dep-compare");
+
+        // Test the chat wrapper still works
+        let chat_request = ChatRequest {
+            model: "gpt-4".to_string(),
+            messages: vec![hyperinfer_core::ChatMessage::user("Hello")],
+            ..Default::default()
+        };
+        let result_chat = client.router_engine.select_deployment(&chat_request).await;
+        assert!(result_chat.is_ok());
+        assert_eq!(result_chat.unwrap().deployment.id, "dep-compare");
     }
 }

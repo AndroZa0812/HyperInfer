@@ -180,6 +180,7 @@ pub async fn discover_endpoint_models_with_headers(
                     display_name: None,
                     context_window,
                     pricing: None,
+                    modality: Default::default(),
                 });
             }
         }
@@ -273,6 +274,7 @@ async fn discover_ollama_models(
                     display_name: None,
                     context_window: None,
                     pricing: None,
+                    modality: Default::default(),
                 });
             }
         }
@@ -668,6 +670,7 @@ mod tests {
             display_name: None,
             context_window: None,
             pricing: None,
+            modality: Default::default(),
         }
     }
 

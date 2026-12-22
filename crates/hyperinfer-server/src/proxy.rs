@@ -1,5 +1,8 @@
 use futures::Stream;
-use hyperinfer_core::{ChatChunk, ChatRequest, ChatResponse, Database, HyperInferError, Provider};
+use hyperinfer_core::{
+    ChatChunk, ChatRequest, ChatResponse, ConfigStore, Database, EmbeddingRequest,
+    EmbeddingResponse, HyperInferError, Provider,
+};
 use hyperinfer_providers::{
     anthropic::AnthropicProvider, gemini::GeminiProvider, openai::OpenAiProvider, LlmProvider,
     ProviderRegistry,
@@ -820,6 +823,7 @@ fn map_provider_error(err: HyperInferError) -> u16 {
         HyperInferError::ApiError { status, .. } => status,
         HyperInferError::RateLimit(_) => 429,
         HyperInferError::UnsupportedStreaming(_) => 400,
+        HyperInferError::Unsupported(_) => 400,
         _ => 502,
     }
 }
@@ -855,6 +859,158 @@ pub async fn forward_chat_stream(
     validate_base_url(base_url, allow_localhost)?;
     let llm_provider = resolve_provider(registry, provider, base_url, extra_headers)?;
     Ok(llm_provider.stream(request, api_key))
+}
+
+/// Forward an embedding request through `hyperinfer-providers`.
+pub async fn forward_embed(
+    registry: &ProviderRegistry,
+    request: &EmbeddingRequest,
+    base_url: &str,
+    api_key: &str,
+    provider: &Provider,
+    allow_localhost: bool,
+    extra_headers: &[(String, String)],
+) -> Result<EmbeddingResponse, u16> {
+    validate_base_url(base_url, allow_localhost)?;
+    let llm_provider = resolve_provider(registry, provider, base_url, extra_headers)?;
+    llm_provider
+        .embed(request, api_key)
+        .await
+        .map_err(map_provider_error)
+}
+
+/// Proxy error response type.
+#[derive(serde::Serialize)]
+pub struct ProxyError {
+    pub error: String,
+    pub code: u16,
+}
+
+impl axum::response::IntoResponse for ProxyError {
+    fn into_response(self) -> axum::response::Response {
+        let status = axum::http::StatusCode::from_u16(self.code)
+            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        (status, axum::Json(self)).into_response()
+    }
+}
+
+/// Authenticate an API key from request headers.
+pub async fn authenticate_api_key<D: Database>(
+    db: &D,
+    headers: &axum::http::HeaderMap,
+) -> Result<ProxyAuth, ProxyError> {
+    let auth_header = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let api_key = auth_header.strip_prefix("Bearer ").unwrap_or("");
+
+    match validate_api_key(db, api_key).await {
+        Ok(auth) => Ok(auth),
+        Err(status) => Err(ProxyError {
+            error: "Invalid or missing API key".to_string(),
+            code: status,
+        }),
+    }
+}
+
+/// Check team and per-key rate limits and quotas.
+/// Returns the team's TPM limit (if any) for post-response accounting.
+pub async fn check_quotas<D: Database + Clone + Send + Sync + 'static, C: ConfigStore>(
+    state: &crate::state::AppState<D, C>,
+    auth: &ProxyAuth,
+    estimated_tokens: u64,
+) -> Result<Option<u64>, ProxyError> {
+    let mut team_tpm_limit: Option<u64> = None;
+
+    if let Ok(Some(quota)) = state.db.get_quota(&auth.team_id).await {
+        if let Some(ref limiter) = state.rate_limiter {
+            if quota.rpm_limit > 0 {
+                match limiter
+                    .check_rpm(&auth.team_id, quota.rpm_limit as u64)
+                    .await
+                {
+                    Ok((false, _)) => {
+                        return Err(ProxyError {
+                            error: "Team RPM quota exceeded".to_string(),
+                            code: 429,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(team_id = %auth.team_id, error = %e, "RPM quota check failed");
+                    }
+                    Ok((true, _)) => {}
+                }
+            }
+            if quota.tpm_limit > 0 {
+                let tpm_limit = quota.tpm_limit as u64;
+                team_tpm_limit = Some(tpm_limit);
+                match limiter
+                    .check_tpm(&auth.team_id, tpm_limit, estimated_tokens)
+                    .await
+                {
+                    Ok(false) => {
+                        return Err(ProxyError {
+                            error: "Team TPM quota exceeded".to_string(),
+                            code: 429,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(team_id = %auth.team_id, error = %e, "TPM quota check failed");
+                    }
+                    Ok(true) => {}
+                }
+            }
+        }
+    }
+
+    // Enforce per-key RPM / TPM limits
+    if let Some(ref limiter) = state.rate_limiter {
+        if let Some(key_rpm) = auth.rpm_limit {
+            if key_rpm > 0 {
+                match limiter
+                    .check_rpm(&format!("key:{}", auth.api_key_id), key_rpm as u64)
+                    .await
+                {
+                    Ok((false, _)) => {
+                        return Err(ProxyError {
+                            error: "API key RPM limit exceeded".to_string(),
+                            code: 429,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(api_key_id = %auth.api_key_id, error = %e, "Key RPM check failed");
+                    }
+                    Ok((true, _)) => {}
+                }
+            }
+        }
+        if let Some(key_tpm) = auth.tpm_limit {
+            if key_tpm > 0 {
+                match limiter
+                    .check_tpm(
+                        &format!("key:{}", auth.api_key_id),
+                        key_tpm as u64,
+                        estimated_tokens,
+                    )
+                    .await
+                {
+                    Ok(false) => {
+                        return Err(ProxyError {
+                            error: "API key TPM limit exceeded".to_string(),
+                            code: 429,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(api_key_id = %auth.api_key_id, error = %e, "Key TPM check failed");
+                    }
+                    Ok(true) => {}
+                }
+            }
+        }
+    }
+
+    Ok(team_tpm_limit)
 }
 
 fn set_auth_header(
@@ -894,15 +1050,18 @@ pub struct SelectedDeployment {
     pub mutators: crate::mutators::DeploymentMutators,
 }
 
-pub async fn select_deployment<D: Database>(
+/// Model-only routing probe: select a deployment for a given model name.
+/// This is the core routing logic that can be reused by any handler
+/// (chat, embeddings, etc.) without requiring a full ChatRequest.
+pub async fn select_deployment_for_model<D: Database>(
     db: &D,
-    request: &ChatRequest,
+    model: &str,
     deployments: &[hyperinfer_core::Deployment],
     model_aliases: &std::collections::HashMap<String, String>,
     _auth: Option<&ProxyAuth>,
 ) -> Result<SelectedDeployment, RoutingError> {
     if deployments.is_empty() {
-        return Err(RoutingError::NoDeployments(request.model.clone()));
+        return Err(RoutingError::NoDeployments(model.to_string()));
     }
 
     // Exclude deployments bound to a missing/inactive provider instance
@@ -910,7 +1069,7 @@ pub async fn select_deployment<D: Database>(
     // selection fails closed.
     let (candidates, resolved_credentials) = filter_unresolvable_deployments(db, deployments).await;
     if candidates.is_empty() {
-        return Err(RoutingError::AllDeploymentsFailed(request.model.clone()));
+        return Err(RoutingError::AllDeploymentsFailed(model.to_string()));
     }
     let deployments = &candidates;
 
@@ -935,8 +1094,8 @@ pub async fn select_deployment<D: Database>(
         if let Ok(groups) = serde_json::from_value::<std::collections::HashMap<String, String>>(
             config.routing_groups,
         ) {
-            for (model, strategy_name) in groups {
-                engine.set_routing_group(&model, &strategy_name).await;
+            for (model_name, strategy_name) in groups {
+                engine.set_routing_group(&model_name, &strategy_name).await;
             }
         }
     }
@@ -971,9 +1130,7 @@ pub async fn select_deployment<D: Database>(
 
     let state_ref = &NoopState;
     let ctx = RoutingContext::default();
-    let result = engine
-        .select_deployment(&request.model, state_ref, &ctx)
-        .await?;
+    let result = engine.select_deployment(model, state_ref, &ctx).await?;
 
     let selected = &result.deployment;
     let base_url = selected
@@ -991,7 +1148,7 @@ pub async fn select_deployment<D: Database>(
     let (api_key, headers, instance_base_url) = resolved_credentials
         .get(&selected.id)
         .cloned()
-        .ok_or_else(|| RoutingError::AllDeploymentsFailed(request.model.clone()))?;
+        .ok_or_else(|| RoutingError::AllDeploymentsFailed(model.to_string()))?;
     let base_url = instance_base_url.unwrap_or(base_url);
     Ok(SelectedDeployment {
         deployment: RouterDeployment::new(
@@ -1006,6 +1163,17 @@ pub async fn select_deployment<D: Database>(
         provider: selected.provider.clone(),
         mutators,
     })
+}
+
+/// Thin wrapper around `select_deployment_for_model` for chat requests.
+pub async fn select_deployment<D: Database>(
+    db: &D,
+    request: &ChatRequest,
+    deployments: &[hyperinfer_core::Deployment],
+    model_aliases: &std::collections::HashMap<String, String>,
+    auth: Option<&ProxyAuth>,
+) -> Result<SelectedDeployment, RoutingError> {
+    select_deployment_for_model(db, &request.model, deployments, model_aliases, auth).await
 }
 
 pub async fn forward_request(
@@ -1437,5 +1605,24 @@ mod tests {
         assert_eq!(body["id"], "ok");
 
         let _ = tokio::join!(server_handle);
+    }
+
+    #[tokio::test]
+    async fn test_proxy_error_into_response_preserves_status_and_code() {
+        use axum::response::IntoResponse;
+
+        let response = ProxyError {
+            error: "Access denied to model".to_string(),
+            code: 403,
+        }
+        .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"], "Access denied to model");
+        assert_eq!(json["code"], 403);
     }
 }

@@ -1873,6 +1873,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
+ "chrono",
  "dyn-clone",
  "futures",
  "hex",
@@ -1923,6 +1924,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "utoipa",
  "uuid",
 ]
 
@@ -1993,6 +1995,7 @@ dependencies = [
  "axum",
  "axum-extra",
  "axum-test 20.1.0",
+ "base64 0.22.1",
  "chrono",
  "futures",
  "headers",
