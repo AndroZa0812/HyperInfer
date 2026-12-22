@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page, type WebSocketRoute } from '@playwright/test';
 import { spawn, execSync, type ChildProcess } from 'node:child_process';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -30,6 +30,20 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 	let daemon: ChildProcess;
 	let tmpDir: string;
 	let configDir: string;
+
+	test.beforeEach(async ({ page }) => {
+		// The e2e daemon has no persisted provider config, so the first-run
+		// onboarding modal would cover every test. Dismiss it the way a user
+		// does; the onboarding test clears this again.
+		await page.addInitScript(() =>
+			localStorage.setItem('hypercode_onboarding_dismissed', '1')
+		);
+		// This suite drives the REST/SSE path. A closed ACP socket keeps the
+		// page on that path; the ACP path itself is covered by the ACP tests below.
+		await page.routeWebSocket('**/api/acp', (ws) => {
+			ws.close();
+		});
+	});
 
 	test.beforeAll(async () => {
 		test.setTimeout(120_000);
@@ -1248,6 +1262,7 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 			});
 		});
 
+		await page.addInitScript(() => localStorage.removeItem('hypercode_onboarding_dismissed'));
 		await page.goto(`/?token=${AUTH_TOKEN}`);
 		await expect(page.getByText('Interactive Agent')).toBeVisible();
 
@@ -1403,5 +1418,221 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		await expect(page.getByText('Please review notes.txt focusing on correctness.')).toBeVisible({
 			timeout: 15000
 		});
+	});
+
+	// --- ACP transport (HYP-132) -------------------------------------------------
+	// These tests script the ACP socket. The last registered route wins, so the
+	// closed-socket stub from beforeEach is overridden here.
+
+	function acpScript(
+		ws: WebSocketRoute,
+		onMsg: (msg: any, ws: WebSocketRoute) => void,
+		onInit?: () => void
+	) {
+		ws.onMessage((frame) => {
+			const msg = JSON.parse(frame.toString());
+			if (msg.method === 'initialize') {
+				ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }));
+				onInit?.();
+				return;
+			}
+			onMsg(msg, ws);
+		});
+	}
+
+	// The page connects asynchronously after auth: wait until the socket has
+	// completed initialize before driving ACP-specific UI.
+	async function waitForAcp(page: Page, isInitialized: () => boolean) {
+		await expect.poll(isInitialized, { timeout: 5000 }).toBe(true);
+	}
+
+	test('ACP (HYP-132): streams the reply over a live socket', async ({ page }) => {
+		// Page load and turns are slow when the machine is loaded.
+		test.setTimeout(60_000);
+		let prompted = false;
+		let initialized = false;
+		await page.routeWebSocket('**/api/acp', (ws) => {
+			acpScript(
+				ws,
+				(msg, sock) => {
+				if (msg.method !== 'session/prompt') return;
+				prompted = true;
+				const sessionId = msg.params.sessionId;
+				const chunk = (text: string) =>
+					sock.send(
+						JSON.stringify({
+							jsonrpc: '2.0',
+							method: 'session/update',
+							params: {
+								sessionId,
+								update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } }
+							}
+						})
+					);
+				chunk('Hello ');
+				chunk('world!');
+				sock.send(
+					JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+				);
+				},
+				() => {
+					initialized = true;
+				}
+			);
+		});
+
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 20000 });
+		await waitForAcp(page, () => initialized);
+		await page.getByRole('button', { name: 'New Session', exact: true }).click();
+		await page.getByPlaceholder('Describe a task for HyperCode...').fill('Say hello');
+		await page.getByRole('button', { name: 'Send', exact: true }).click();
+
+		await expect(page.getByText('Hello world!')).toBeVisible({ timeout: 5000 });
+		expect(prompted).toBe(true);
+		// Send only renders when the turn is no longer streaming.
+		await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeVisible();
+	});
+
+	test('ACP (HYP-132): permission prompt is answered with its request id', async ({ page }) => {
+		// Page load and turns are slow when the machine is loaded.
+		test.setTimeout(60_000);
+		const permissionId = 4242;
+		let permissionReply: any = null;
+		let promptId: number | null = null;
+		let initialized = false;
+		await page.routeWebSocket('**/api/acp', (ws) => {
+			acpScript(
+				ws,
+				(msg, sock) => {
+				if (msg.method === 'session/prompt') {
+					promptId = msg.id;
+					sock.send(
+						JSON.stringify({
+							jsonrpc: '2.0',
+							id: permissionId,
+							method: 'session/request_permission',
+							params: {
+								sessionId: msg.params.sessionId,
+								toolCall: { toolCallId: 'call-1', title: 'write_file(notes.txt)' },
+								options: [
+									{ optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+									{ optionId: 'reject', name: 'Reject', kind: 'reject_once' }
+								]
+							}
+						})
+					);
+				} else if (msg.id === permissionId) {
+					permissionReply = msg;
+					sock.send(
+						JSON.stringify({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } })
+					);
+				}
+				},
+				() => {
+					initialized = true;
+				}
+			);
+		});
+
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 20000 });
+		await waitForAcp(page, () => initialized);
+		await page.getByRole('button', { name: 'New Session', exact: true }).click();
+		await page.getByPlaceholder('Describe a task for HyperCode...').fill('Write a file');
+		await page.getByRole('button', { name: 'Send', exact: true }).click();
+
+		await expect(page.getByRole('button', { name: 'Approve' })).toBeVisible({ timeout: 5000 });
+		await page.getByRole('button', { name: 'Approve' }).click();
+
+		await expect.poll(() => permissionReply, { timeout: 5000 }).not.toBeNull();
+		expect(permissionReply.jsonrpc).toBe('2.0');
+		expect(permissionReply.id).toBe(permissionId);
+		expect(permissionReply.result.outcome).toEqual({ outcome: 'selected', optionId: 'allow' });
+	});
+
+	test('ACP (HYP-132): cancel sends session/cancel for the active session', async ({ page }) => {
+		// Page load and turns are slow when the machine is loaded.
+		test.setTimeout(60_000);
+		let cancelMsg: any = null;
+		let promptSessionId: string | null = null;
+		let initialized = false;
+		await page.routeWebSocket('**/api/acp', (ws) => {
+			acpScript(
+				ws,
+				(msg, sock) => {
+				if (msg.method === 'session/prompt') {
+					promptSessionId = msg.params.sessionId;
+					sock.send(
+						JSON.stringify({
+							jsonrpc: '2.0',
+							method: 'session/update',
+							params: {
+								sessionId: msg.params.sessionId,
+								update: {
+									sessionUpdate: 'agent_message_chunk',
+									content: { type: 'text', text: 'Working...' }
+								}
+							}
+						})
+					);
+					// Deliberately never resolve: the turn stays in flight.
+				} else if (msg.method === 'session/cancel') {
+					cancelMsg = msg;
+				}
+				},
+				() => {
+					initialized = true;
+				}
+			);
+		});
+
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 20000 });
+		await waitForAcp(page, () => initialized);
+		await page.getByRole('button', { name: 'New Session', exact: true }).click();
+		await page.getByPlaceholder('Describe a task for HyperCode...').fill('Do something slow');
+		await page.getByRole('button', { name: 'Send', exact: true }).click();
+
+		await expect(page.getByText('Working...')).toBeVisible({ timeout: 5000 });
+		await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+
+		await expect.poll(() => cancelMsg, { timeout: 5000 }).not.toBeNull();
+		expect(cancelMsg.method).toBe('session/cancel');
+		expect(cancelMsg.params.sessionId).toBe(promptSessionId);
+	});
+
+	test('ACP (HYP-132): a dropped socket surfaces the REST fallback banner', async ({ page }) => {
+		// Page load and turns are slow when the machine is loaded.
+		test.setTimeout(60_000);
+		const sockets: WebSocketRoute[] = [];
+		let initialized = false;
+		await page.routeWebSocket('**/api/acp', (ws) => {
+			sockets.push(ws);
+			acpScript(
+				ws,
+				(msg) => {
+					// Keep the turn in flight: the socket drops underneath it.
+					void msg;
+				},
+				() => {
+					initialized = true;
+				}
+			);
+		});
+
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 20000 });
+		await waitForAcp(page, () => initialized);
+		await page.getByRole('button', { name: 'New Session', exact: true }).click();
+		await page.getByPlaceholder('Describe a task for HyperCode...').fill('Do something slow');
+		await page.getByRole('button', { name: 'Send', exact: true }).click();
+		await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible({
+			timeout: 5000
+		});
+
+		sockets[0]?.close();
+		await expect(page.getByTestId('acp-reconnecting')).toBeVisible({ timeout: 5000 });
+		await expect(page.getByTestId('acp-reconnecting')).toContainText('REST');
 	});
 });

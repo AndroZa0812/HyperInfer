@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, onDestroy } from 'svelte';
 	import { webApi } from '#lib/api';
 	import type {
 		AgentUiMode,
@@ -37,7 +37,8 @@
 	import OnboardingModal from '#lib/OnboardingModal.svelte';
 	import MessageActionBar from '#lib/MessageActionBar.svelte';
 	import WorkflowsPanel from '#lib/WorkflowsPanel.svelte';
-	import type { GatewayStatus, OnboardingProbeResponse } from '#lib/types';
+	import type { GatewayStatus, OnboardingProbeResponse, AcpMappedEvent } from '#lib/types';
+	import { AcpClient } from '#lib/acp';
 
 	let theme = $state<'light' | 'dark'>('dark');
 	let authenticated = $state(false);
@@ -65,6 +66,10 @@
 	let commandLogs = $state<WebToolExecution[]>([]);
 	let subagents = $state<SubagentStatusEntry[]>([]);
 	let pendingApprovals = $state<PendingApprovalInfo[]>([]);
+
+	// ACP transport state
+	let acp = $state<AcpClient | null>(null);
+	let acpReconnecting = $state(false);
 
 	let streaming = $state(false);
 	let streamingDelta = $state('');
@@ -239,8 +244,17 @@
 
 		checkingAuth = false;
 		if (authenticated) {
-			await bootstrapWorkspace();
+			// A handshake that stalls must not keep the workspace from loading.
+			await Promise.all([bootstrapWorkspace(), connectAcp()]);
 		}
+	});
+
+	let destroyed = false;
+	let connecting = false;
+
+	onDestroy(() => {
+		destroyed = true;
+		acp?.close();
 	});
 
 	async function handleTokenLogin(e: Event) {
@@ -255,11 +269,108 @@
 			await webApi.authenticate(tokenInput.trim());
 			authenticated = true;
 			tokenInput = '';
-			await bootstrapWorkspace();
+			await Promise.all([bootstrapWorkspace(), connectAcp()]);
 		} catch {
 			authError = 'Invalid auth token.';
 		} finally {
 			authenticating = false;
+		}
+	}
+
+	async function connectAcp() {
+		if (acp || connecting) return;
+		connecting = true;
+		const client = new AcpClient();
+		try {
+			await client.connect({
+				onUpdate: (event) => {
+					handleAcpEvent(event);
+				},
+				onPermission: (req) => {
+					pendingApprovals = [
+						...pendingApprovals,
+						{
+							// The acp- prefix carries the JSON-RPC request id for
+							// decideApproval to answer over the socket.
+							approval_id: `acp-${req.requestId}`,
+							session_id: req.sessionId,
+							tool_name: req.toolCall.title,
+							preview: req.toolCall.title,
+							reason: 'ACP permission request'
+						}
+					];
+				},
+				onClose: () => {
+					const wasConnected = acp === client;
+					// A late close of a superseded socket must not disable
+					// the live one.
+					if (acp === client) acp = null;
+					if (wasConnected && !destroyed && activeSessionId) {
+						acpReconnecting = true;
+						resyncSession(activeSessionId);
+					}
+				}
+			});
+			await client.initialize();
+			acp = client;
+			acpReconnecting = false;
+		} catch {
+			// No ACP transport available: the REST path stays in charge.
+			client.close();
+		} finally {
+			connecting = false;
+		}
+	}
+
+	async function resyncSession(sid: string) {
+		// A turn owns the transcript while it streams; a resync would
+		// truncate the visible reply.
+		if (streaming) return;
+		try {
+			const session = await webApi.getSession(sid);
+			if (destroyed || activeSessionId !== sid || streaming) return;
+			messages = session.messages;
+			commandLogs = [];
+			activeToolEvents = [];
+			streamingDelta = '';
+		} catch {
+			// Keep the current transcript when the resync fails.
+		}
+	}
+
+	function handleAcpEvent(event: AcpMappedEvent) {
+		switch (event.type) {
+			case 'assistant_delta':
+				streamingDelta = (streamingDelta || '') + event.text;
+				break;
+			case 'user_message':
+				// Replay of user message during resync - ignore
+				break;
+			case 'tool_started':
+				activeToolRun = {
+					tool_name: event.toolName,
+					target: event.target
+				};
+				activePhase = 'running_tool';
+				activePhaseLabel = event.target
+					? `Running ${event.toolName} (${event.target})...`
+					: `Running ${event.toolName}...`;
+				phaseStartedAt = Date.now();
+				break;
+			case 'tool_executed':
+				const exec: WebToolExecution = {
+					tool_name: event.toolName,
+					arguments: '',
+					output: event.output,
+					is_error: event.isError,
+					exit_code: event.isError ? 1 : 0,
+					timestamp: new Date().toISOString()
+				};
+				activeToolEvents = [...activeToolEvents, exec];
+				commandLogs = [...commandLogs, exec];
+				activeToolRun = null;
+				refreshGitDiff();
+				break;
 		}
 	}
 
@@ -315,7 +426,9 @@
 
 			if (sessions.length === 0) {
 				await createNewSession();
-			} else {
+			} else if (!activeSessionId) {
+				// Auto-select only when the user (or a send) has not already
+				// chosen a session while the bootstrap requests were in flight.
 				await selectSession(sessions[0].id);
 			}
 		} catch (e) {
@@ -336,18 +449,36 @@
 		}
 	}
 
+	let creatingSession: Promise<void> | null = null;
+
 	async function createNewSession() {
-		const created = await webApi.createSession({ worktree: createInWorktree });
-		sessions = [created, ...sessions];
-		activeWorktree = created.worktree ?? null;
-		await selectSession(created.id);
+		// A send can race the New Session click: share the in-flight creation
+		// instead of creating a second session and switching under the turn.
+		if (creatingSession) return creatingSession;
+		creatingSession = (async () => {
+			const created = await webApi.createSession({ worktree: createInWorktree });
+			sessions = [created, ...sessions];
+			activeWorktree = created.worktree ?? null;
+			await selectSession(created.id);
+		})();
+		try {
+			await creatingSession;
+		} finally {
+			creatingSession = null;
+		}
 	}
 
+	let selectSeq = 0;
+
 	async function selectSession(id: string) {
+		// Overlapping selects (bootstrap, new session, send) must not clobber
+		// each other's chat state with out-of-order responses.
+		const seq = ++selectSeq;
 		activeSessionId = id;
 		streamError = '';
 		try {
 			const detail: SessionDetail = await webApi.getSession(id);
+			if (seq !== selectSeq) return;
 			messages = detail.messages;
 			commandLogs = detail.command_logs;
 			subagents = detail.subagents;
@@ -510,9 +641,16 @@
 		const text = payload.prompt.trim();
 		if ((!text && payload.files.length === 0 && payload.images.length === 0) || streaming) return;
 
+		if (creatingSession) {
+			// A New Session click is still in flight: send into the session it
+			// creates, not the previously active one.
+			await creatingSession;
+		}
 		if (!activeSessionId) {
 			await createNewSession();
 		}
+		// Another submit may have started a turn while we waited.
+		if (streaming) return;
 		const sid = activeSessionId!;
 
 		streamError = '';
@@ -538,184 +676,226 @@
 			}
 		];
 
+		// ACP carries the plain chat loop only: attachments and slash commands
+		// stay on REST, which owns them (the ACP server accepts neither).
+		const acpClient = acp;
+		const overAcp =
+			!!text &&
+			!text.startsWith('/') &&
+			payload.files.length === 0 &&
+			payload.images.length === 0 &&
+			acpClient?.isConnected === true;
+
 		try {
-			await webApi.streamMessage(sid, text, (ev) => {
-				switch (ev.type) {
-					case 'step_started':
-						currentStep = ev.step;
-						break;
-					case 'assistant_delta':
-						streamingDelta += ev.text;
-						break;
-					case 'phase_changed':
-						if (ev.phase !== activePhase || ev.label !== activePhaseLabel) {
-							activePhase = ev.phase;
-							activePhaseLabel = ev.label;
+			if (overAcp && acpClient) {
+				const blocks = [{ type: 'text', text }];
+				await acpClient.prompt(sid, blocks);
+				// Turn completed via ACP - finalize UI state
+				streaming = false;
+				activePhase = 'idle';
+				activePhaseLabel = '';
+				phaseStartedAt = 0;
+				elapsedSeconds = 0;
+				activeToolRun = null;
+				if (streamingDelta) {
+					messages = [
+						...messages,
+						{
+							id: `asst-${Date.now()}`,
+							role: 'assistant',
+							content: streamingDelta,
+							tool_events: [...activeToolEvents],
+							timestamp: new Date().toISOString()
+						}
+					];
+				}
+				activeToolEvents = [];
+				streamingDelta = '';
+				refreshGitDiff();
+				refreshGatewayStatus();
+				webApi.listSessions().then((list) => {
+					sessions = list;
+				});
+			} else {
+				// Empty prompt (regenerate/branch) or no ACP: use REST
+				await webApi.streamMessage(sid, text, (ev) => {
+					switch (ev.type) {
+						case 'step_started':
+							currentStep = ev.step;
+							break;
+						case 'assistant_delta':
+							streamingDelta += ev.text;
+							break;
+						case 'phase_changed':
+							if (ev.phase !== activePhase || ev.label !== activePhaseLabel) {
+								activePhase = ev.phase;
+								activePhaseLabel = ev.label;
+								phaseStartedAt = Date.now();
+								elapsedSeconds = 0;
+							}
+							if (ev.phase !== 'running_tool') {
+								activeToolRun = null;
+							}
+							break;
+						case 'tool_started':
+							activeToolRun = { tool_name: ev.tool_name, target: ev.target };
+							activePhase = 'running_tool';
+							activePhaseLabel = ev.target
+								? `Running ${ev.tool_name} (${ev.target})...`
+								: `Running ${ev.tool_name}...`;
 							phaseStartedAt = Date.now();
 							elapsedSeconds = 0;
-						}
-						if (ev.phase !== 'running_tool') {
-							activeToolRun = null;
-						}
-						break;
-					case 'tool_started':
-						activeToolRun = { tool_name: ev.tool_name, target: ev.target };
-						activePhase = 'running_tool';
-						activePhaseLabel = ev.target
-							? `Running ${ev.tool_name} (${ev.target})...`
-							: `Running ${ev.tool_name}...`;
-						phaseStartedAt = Date.now();
-						elapsedSeconds = 0;
-						break;
-					case 'tool_approval_required':
-						pendingApprovals = [
-							...pendingApprovals,
-							{
-								approval_id: ev.approval_id,
-								session_id: sid,
-								tool_name: ev.tool_name,
-								preview: ev.preview,
-								reason: ev.reason,
-								arguments: ev.arguments,
-								diff: ev.diff,
-								file_path: ev.file_path
-							}
-						];
-						activePhase = 'awaiting_approval';
-						activePhaseLabel = 'Awaiting approval...';
-						phaseStartedAt = Date.now();
-						elapsedSeconds = 0;
-						break;
-					case 'tool_approval_resolved':
-						pendingApprovals = pendingApprovals.filter(
-							(p) => p.approval_id !== ev.approval_id
-						);
-						break;
-					case 'tool_executed': {
-						const exec: WebToolExecution = {
-							tool_name: ev.tool_name,
-							arguments: ev.arguments,
-							output: ev.output,
-							is_error: ev.is_error,
-							exit_code: ev.exit_code,
-							diff: ev.diff,
-							file_path: ev.file_path,
-							timestamp: new Date().toISOString()
-						};
-						activeToolEvents = [...activeToolEvents, exec];
-						commandLogs = [...commandLogs, exec];
-						refreshGitDiff();
-						break;
-					}
-					case 'subagent_update': {
-						const idx = subagents.findIndex((s) => s.id === ev.id);
-						const updated: SubagentStatusEntry = {
-							id: ev.id,
-							role: ev.role,
-							status: ev.status,
-							summary: ev.summary,
-							updated_at: new Date().toISOString()
-						};
-						if (idx === -1) {
-							subagents = [...subagents, updated];
-						} else {
-							subagents = subagents.map((s, i) => (i === idx ? updated : s));
-						}
-						break;
-					}
-					case 'context_compacted':
-						lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
-						break;
-					case 'verification_gates_completed':
-						gateResults = ev.results;
-						repairPrompt = ev.repair_prompt ?? null;
-						break;
-					case 'cost_limit_exceeded':
-						streamError = `Cost limit reached ($${ev.current_cost_usd.toFixed(4)} / $${ev.max_cost_usd.toFixed(4)})`;
-						break;
-					case 'command_result':
-						streaming = false;
-						if (ev.model) {
-							activeModel = ev.model;
-							if (info) info = { ...info, model: ev.model };
-						}
-						if (ev.approval_mode) {
-							activeApprovalMode = ev.approval_mode;
-							if (info) info = { ...info, approval_mode: ev.approval_mode };
-						}
-						if (ev.tokens_before !== undefined && ev.tokens_after !== undefined) {
-							lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
-						}
-						if (ev.cleared) {
-							messages = [
+							break;
+						case 'tool_approval_required':
+							pendingApprovals = [
+								...pendingApprovals,
 								{
-									id: `cmd-${Date.now()}`,
-									role: 'command',
-									command: ev.command,
-									content: ev.output,
-									is_error: ev.is_error,
-									timestamp: new Date().toISOString()
+									approval_id: ev.approval_id,
+									session_id: sid,
+									tool_name: ev.tool_name,
+									preview: ev.preview,
+									reason: ev.reason,
+									arguments: ev.arguments,
+									diff: ev.diff,
+									file_path: ev.file_path
 								}
 							];
-							commandLogs = [];
-						} else {
+							activePhase = 'awaiting_approval';
+							activePhaseLabel = 'Awaiting approval...';
+							phaseStartedAt = Date.now();
+							elapsedSeconds = 0;
+							break;
+						case 'tool_approval_resolved':
+							pendingApprovals = pendingApprovals.filter(
+								(p) => p.approval_id !== ev.approval_id
+							);
+							break;
+						case 'tool_executed': {
+							const exec: WebToolExecution = {
+								tool_name: ev.tool_name,
+								arguments: ev.arguments,
+								output: ev.output,
+								is_error: ev.is_error,
+								exit_code: ev.exit_code,
+								diff: ev.diff,
+								file_path: ev.file_path,
+								timestamp: new Date().toISOString()
+							};
+							activeToolEvents = [...activeToolEvents, exec];
+							commandLogs = [...commandLogs, exec];
+							refreshGitDiff();
+							break;
+						}
+						case 'subagent_update': {
+							const idx = subagents.findIndex((s) => s.id === ev.id);
+							const updated: SubagentStatusEntry = {
+								id: ev.id,
+								role: ev.role,
+								status: ev.status,
+								summary: ev.summary,
+								updated_at: new Date().toISOString()
+							};
+							if (idx === -1) {
+								subagents = [...subagents, updated];
+							} else {
+								subagents = subagents.map((s, i) => (i === idx ? updated : s));
+							}
+							break;
+						}
+						case 'context_compacted':
+							lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
+							break;
+						case 'verification_gates_completed':
+							gateResults = ev.results;
+							repairPrompt = ev.repair_prompt ?? null;
+							break;
+						case 'cost_limit_exceeded':
+							streamError = `Cost limit reached ($${ev.current_cost_usd.toFixed(4)} / $${ev.max_cost_usd.toFixed(4)})`;
+							break;
+						case 'command_result':
+							streaming = false;
+							if (ev.model) {
+								activeModel = ev.model;
+								if (info) info = { ...info, model: ev.model };
+							}
+							if (ev.approval_mode) {
+								activeApprovalMode = ev.approval_mode;
+								if (info) info = { ...info, approval_mode: ev.approval_mode };
+							}
+							if (ev.tokens_before !== undefined && ev.tokens_after !== undefined) {
+								lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
+							}
+							if (ev.cleared) {
+								messages = [
+									{
+										id: `cmd-${Date.now()}`,
+										role: 'command',
+										command: ev.command,
+										content: ev.output,
+										is_error: ev.is_error,
+										timestamp: new Date().toISOString()
+									}
+								];
+								commandLogs = [];
+							} else {
+								messages = [
+									...messages,
+									{
+										id: `cmd-${Date.now()}`,
+										role: 'command',
+										command: ev.command,
+										content: ev.output,
+										is_error: ev.is_error,
+										timestamp: new Date().toISOString()
+									}
+								];
+							}
+							webApi.listSessions().then((list) => {
+								sessions = list;
+							});
+							break;
+						case 'turn_completed':
+							streaming = false;
+							activePhase = 'idle';
+							activePhaseLabel = '';
+							phaseStartedAt = 0;
+							elapsedSeconds = 0;
+							activeToolRun = null;
 							messages = [
 								...messages,
 								{
-									id: `cmd-${Date.now()}`,
-									role: 'command',
-									command: ev.command,
-									content: ev.output,
-									is_error: ev.is_error,
+									id: `asst-${Date.now()}`,
+									role: 'assistant',
+									content: ev.final_response,
+									tool_events: [...activeToolEvents],
 									timestamp: new Date().toISOString()
 								}
 							];
-						}
-						webApi.listSessions().then((list) => {
-							sessions = list;
-						});
-						break;
-					case 'turn_completed':
-						streaming = false;
-						activePhase = 'idle';
-						activePhaseLabel = '';
-						phaseStartedAt = 0;
-						elapsedSeconds = 0;
-						activeToolRun = null;
-						messages = [
-							...messages,
-							{
-								id: `asst-${Date.now()}`,
-								role: 'assistant',
-								content: ev.final_response,
-								tool_events: [...activeToolEvents],
-								timestamp: new Date().toISOString()
-							}
-						];
-						activeToolEvents = [];
-						streamingDelta = '';
-						lastUsage = {
-							input: ev.input_tokens,
-							output: ev.output_tokens,
-							steps: ev.steps_taken
-						};
-						refreshGitDiff();
-						refreshGatewayStatus();
-						webApi.listSessions().then((list) => {
-							sessions = list;
-						});
-						break;
-					case 'error':
-						streaming = false;
-						activePhase = 'idle';
-						activePhaseLabel = '';
-						phaseStartedAt = 0;
-						elapsedSeconds = 0;
-						activeToolRun = null;
-						streamError = ev.message;
-						break;
-				}
-			}, { attachments: payload.files.map((path) => ({ path })), images: payload.images });
+							activeToolEvents = [];
+							streamingDelta = '';
+							lastUsage = {
+								input: ev.input_tokens,
+								output: ev.output_tokens,
+								steps: ev.steps_taken
+							};
+							refreshGitDiff();
+							refreshGatewayStatus();
+							webApi.listSessions().then((list) => {
+								sessions = list;
+							});
+							break;
+						case 'error':
+							streaming = false;
+							activePhase = 'idle';
+							activePhaseLabel = '';
+							phaseStartedAt = 0;
+							elapsedSeconds = 0;
+							activeToolRun = null;
+							streamError = ev.message;
+							break;
+					}
+				}, { attachments: payload.files.map((path) => ({ path })), images: payload.images });
+			}
 		} catch (err) {
 			streamError = err instanceof Error ? err.message : 'Streaming failed';
 		} finally {
@@ -1136,7 +1316,13 @@
 
 	async function decideApproval(approvalId: string, approved: boolean) {
 		try {
-			await webApi.resolveApproval(approvalId, approved);
+			if (approvalId.startsWith('acp-')) {
+				// Keep the card when the socket is gone: nothing was answered.
+				const sent = acp?.respondPermission(Number(approvalId.slice(4)), approved ? 'allow' : 'reject');
+				if (!sent) return;
+			} else {
+				await webApi.resolveApproval(approvalId, approved);
+			}
 			pendingApprovals = pendingApprovals.filter((p) => p.approval_id !== approvalId);
 		} catch (e) {
 			console.error('Failed to resolve approval', e);
@@ -1146,7 +1332,11 @@
 	async function cancelTurn() {
 		if (!activeSessionId) return;
 		try {
-			await webApi.cancelSession(activeSessionId);
+			if (acp?.isConnected && activeSessionId && acp.cancel(activeSessionId)) {
+				// Sent over ACP.
+			} else {
+				await webApi.cancelSession(activeSessionId);
+			}
 		} catch (e) {
 			console.error('Failed to cancel turn', e);
 		}
@@ -1631,6 +1821,22 @@
 					cycle
 				</span>
 			</div>
+
+			{#if acpReconnecting}
+				<div
+					data-testid="acp-reconnecting"
+					class="mx-4 mb-2 px-3 py-2 rounded-lg bg-[var(--surface-container)] text-xs text-[var(--on-surface-variant)] flex items-center gap-2"
+				>
+					<span>ACP connection lost - replies continue over REST.</span>
+					<button
+						type="button"
+						class="underline cursor-pointer"
+						onclick={() => connectAcp()}
+					>
+						Reconnect
+					</button>
+				</div>
+			{/if}
 
 			<Composer
 				{streaming}
