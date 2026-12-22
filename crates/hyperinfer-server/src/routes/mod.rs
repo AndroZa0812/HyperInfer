@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod deployments;
 pub mod discovery;
 pub mod discovery_impl;
+pub mod embeddings;
 pub mod gateway_models;
 pub mod gateway_settings;
 pub mod keys;
@@ -351,6 +352,7 @@ where
             "/v1/chat/completions",
             post(routing::chat_completions_handler),
         )
+        .route("/v1/embeddings", post(embeddings::embeddings_handler))
         .route("/v1/messages", post(multi_sdk::anthropic_messages_handler))
         .route("/v1/responses", post(multi_sdk::openai_responses_handler))
         .route(
