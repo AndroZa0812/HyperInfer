@@ -42,6 +42,9 @@ export interface SubagentStatusEntry {
 
 export interface PendingApprovalInfo {
 	approval_id: string;
+	/// ACP cards only: the tool-call id, used to clear cards resolved
+	/// server-side (the JSON-RPC request id is in `approval_id`).
+	tool_call_id?: string;
 	session_id: string;
 	tool_name: string;
 	preview: string;

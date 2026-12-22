@@ -1489,6 +1489,8 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		await page.getByRole('button', { name: 'Send', exact: true }).click();
 
 		await expect(page.getByText('Hello world!')).toBeVisible({ timeout: 5000 });
+		// Exactly one message: an extension duplicate would append a second.
+		await expect(page.getByText('Hello world!')).toHaveCount(1);
 		expect(prompted).toBe(true);
 		// Send only renders when the turn is no longer streaming.
 		await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeVisible();
@@ -1634,5 +1636,67 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		sockets[0]?.close();
 		await expect(page.getByTestId('acp-reconnecting')).toBeVisible({ timeout: 5000 });
 		await expect(page.getByTestId('acp-reconnecting')).toContainText('REST');
+	});
+
+	test('ACP (HYP-133): extension updates render and foreign sessions are ignored', async ({ page }) => {
+		test.setTimeout(60_000);
+		let initialized = false;
+		let initializeParams: any = null;
+		await page.routeWebSocket('**/api/acp', (ws) => {
+			ws.onMessage((frame) => {
+				const msg = JSON.parse(frame.toString());
+				if (msg.method === 'initialize') {
+					initializeParams = msg.params;
+					ws.send(
+						JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+					);
+					initialized = true;
+					return;
+				}
+				if (msg.method !== 'session/prompt') return;
+				const extension = (sessionId: string, event: any) =>
+					ws.send(
+						JSON.stringify({
+							jsonrpc: '2.0',
+							method: '_hypercode/update',
+							params: { sessionId, event }
+						})
+					);
+				extension(msg.params.sessionId, {
+					type: 'subagent_update',
+					id: 'sa-1',
+					role: 'researcher',
+					status: 'started',
+					summary: 'reading notes.txt'
+				});
+				// A background session's update must never reach the active view.
+				extension('not-the-active-one', {
+					type: 'subagent_update',
+					id: 'sa-2',
+					role: 'intruder',
+					status: 'started',
+					summary: 'must-not-appear'
+				});
+				ws.send(
+					JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+				);
+			});
+		});
+
+		await page.goto(`/?token=${AUTH_TOKEN}`);
+		await expect(page.getByText('Interactive Agent')).toBeVisible({ timeout: 20000 });
+		await waitForAcp(page, () => initialized);
+		expect(initializeParams?.clientCapabilities?._meta?.hypercode?.extensions).toContain(
+			'_hypercode/update'
+		);
+
+		await page.getByRole('button', { name: 'New Session', exact: true }).click();
+		await page.getByPlaceholder('Describe a task for HyperCode...').fill('Check extensions');
+		await page.getByRole('button', { name: 'Send', exact: true }).click();
+
+		await page.getByRole('button', { name: /^Subagents/ }).click();
+		await expect(page.getByText('reading notes.txt')).toBeVisible({ timeout: 5000 });
+		await expect(page.getByText('reading notes.txt')).toHaveCount(1);
+		await expect(page.getByText('must-not-appear')).not.toBeVisible();
 	});
 });
