@@ -15,7 +15,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use hyperinfer_core::{
     ConfigStore, CostCalculator, Database, EmbeddingRequest, EmbeddingResponse, EncodingFormat,
-    WeightedUsage,
+    HyperInferError, WeightedUsage,
 };
 
 use crate::proxy::{self, ProxyError};
@@ -104,7 +104,7 @@ pub fn embedding_response_to_json(
 pub async fn embeddings_handler<D, C>(
     State(state): State<AppState<D, C>>,
     headers: axum::http::HeaderMap,
-    Json(request): Json<EmbeddingRequest>,
+    Json(mut request): Json<EmbeddingRequest>,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)>
 where
     D: Database + Clone + Send + Sync + 'static,
@@ -112,7 +112,13 @@ where
 {
     let start = Instant::now();
 
-    // 1. Validate the request.
+    // 1. Authenticate the virtual key first, so unauthenticated callers cannot
+    //    trigger tokenization work on large payloads.
+    let auth = proxy::authenticate_api_key(&state.db, &headers)
+        .await
+        .map_err(map_proxy_error)?;
+
+    // 2. Validate the request.
     if let Err(e) = request.validate() {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -121,15 +127,32 @@ where
         ));
     }
 
-    // 2. Estimate tokens for quota accounting.
+    // 3. Gateway-enforced truncation.
+    if let Some(truncation) = request.truncation {
+        hyperinfer_core::truncate_input(&mut request.input, truncation, &request.model)
+            .await
+            .map_err(|e| match e {
+                HyperInferError::Config(ref io)
+                    if io.kind() == std::io::ErrorKind::InvalidInput =>
+                {
+                    api_error(
+                        StatusCode::BAD_REQUEST,
+                        e.to_string(),
+                        "invalid_request_error",
+                    )
+                }
+                _ => api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    e.to_string(),
+                    "internal_error",
+                ),
+            })?;
+    }
+
+    // 4. Estimate tokens for quota accounting.
     let estimated_tokens = request.input.estimated_tokens();
 
-    // 3. Authenticate the virtual key.
-    let auth = proxy::authenticate_api_key(&state.db, &headers)
-        .await
-        .map_err(map_proxy_error)?;
-
-    // 4. Resolve and authorize model access.
+    // 5. Resolve and authorize model access.
     let resolved = proxy::resolve_and_authorize_model(&state.db, &request.model, &auth)
         .await
         .map_err(|(code, message)| {
@@ -140,12 +163,12 @@ where
             )
         })?;
 
-    // 5. Enforce team and key RPM/TPM limits.
+    // 6. Enforce team and key RPM/TPM limits.
     let team_tpm_limit = proxy::check_quotas(&state, &auth, estimated_tokens)
         .await
         .map_err(map_proxy_error)?;
 
-    // 6. Load active deployments for the resolved target model.
+    // 7. Load active deployments for the resolved target model.
     let mut deployments = state
         .db
         .list_deployments(&resolved.target_model, Some(true))
@@ -175,7 +198,7 @@ where
         ));
     }
 
-    // 7. Select a deployment using the shared router engine.
+    // 8. Select a deployment using the shared router engine.
     let proxy_router = match &state.proxy_router {
         Some(r) => Arc::clone(r),
         None => Arc::new(proxy::ProxyRouter::new_in_memory().await),
@@ -199,7 +222,7 @@ where
 
     let deployment_id = selected.deployment.id.clone();
 
-    // 8. Forward to the upstream provider.
+    // 9. Forward to the upstream provider.
     let mut upstream_request = request.clone();
     upstream_request.model = resolved.target_model.clone();
 
@@ -232,7 +255,7 @@ where
     let elapsed_ms = start.elapsed().as_millis() as i64;
     let prompt_tokens = response.usage.prompt_tokens;
 
-    // 9. Record telemetry span attributes.
+    // 10. Record telemetry span attributes.
     let proxy_span = tracing::info_span!(
         "hyperinfer.proxy.embeddings",
         otel.name = "hyperinfer.proxy.embeddings"
@@ -258,12 +281,12 @@ where
         state.plugins.redaction().as_deref(),
     );
 
-    // 10. Record routing success.
+    // 11. Record routing success.
     proxy_router
         .record_success(&deployment_id, elapsed_ms as f64, prompt_tokens as u64)
         .await;
 
-    // 11. Reconcile team TPM with the actual prompt tokens.
+    // 12. Reconcile team TPM with the actual prompt tokens.
     if let (Some(ref limiter), Some(tpm_limit)) = (&state.rate_limiter, team_tpm_limit) {
         if (prompt_tokens as u64) > estimated_tokens {
             if let Err(e) = limiter
@@ -279,7 +302,7 @@ where
         }
     }
 
-    // 12. Record usage in the database.
+    // 13. Record usage in the database.
     if let Err(e) = state
         .db
         .record_usage(
@@ -295,7 +318,7 @@ where
         tracing::warn!(error = ?e, "Failed to record embeddings usage log");
     }
 
-    // 13. Charge weighted cost to the API key.
+    // 14. Charge weighted cost to the API key.
     let cost_cents = CostCalculator::with_defaults().calculate_cost_cents_ceil(
         &resolved.target_model,
         &WeightedUsage {
@@ -317,7 +340,7 @@ where
         }
     }
 
-    // 14. Return the OpenAI-compatible response.
+    // 15. Return the OpenAI-compatible response.
     let format = request.encoding_format.unwrap_or_default();
     Ok(Json(embedding_response_to_json(&response, format)).into_response())
 }
@@ -417,7 +440,9 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct MockEmbedProvider;
+    struct MockEmbedProvider {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<hyperinfer_core::EmbeddingInput>>>,
+    }
 
     #[async_trait::async_trait]
     impl hyperinfer_providers::LlmProvider for MockEmbedProvider {
@@ -455,6 +480,7 @@ mod tests {
             request: &EmbeddingRequest,
             _api_key: &str,
         ) -> Result<EmbeddingResponse, hyperinfer_core::HyperInferError> {
+            self.seen.lock().unwrap().push(request.input.clone());
             let texts = request.input.texts();
             Ok(EmbeddingResponse {
                 id: "mock-embed-1".to_string(),
@@ -535,7 +561,10 @@ mod tests {
         .unwrap();
 
         let proxy_router = Arc::new(proxy::ProxyRouter::new_in_memory().await);
-        proxy_router.providers().register(MockEmbedProvider);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        proxy_router
+            .providers()
+            .register(MockEmbedProvider { seen: seen.clone() });
 
         let config = Arc::new(RwLock::new(Config {
             api_keys: std::collections::HashMap::new(),
@@ -604,6 +633,47 @@ mod tests {
             "alias request failed: {}",
             String::from_utf8_lossy(&bytes)
         );
+
+        // Error mode over budget is rejected with 400 before the provider.
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/embeddings")
+            .header("Authorization", format!("Bearer {}", raw_key))
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "model": "test-embed",
+                    "input": "x".repeat(1000),
+                    "truncation": {"mode": "error", "max_tokens": 1}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // End mode truncates before the provider sees the input.
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/embeddings")
+            .header("Authorization", format!("Bearer {}", raw_key))
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "model": "test-embed",
+                    "input": "x".repeat(1000),
+                    "truncation": {"mode": "end", "max_tokens": 5}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        {
+            let seen = seen.lock().unwrap();
+            let last = seen.last().unwrap();
+            assert!(last.texts()[0].len() < 1000);
+        }
 
         // A missing key must be rejected before any upstream call.
         let request = axum::http::Request::builder()
