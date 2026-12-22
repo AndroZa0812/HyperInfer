@@ -978,6 +978,13 @@ impl HyperInferClient {
                     if let Some(id) = &deployment_id {
                         self.router_engine.record_failure(id).await;
                     }
+                    let mut plugin_ctx = PluginContext {
+                        model: request.model.clone(),
+                        ..Default::default()
+                    };
+                    self.plugins
+                        .run_on_error(&mut plugin_ctx, &e.to_string())
+                        .await;
                     return Err(e);
                 }
             };
