@@ -2572,6 +2572,10 @@ impl EventSink for WebEventSink {
                     let _ = self.tx.send(ev);
                 }
             }
+            // New AgentEvent variants land here: if the UI should see one,
+            // map it in `web_event` above. The wildcard arm hides the
+            // exhaustiveness error on purpose - this sink owns only the
+            // transport-specific arms.
             _ => {}
         }
     }
