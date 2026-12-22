@@ -229,6 +229,7 @@ pub async fn list_openai_models<D: Database>(
             "visibility": gm.visibility,
             "target_model": gm.target_model,
             "is_alias": false,
+            "modality": spec.map(|s| s.modality).unwrap_or_default(),
         }));
 
         // Emit aliases
@@ -252,6 +253,7 @@ pub async fn list_openai_models<D: Database>(
                 "visibility": gm.visibility,
                 "target_model": gm.target_model,
                 "is_alias": true,
+                "modality": spec.map(|s| s.modality).unwrap_or_default(),
             }));
         }
     }
@@ -309,6 +311,7 @@ pub async fn list_openai_models<D: Database>(
             "owned_by": d.provider,
             "context_window": spec.and_then(|s| s.context_window),
             "pricing": pricing,
+            "modality": spec.map(|s| s.modality).unwrap_or_default(),
         }));
     }
 
