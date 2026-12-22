@@ -1059,13 +1059,21 @@ pub async fn execute_repl_command(
                             },
                         ));
                         for server in &plan.mcp_server_names {
-                            manager.connect_server(server).await?;
+                            if let Err(e) = manager.connect_server(server).await {
+                                for connected in &plan.mcp_server_names {
+                                    let _ = manager.disconnect_server(connected).await;
+                                }
+                                return Err(e);
+                            }
                         }
 
                         let original = agent.set_mcp_manager(manager);
                         agent.sync_mcp_tools().await;
                         let responses = run_recipe_plan(agent, &plan).await;
-                        agent.set_mcp_manager(original);
+                        let recipe_manager = agent.set_mcp_manager(original);
+                        for server in &plan.mcp_server_names {
+                            let _ = recipe_manager.disconnect_server(server).await;
+                        }
                         agent.sync_mcp_tools().await;
                         Ok((plan.title.clone(), responses?.len()))
                     }

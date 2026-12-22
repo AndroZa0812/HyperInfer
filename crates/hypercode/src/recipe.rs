@@ -242,7 +242,7 @@ pub fn validate_recipe(recipe: &Recipe) -> Result<(), RecipeError> {
             }
         }
         if let Some(default) = &param.default {
-            canonicalize_value(param, default).map_err(|e| match e {
+            canonicalize_value(param, default, &recipe.title).map_err(|e| match e {
                 RecipeError::InvalidParamValue { reason, .. } => invalid(format!(
                     "invalid default for parameter '{}': {reason}",
                     param.name
@@ -286,9 +286,13 @@ fn is_valid_param_name(name: &str) -> bool {
 }
 
 /// Canonicalize a raw parameter value according to its declared type.
-fn canonicalize_value(param: &RecipeParameter, raw: &str) -> Result<String, RecipeError> {
+fn canonicalize_value(
+    param: &RecipeParameter,
+    raw: &str,
+    recipe_title: &str,
+) -> Result<String, RecipeError> {
     let invalid = |value: String, reason: String| RecipeError::InvalidParamValue {
-        recipe: param.name.clone(),
+        recipe: recipe_title.to_string(),
         param: param.name.clone(),
         value,
         reason,
@@ -358,17 +362,7 @@ pub fn resolve_parameters(
                 };
                 match raw {
                     Some(raw) => {
-                        let value = canonicalize_value(param, &raw).map_err(|e| match e {
-                            RecipeError::InvalidParamValue { value, reason, .. } => {
-                                RecipeError::InvalidParamValue {
-                                    recipe: recipe.title.clone(),
-                                    param: param.name.clone(),
-                                    value,
-                                    reason,
-                                }
-                            }
-                            other => other,
-                        })?;
+                        let value = canonicalize_value(param, &raw, &recipe.title)?;
                         resolved.insert(param.name.clone(), value);
                     }
                     None if param.required => {
@@ -443,12 +437,20 @@ pub fn render_template(
                     }
                     i = inner_end + 2;
                 }
-                None => {
-                    return Err(RecipeError::Invalid {
-                        recipe: recipe_name.to_string(),
-                        message: format!("unterminated '{{{{' in template: {template:?}"),
-                    });
-                }
+                None => match policy {
+                    RenderPolicy::Strict => {
+                        return Err(RecipeError::Invalid {
+                            recipe: recipe_name.to_string(),
+                            message: format!("unterminated '{{{{' in template: {template:?}"),
+                        });
+                    }
+                    RenderPolicy::Legacy => {
+                        // Keep the rest literal for workflow compatibility
+                        // (e.g. `{{` inside a prompt's code snippet).
+                        out.push_str(&template[i..]);
+                        break;
+                    }
+                },
             }
         } else {
             // Copy one character verbatim (handles multi-byte UTF-8 safely).
@@ -1026,6 +1028,19 @@ mod tests {
             render_template("{{ a }}", &resolved, RenderPolicy::Strict, "r").unwrap(),
             "X"
         );
+    }
+
+    #[test]
+    fn test_render_legacy_unterminated_braces_stay_literal() {
+        let resolved = HashMap::new();
+        assert_eq!(
+            render_template("code {{ not closed", &resolved, RenderPolicy::Legacy, "r").unwrap(),
+            "code {{ not closed"
+        );
+        assert!(matches!(
+            render_template("code {{ not closed", &resolved, RenderPolicy::Strict, "r"),
+            Err(RecipeError::Invalid { .. })
+        ));
     }
 
     #[test]
