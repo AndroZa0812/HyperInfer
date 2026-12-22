@@ -10,12 +10,13 @@ use axum::{
 };
 use futures::StreamExt;
 use hyperinfer_core::{ConfigStore, Database, UpdateRoutingConfigRequest};
-use serde::Serialize;
 use std::sync::Arc;
 
 use crate::auth::RequireAdmin;
 use crate::proxy;
 use crate::state::AppState;
+
+pub use crate::proxy::ProxyError;
 
 pub async fn config_sync<D: Database, C: ConfigStore>(
     State(state): State<AppState<D, C>>,
@@ -104,19 +105,6 @@ pub async fn admin_get_routing_health<D: Database, C: ConfigStore>(
     get_routing_health(state).await
 }
 
-#[derive(Serialize)]
-pub struct ProxyError {
-    pub error: String,
-    pub code: u16,
-}
-
-impl IntoResponse for ProxyError {
-    fn into_response(self) -> Response {
-        let status = StatusCode::from_u16(self.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        (status, Json(self)).into_response()
-    }
-}
-
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -142,21 +130,7 @@ pub async fn chat_completions_handler<
         tracing::info_span!("hyperinfer.proxy.chat", otel.name = "hyperinfer.proxy.chat");
 
     // 1. Extract and validate API key
-    let api_key = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
-
-    let auth = match proxy::validate_api_key(&state.db, api_key).await {
-        Ok(auth) => auth,
-        Err(status) => {
-            return Err(ProxyError {
-                error: "Invalid or missing API key".to_string(),
-                code: status,
-            })
-        }
-    };
+    let auth = proxy::authenticate_api_key(&state.db, &headers).await?;
 
     // 1a. Resolve and authorize model access (gateway models + legacy aliases)
     let resolved = proxy::resolve_and_authorize_model(&state.db, &request.model, &auth)
@@ -218,94 +192,7 @@ pub async fn chat_completions_handler<
         .sum::<usize>()
         / 4)
     .max(1) as u64;
-    let mut team_tpm_limit: Option<u64> = None;
-
-    if let Ok(Some(quota)) = state.db.get_quota(&auth.team_id).await {
-        if let Some(ref limiter) = state.rate_limiter {
-            if quota.rpm_limit > 0 {
-                match limiter
-                    .check_rpm(&auth.team_id, quota.rpm_limit as u64)
-                    .await
-                {
-                    Ok((false, _)) => {
-                        return Err(ProxyError {
-                            error: "Team RPM quota exceeded".to_string(),
-                            code: 429,
-                        });
-                    }
-                    Err(e) => {
-                        tracing::warn!(team_id = %auth.team_id, error = %e, "RPM quota check failed");
-                    }
-                    Ok((true, _)) => {}
-                }
-            }
-            if quota.tpm_limit > 0 {
-                let tpm_limit = quota.tpm_limit as u64;
-                team_tpm_limit = Some(tpm_limit);
-                match limiter
-                    .check_tpm(&auth.team_id, tpm_limit, estimated_tokens)
-                    .await
-                {
-                    Ok(false) => {
-                        return Err(ProxyError {
-                            error: "Team TPM quota exceeded".to_string(),
-                            code: 429,
-                        });
-                    }
-                    Err(e) => {
-                        tracing::warn!(team_id = %auth.team_id, error = %e, "TPM quota check failed");
-                    }
-                    Ok(true) => {}
-                }
-            }
-        }
-    }
-
-    // Enforce per-key RPM / TPM limits
-    if let Some(ref limiter) = state.rate_limiter {
-        if let Some(key_rpm) = auth.rpm_limit {
-            if key_rpm > 0 {
-                match limiter
-                    .check_rpm(&format!("key:{}", auth.api_key_id), key_rpm as u64)
-                    .await
-                {
-                    Ok((false, _)) => {
-                        return Err(ProxyError {
-                            error: "API key RPM limit exceeded".to_string(),
-                            code: 429,
-                        });
-                    }
-                    Err(e) => {
-                        tracing::warn!(api_key_id = %auth.api_key_id, error = %e, "Key RPM check failed");
-                    }
-                    Ok((true, _)) => {}
-                }
-            }
-        }
-        if let Some(key_tpm) = auth.tpm_limit {
-            if key_tpm > 0 {
-                match limiter
-                    .check_tpm(
-                        &format!("key:{}", auth.api_key_id),
-                        key_tpm as u64,
-                        estimated_tokens,
-                    )
-                    .await
-                {
-                    Ok(false) => {
-                        return Err(ProxyError {
-                            error: "API key TPM limit exceeded".to_string(),
-                            code: 429,
-                        });
-                    }
-                    Err(e) => {
-                        tracing::warn!(api_key_id = %auth.api_key_id, error = %e, "Key TPM check failed");
-                    }
-                    Ok(true) => {}
-                }
-            }
-        }
-    }
+    let team_tpm_limit = proxy::check_quotas(&state, &auth, estimated_tokens).await?;
 
     // 3. Load active deployments from database
     let mut deployments = state
