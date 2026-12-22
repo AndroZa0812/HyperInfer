@@ -2396,17 +2396,114 @@ struct WebEventSink {
     workspace_root: std::path::PathBuf,
 }
 
+/// Pure agent-event arms shared by the REST stream and the ACP extension
+/// updates. Events owned by a transport (standard ACP updates) or carrying
+/// sink side effects stay out and return `None`.
+pub(crate) fn web_event(event: &AgentEvent) -> Option<WebStreamEvent> {
+    match event {
+        AgentEvent::PhaseChanged { phase, detail } => Some(WebStreamEvent::PhaseChanged {
+            phase: phase.as_str().to_string(),
+            label: phase.format_label(detail.as_deref()),
+            detail: detail.clone(),
+        }),
+        AgentEvent::StepStarted { step } => Some(WebStreamEvent::StepStarted { step: *step }),
+        AgentEvent::ToolApprovalChecked {
+            tool_call,
+            reason,
+            approved,
+        } => Some(WebStreamEvent::ToolApprovalResolved {
+            approval_id: tool_call.id.clone(),
+            tool_name: tool_call.name.clone(),
+            approved: *approved,
+            reason: reason.clone(),
+        }),
+        AgentEvent::ContextCompacted {
+            tokens_before,
+            tokens_after,
+        } => Some(WebStreamEvent::ContextCompacted {
+            tokens_before: *tokens_before,
+            tokens_after: *tokens_after,
+        }),
+        AgentEvent::CostLimitExceeded {
+            current_cost_usd,
+            max_cost_usd,
+        } => Some(WebStreamEvent::CostLimitExceeded {
+            current_cost_usd: *current_cost_usd,
+            max_cost_usd: *max_cost_usd,
+        }),
+        AgentEvent::SubagentStarted {
+            id,
+            role,
+            profile,
+            model,
+            ..
+        } => Some(WebStreamEvent::SubagentUpdate {
+            id: id.clone(),
+            role: role.clone(),
+            status: "started".to_string(),
+            summary: format!("{:?} on {}", profile, model),
+        }),
+        AgentEvent::SubagentCompleted {
+            id,
+            role,
+            profile,
+            steps_taken,
+            is_error,
+            ..
+        } => Some(WebStreamEvent::SubagentUpdate {
+            id: id.clone(),
+            role: role.clone(),
+            status: if *is_error { "failed" } else { "completed" }.to_string(),
+            summary: format!("{:?} in {} steps", profile, steps_taken),
+        }),
+        _ => None,
+    }
+}
+
+/// The phase line and the gate payload sent when a verification run
+/// finishes, shared by the REST sink and the ACP extension updates.
+pub(crate) fn verification_gates_events(
+    results: &[crate::gates::GateResult],
+    all_passed: bool,
+) -> [WebStreamEvent; 2] {
+    let failed = results.iter().filter(|g| !g.passed).count();
+    let label = if all_passed {
+        format!("All {} verification gate(s) passed", results.len())
+    } else {
+        format!(
+            "{} of {} verification gate(s) failed",
+            failed,
+            results.len()
+        )
+    };
+    [
+        WebStreamEvent::PhaseChanged {
+            phase: "verification".to_string(),
+            label,
+            detail: None,
+        },
+        WebStreamEvent::VerificationGatesCompleted {
+            results: results.to_vec(),
+            all_passed,
+            repair_prompt: if all_passed {
+                None
+            } else {
+                Some(crate::gates::format_repair_prompt(results))
+            },
+        },
+    ]
+}
+
 impl EventSink for WebEventSink {
     fn on_event(&self, event: &AgentEvent) {
+        // Pure, transport-neutral arms live in `web_event`; the ACP
+        // extension updates send exactly the same payloads.
+        if let Some(ev) = web_event(event) {
+            let _ = self.tx.send(ev);
+            return;
+        }
         match event {
             AgentEvent::TurnStarted { .. } => {}
-            AgentEvent::PhaseChanged { phase, detail } => {
-                let _ = self.tx.send(WebStreamEvent::PhaseChanged {
-                    phase: phase.as_str().to_string(),
-                    label: phase.format_label(detail.as_deref()),
-                    detail: detail.clone(),
-                });
-            }
             AgentEvent::ToolStarted { tool_call, target } => {
                 let _ = self.tx.send(WebStreamEvent::ToolStarted {
                     tool_name: tool_call.name.clone(),
@@ -2414,27 +2511,12 @@ impl EventSink for WebEventSink {
                     arguments: tool_call.arguments.clone(),
                 });
             }
-            AgentEvent::StepStarted { step } => {
-                let _ = self.tx.send(WebStreamEvent::StepStarted { step: *step });
-            }
             AgentEvent::AssistantDelta { text } => {
                 let _ = self
                     .tx
                     .send(WebStreamEvent::AssistantDelta { text: text.clone() });
             }
             AgentEvent::AssistantResponse { .. } => {}
-            AgentEvent::ToolApprovalChecked {
-                tool_call,
-                reason,
-                approved,
-            } => {
-                let _ = self.tx.send(WebStreamEvent::ToolApprovalResolved {
-                    approval_id: tool_call.id.clone(),
-                    tool_name: tool_call.name.clone(),
-                    approved: *approved,
-                    reason: reason.clone(),
-                });
-            }
             AgentEvent::ToolExecuted { tool_call, output } => {
                 let exit_code =
                     extract_bash_exit_code(&tool_call.name, &output.content, output.is_error);
@@ -2479,90 +2561,18 @@ impl EventSink for WebEventSink {
                     }
                 }
             }
-            AgentEvent::ContextCompacted {
-                tokens_before,
-                tokens_after,
-            } => {
-                let _ = self.tx.send(WebStreamEvent::ContextCompacted {
-                    tokens_before: *tokens_before,
-                    tokens_after: *tokens_after,
-                });
-            }
             AgentEvent::TurnCompleted { .. } => {}
-            AgentEvent::CostLimitExceeded {
-                current_cost_usd,
-                max_cost_usd,
-            } => {
-                let _ = self.tx.send(WebStreamEvent::CostLimitExceeded {
-                    current_cost_usd: *current_cost_usd,
-                    max_cost_usd: *max_cost_usd,
-                });
-            }
+            AgentEvent::SteerApplied { .. } => {}
+            AgentEvent::SteerDiscarded { .. } => {}
             AgentEvent::VerificationGatesCompleted {
                 results,
                 all_passed,
             } => {
-                let failed = results.iter().filter(|g| !g.passed).count();
-                let label = if *all_passed {
-                    format!("All {} verification gate(s) passed", results.len())
-                } else {
-                    format!(
-                        "{} of {} verification gate(s) failed",
-                        failed,
-                        results.len()
-                    )
-                };
-                let _ = self.tx.send(WebStreamEvent::PhaseChanged {
-                    phase: "verification".to_string(),
-                    label,
-                    detail: None,
-                });
-                let _ = self.tx.send(WebStreamEvent::VerificationGatesCompleted {
-                    results: results.clone(),
-                    all_passed: *all_passed,
-                    repair_prompt: if *all_passed {
-                        None
-                    } else {
-                        Some(crate::gates::format_repair_prompt(results))
-                    },
-                });
+                for ev in verification_gates_events(results, *all_passed) {
+                    let _ = self.tx.send(ev);
+                }
             }
-            AgentEvent::SteerApplied { .. } => {}
-            AgentEvent::SteerDiscarded { .. } => {}
-            AgentEvent::SubagentStarted {
-                id,
-                role,
-                profile,
-                model,
-                ..
-            } => {
-                self.tx
-                    .send(WebStreamEvent::SubagentUpdate {
-                        id: id.clone(),
-                        role: role.clone(),
-                        status: "started".to_string(),
-                        summary: format!("{:?} on {}", profile, model),
-                    })
-                    .ok();
-            }
-            AgentEvent::SubagentCompleted {
-                id,
-                role,
-                profile,
-                steps_taken,
-                is_error,
-                ..
-            } => {
-                let status = if *is_error { "failed" } else { "completed" };
-                self.tx
-                    .send(WebStreamEvent::SubagentUpdate {
-                        id: id.clone(),
-                        role: role.clone(),
-                        status: status.to_string(),
-                        summary: format!("{:?} in {} steps", profile, steps_taken),
-                    })
-                    .ok();
-            }
+            _ => {}
         }
     }
 }
@@ -6605,5 +6615,33 @@ mod tests {
         let resolved = source.resolve(&id).await.expect("resolvable");
         assert!(resolved.turn.begin().is_some(), "turn is free again");
         resolved.turn.end();
+    }
+
+    #[test]
+    fn web_event_maps_pure_events_only() {
+        let ev = crate::agent::AgentEvent::StepStarted { step: 3 };
+        assert!(matches!(
+            web_event(&ev),
+            Some(WebStreamEvent::StepStarted { step: 3 })
+        ));
+        let delta = crate::agent::AgentEvent::AssistantDelta { text: "hi".into() };
+        assert!(web_event(&delta).is_none());
+    }
+
+    #[test]
+    fn verification_gates_events_emits_phase_then_gates() {
+        let events = verification_gates_events(&[], true);
+        assert!(matches!(
+            &events[0],
+            WebStreamEvent::PhaseChanged { phase, .. } if phase == "verification"
+        ));
+        assert!(matches!(
+            &events[1],
+            WebStreamEvent::VerificationGatesCompleted {
+                all_passed: true,
+                repair_prompt: None,
+                ..
+            }
+        ));
     }
 }
