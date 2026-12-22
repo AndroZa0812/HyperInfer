@@ -374,8 +374,10 @@ mod tests {
         assert_eq!(decoded.len(), 12);
 
         let values: Vec<f32> = decoded
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         assert_eq!(values, vec![1.0, 2.0, 3.0]);
     }
