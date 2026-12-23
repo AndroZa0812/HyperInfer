@@ -66,7 +66,11 @@ impl LocalSqliteMemoryStore {
         )
         .map_err(MemoryError::Sqlite)?;
 
-        conn.execute_batch(
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(MemoryError::Sqlite)?;
+        if version < 1 {
+            conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS memories (
                 id            TEXT PRIMARY KEY,
                 scope         TEXT NOT NULL CHECK (scope IN ('user','repo','team')),
@@ -103,8 +107,9 @@ impl LocalSqliteMemoryStore {
         )
         .map_err(MemoryError::Sqlite)?;
 
-        conn.execute("PRAGMA user_version = 1", [])
-            .map_err(MemoryError::Sqlite)?;
+            conn.execute("PRAGMA user_version = 1", [])
+                .map_err(MemoryError::Sqlite)?;
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -334,7 +339,7 @@ impl MemoryStore for LocalSqliteMemoryStore {
                     )?;
                 let expired: i64 = conn
                     .query_row(
-                        "SELECT COUNT(*) FROM memories WHERE scope = ? AND valid_to IS NOT NULL",
+                        "SELECT COUNT(*) FROM memories WHERE scope = ? AND (valid_to IS NOT NULL OR status = 'expired')",
                         [scope.as_str()],
                         |r| r.get(0),
                     )?;

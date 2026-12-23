@@ -75,6 +75,10 @@ fn read_file_with_budget(path: &Path, remaining_tokens: usize) -> Option<String>
         }
     };
 
+    if raw.trim().is_empty() {
+        return None;
+    }
+
     if estimate_tokens(&raw) <= remaining_tokens {
         return Some(raw);
     }
@@ -150,6 +154,15 @@ mod tests {
         let section = mem.render_section().unwrap();
         assert!(section.starts_with("## Persistent Memory"));
         assert!(section.find("user prefs").unwrap() < section.find("repo rules").unwrap());
+    }
+
+    #[test]
+    fn blank_file_is_skipped() {
+        let ws = TempDir::new().unwrap();
+        write(&ws.path().join(".hypercode/MEMORY.md"), "  \n\n");
+        let mem = Tier0Memory::load_with_user_root(None, ws.path(), 800);
+        assert!(mem.is_empty());
+        assert_eq!(mem.render_section(), None);
     }
 
     #[test]

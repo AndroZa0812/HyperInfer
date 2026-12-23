@@ -52,6 +52,24 @@ fn in_memory_store_has_fts5() {
         .unwrap();
 }
 
+#[test]
+fn open_does_not_downgrade_a_newer_user_version() {
+    let tmp = TempDir::new().unwrap();
+    let path = default_memory_db_path(tmp.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE sentinel (x INTEGER); PRAGMA user_version = 2;")
+            .unwrap();
+    }
+    let store = LocalSqliteMemoryStore::open(&path).unwrap();
+    let conn = store.conn_for_tests();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+}
+
 #[tokio::test]
 async fn save_and_get_roundtrip() {
     let store = LocalSqliteMemoryStore::in_memory().unwrap();

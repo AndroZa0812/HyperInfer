@@ -93,6 +93,7 @@ impl SubagentConfig {
 
 /// Memory subsystem settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct MemorySettings {
     pub enabled: bool,
     pub write_approval: bool,
@@ -2520,6 +2521,20 @@ mod tests {
         assert!(cfg.settings.memory.write_approval);
         assert_eq!(cfg.settings.memory.tier0_token_cap, 800);
         assert_eq!(cfg.settings.memory.remote_scopes, "repo,team");
+    }
+
+    #[test]
+    fn partial_memory_table_deserializes_with_defaults() {
+        let settings: HyperCodeSettings =
+            toml::from_str("[memory]\nembedding_model = \"text-embedding-3-small\"\n").unwrap();
+        assert_eq!(
+            settings.memory.embedding_model.as_deref(),
+            Some("text-embedding-3-small")
+        );
+        assert!(settings.memory.enabled);
+        assert!(settings.memory.write_approval);
+        assert_eq!(settings.memory.tier0_token_cap, 800);
+        assert_eq!(settings.memory.remote_scopes, "repo,team");
     }
 
     #[test]
