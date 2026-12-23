@@ -1355,10 +1355,13 @@
 				// the one-shot kind over an always-allow/always-reject.
 				const options = acpPermissionOptions.get(requestId) ?? [];
 				const wanted = approved ? 'allow' : 'reject';
+				// Never pick an arbitrary option: for a rejection that could
+				// be an allow option, turning Deny into an approval. An
+				// unoffered plain id fails closed on the server.
 				const optionId =
 					options.find((o) => o.kind === `${wanted}_once`)?.optionId ??
 					options.find((o) => o.kind?.startsWith(wanted))?.optionId ??
-					options[0]?.optionId ??
+					options.find((o) => o.optionId.includes(wanted))?.optionId ??
 					wanted;
 				// Keep the card (and its options) when the socket is gone:
 				// nothing was answered, so a retry can still use them.

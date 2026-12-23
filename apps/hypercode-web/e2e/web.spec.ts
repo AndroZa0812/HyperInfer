@@ -1736,7 +1736,9 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		test.setTimeout(60_000);
 		let initialized = false;
 		let permissionReply: any = null;
+		let denyReply: any = null;
 		let promptId: number | null = null;
+		let promptCount = 0;
 		await page.routeWebSocket('**/api/acp', (ws) => {
 			ws.onMessage((frame) => {
 				const msg = JSON.parse(frame.toString());
@@ -1749,27 +1751,41 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 				}
 				if (msg.method === 'session/prompt') {
 					promptId = msg.id;
+					promptCount++;
 					ws.send(
 						JSON.stringify({
 							jsonrpc: '2.0',
-							id: 888,
+							id: promptCount === 1 ? 888 : 889,
 							method: 'session/request_permission',
 							params: {
 								sessionId: msg.params.sessionId,
 								toolCall: { toolCallId: 'tc-2', title: 'write_file(notes.txt)' },
-								// Deliberately not the literal allow/reject ids, with
-								// the always-kind listed first: the one-shot kind
-								// must win by kind, not by array order.
-								options: [
-									{ optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' },
-									{ optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
-									{ optionId: 'reject_once', name: 'Reject', kind: 'reject_once' }
-								]
+								options:
+									promptCount === 1
+										? // Deliberately not the literal allow/reject ids,
+											// with the always-kind listed first: the
+											// one-shot kind must win by kind, not order.
+											[
+												{ optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' },
+												{ optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+												{ optionId: 'reject_once', name: 'Reject', kind: 'reject_once' }
+											]
+										: // No reject-kind option at all: a Deny must never
+											// be answered with an allow option.
+											[
+												{ optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+												{ optionId: 'mystery', name: 'Custom', kind: 'custom' }
+											]
 							}
 						})
 					);
 				} else if (msg.id === 888) {
 					permissionReply = msg;
+					ws.send(
+						JSON.stringify({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } })
+					);
+				} else if (msg.id === 889) {
+					denyReply = msg;
 					ws.send(
 						JSON.stringify({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } })
 					);
@@ -1792,6 +1808,15 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 			outcome: 'selected',
 			optionId: 'allow_once'
 		});
+
+		// Second turn: a Deny with no reject-kind option offered must fail
+		// closed, never pick one of the allow options.
+		await page.getByPlaceholder('Describe a task for HyperCode...').fill('Write another file');
+		await page.getByRole('button', { name: 'Send', exact: true }).click();
+		await expect(page.getByRole('button', { name: 'Approve' })).toBeVisible({ timeout: 5000 });
+		await page.getByRole('button', { name: 'Deny' }).click();
+		await expect.poll(() => denyReply, { timeout: 5000 }).not.toBeNull();
+		expect(denyReply.result.outcome.optionId).toBe('reject');
 	});
 
 	test('ACP (HYP-133): a server-resolved approval clears its ACP card', async ({ page }) => {
