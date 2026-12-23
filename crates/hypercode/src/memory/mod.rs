@@ -2,6 +2,7 @@ use async_trait::async_trait;
 
 pub mod rrf;
 pub mod sqlite;
+pub mod tier0;
 pub mod types;
 
 pub use sqlite::{default_memory_db_path, LocalSqliteMemoryStore};
