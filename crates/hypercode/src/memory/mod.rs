@@ -1,3 +1,4 @@
+pub mod rrf;
 pub mod types;
 
 pub use types::{
