@@ -1607,20 +1607,21 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 	test('ACP (HYP-132): a dropped socket surfaces the REST fallback banner', async ({ page }) => {
 		// Page load and turns are slow when the machine is loaded.
 		test.setTimeout(60_000);
-		let sessionGets = 0;
+		const sessionGetUrls: string[] = [];
 		await page.route('**/api/sessions/*', (route) => {
-			sessionGets++;
+			sessionGetUrls.push(route.request().url());
 			return route.continue();
 		});
 		const sockets: WebSocketRoute[] = [];
 		let initialized = false;
+		let promptSessionId: string | null = null;
 		await page.routeWebSocket('**/api/acp', (ws) => {
 			sockets.push(ws);
 			acpScript(
 				ws,
 				(msg) => {
 					// Keep the turn in flight: the socket drops underneath it.
-					void msg;
+					if (msg.method === 'session/prompt') promptSessionId = msg.params.sessionId;
 				},
 				() => {
 					initialized = true;
@@ -1638,13 +1639,15 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 			timeout: 5000
 		});
 
-		const getsBeforeDrop = sessionGets;
+		const getsBeforeDrop = sessionGetUrls.length;
 		sockets[0]?.close();
 		await expect(page.getByTestId('acp-reconnecting')).toBeVisible({ timeout: 5000 });
 		await expect(page.getByTestId('acp-reconnecting')).toContainText('REST');
 		// The dropped turn recovers the server transcript after it stops
 		// streaming (the onClose resync alone is skipped while streaming).
-		await expect.poll(() => sessionGets, { timeout: 5000 }).toBeGreaterThan(getsBeforeDrop);
+		await expect.poll(() => sessionGetUrls.length, { timeout: 5000 }).toBeGreaterThan(getsBeforeDrop);
+		// ...and it is the dropped turn's own session that gets recovered.
+		expect(sessionGetUrls.at(-1)).toContain(promptSessionId);
 	});
 
 	test('ACP (HYP-133): extension updates render and foreign sessions are ignored', async ({ page }) => {
@@ -1754,9 +1757,12 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 							params: {
 								sessionId: msg.params.sessionId,
 								toolCall: { toolCallId: 'tc-2', title: 'write_file(notes.txt)' },
-								// Deliberately not the literal allow/reject ids.
+								// Deliberately not the literal allow/reject ids, with
+								// the always-kind listed first: the one-shot kind
+								// must win by kind, not by array order.
 								options: [
 									{ optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' },
+									{ optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
 									{ optionId: 'reject_once', name: 'Reject', kind: 'reject_once' }
 								]
 							}
@@ -1784,7 +1790,7 @@ test.describe('HyperCode Web UI (HYP-75)', () => {
 		await expect.poll(() => permissionReply, { timeout: 5000 }).not.toBeNull();
 		expect(permissionReply.result.outcome).toEqual({
 			outcome: 'selected',
-			optionId: 'allow_always'
+			optionId: 'allow_once'
 		});
 	});
 

@@ -294,6 +294,9 @@
 					handleAcpEvent(event);
 				},
 				onPermission: (req) => {
+					// Same rule as other ACP events: a background session's
+					// request must not surface in the active view.
+					if (req.sessionId !== activeSessionId) return;
 					acpPermissionOptions.set(req.requestId, req.options);
 					pendingApprovals = [
 						...pendingApprovals,
@@ -341,7 +344,7 @@
 			const session = await webApi.getSession(sid);
 			if (destroyed || activeSessionId !== sid || streaming) return;
 			messages = session.messages;
-			commandLogs = [];
+			commandLogs = session.command_logs;
 			activeToolEvents = [];
 			streamingDelta = '';
 		} catch {
@@ -493,6 +496,7 @@
 		const seq = ++selectSeq;
 		activeSessionId = id;
 		streamError = '';
+		acpPermissionOptions.clear();
 		try {
 			const detail: SessionDetail = await webApi.getSession(id);
 			if (seq !== selectSeq) return;
@@ -894,7 +898,9 @@
 				phaseStartedAt = 0;
 				elapsedSeconds = 0;
 				activeToolRun = null;
-				if (streamingDelta) {
+				// The user may have switched sessions mid-turn: never append
+				// this turn's partial reply into another session's transcript.
+				if (streamingDelta && activeSessionId === sid) {
 					messages = [
 						...messages,
 						{
@@ -927,10 +933,11 @@
 			elapsedSeconds = 0;
 			activeToolRun = null;
 			pendingApprovals = [];
+			acpPermissionOptions.clear();
 			// The socket died mid-turn: onClose's resync was skipped while the
 			// turn was streaming, so recover the server transcript now.
-			if (overAcp && !acp?.isConnected && activeSessionId) {
-				await resyncSession(activeSessionId);
+			if (overAcp && !acp?.isConnected && sid) {
+				await resyncSession(sid);
 			}
 		}
 	}
@@ -1351,11 +1358,13 @@
 				const optionId =
 					options.find((o) => o.kind === `${wanted}_once`)?.optionId ??
 					options.find((o) => o.kind?.startsWith(wanted))?.optionId ??
+					options[0]?.optionId ??
 					wanted;
-				acpPermissionOptions.delete(requestId);
-				// Keep the card when the socket is gone: nothing was answered.
+				// Keep the card (and its options) when the socket is gone:
+				// nothing was answered, so a retry can still use them.
 				const sent = acp?.respondPermission(requestId, optionId);
 				if (!sent) return;
+				acpPermissionOptions.delete(requestId);
 			} else {
 				await webApi.resolveApproval(approvalId, approved);
 			}
