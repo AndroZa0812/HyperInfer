@@ -194,3 +194,68 @@ fn match_query_quotes_every_token() {
     assert_eq!(build_fts_match_query("   "), None);
     assert_eq!(build_fts_match_query("\"*("), None);
 }
+
+#[tokio::test]
+async fn clear_soft_expires_current_rows() {
+    let store = LocalSqliteMemoryStore::in_memory().unwrap();
+    store.save(draft("a", MemoryScope::Repo)).await.unwrap();
+    store.save(draft("b", MemoryScope::Repo)).await.unwrap();
+    store.save(draft("c", MemoryScope::User)).await.unwrap();
+
+    let cleared = store.clear(MemoryScope::Repo, false).await.unwrap();
+    assert_eq!(cleared, 2);
+
+    let current = store
+        .list(Some(MemoryScope::Repo), false, 10)
+        .await
+        .unwrap();
+    assert!(current.is_empty());
+
+    let history = store.list(Some(MemoryScope::Repo), true, 10).await.unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history.iter().all(|m| m.status == MemoryStatus::Expired));
+
+    let user = store
+        .list(Some(MemoryScope::User), false, 10)
+        .await
+        .unwrap();
+    assert_eq!(user.len(), 1);
+}
+
+#[tokio::test]
+async fn clear_purge_removes_expired_history() {
+    let store = LocalSqliteMemoryStore::in_memory().unwrap();
+    let old = store.save(draft("old", MemoryScope::Repo)).await.unwrap();
+    let mut d = draft("new", MemoryScope::Repo);
+    d.supersedes = Some(old.id);
+    store.save(d).await.unwrap();
+
+    let purged = store.clear(MemoryScope::Repo, true).await.unwrap();
+    assert_eq!(purged, 1);
+
+    let all = store.list(Some(MemoryScope::Repo), true, 10).await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].content, "new");
+}
+
+#[tokio::test]
+async fn stats_reports_per_scope_counts() {
+    let store = LocalSqliteMemoryStore::in_memory().unwrap();
+    let old = store.save(draft("old", MemoryScope::Repo)).await.unwrap();
+    let mut d = draft("new", MemoryScope::Repo);
+    d.supersedes = Some(old.id);
+    store.save(d).await.unwrap();
+    store
+        .save(draft("user pref", MemoryScope::User))
+        .await
+        .unwrap();
+
+    let s = store.stats().await.unwrap();
+    let repo = s.per_scope.get(&MemoryScope::Repo).unwrap();
+    assert_eq!(repo.current, 1);
+    assert_eq!(repo.expired, 1);
+    let user = s.per_scope.get(&MemoryScope::User).unwrap();
+    assert_eq!(user.current, 1);
+    assert_eq!(s.embedded, 0);
+    assert!(s.db_size_bytes > 0);
+}

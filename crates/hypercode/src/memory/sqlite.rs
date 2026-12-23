@@ -1,6 +1,6 @@
 use super::{
     MemoryDraft, MemoryError, MemoryHit, MemoryRecord, MemoryScope, MemorySource, MemoryStats,
-    MemoryStatus, MemoryStore,
+    MemoryStatus, MemoryStore, ScopeStats,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -19,7 +19,6 @@ pub fn default_memory_db_path(workspace_root: &Path) -> PathBuf {
 #[derive(Clone)]
 pub struct LocalSqliteMemoryStore {
     conn: Arc<Mutex<Connection>>,
-    #[allow(dead_code)]
     path: Option<PathBuf>,
 }
 
@@ -292,12 +291,98 @@ impl MemoryStore for LocalSqliteMemoryStore {
         .map_err(join_error)?
     }
 
-    async fn clear(&self, _scope: MemoryScope, _purge_history: bool) -> Result<usize, MemoryError> {
-        unimplemented!("implemented in the next task")
+    async fn clear(&self, scope: MemoryScope, purge_history: bool) -> Result<usize, MemoryError> {
+        let conn = self.conn.clone();
+        let scope = scope.as_str().to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|_| MemoryError::LockPoisoned)?;
+            let now = Utc::now().to_rfc3339();
+
+            if purge_history {
+                let result = conn.execute(
+                    "DELETE FROM memories WHERE scope = ? AND (valid_to IS NOT NULL OR status = 'expired')",
+                    [&scope],
+                )?;
+                Ok(result)
+            } else {
+                let result = conn.execute(
+                    "UPDATE memories SET valid_to = ?, status = 'expired', updated_at = ? WHERE scope = ? AND valid_to IS NULL AND status = 'active'",
+                    (&now, &now, &scope),
+                )?;
+                Ok(result)
+            }
+        })
+        .await
+        .map_err(join_error)?
     }
 
     async fn stats(&self) -> Result<MemoryStats, MemoryError> {
-        unimplemented!("implemented in the next task")
+        let conn = self.conn.clone();
+        let path = self.path.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|_| MemoryError::LockPoisoned)?;
+
+            let mut per_scope = std::collections::BTreeMap::new();
+            for scope in [MemoryScope::User, MemoryScope::Repo, MemoryScope::Team] {
+                let current: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM memories WHERE scope = ? AND valid_to IS NULL AND status = 'active'",
+                        [scope.as_str()],
+                        |r| r.get(0),
+                    )?;
+                let expired: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM memories WHERE scope = ? AND valid_to IS NOT NULL",
+                        [scope.as_str()],
+                        |r| r.get(0),
+                    )?;
+                let pending: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM memories WHERE scope = ? AND status = 'pending_approval'",
+                        [scope.as_str()],
+                        |r| r.get(0),
+                    )?;
+                per_scope.insert(
+                    scope,
+                    ScopeStats {
+                        current: current as usize,
+                        expired: expired as usize,
+                        pending: pending as usize,
+                    },
+                );
+            }
+
+            let embedded: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM memories WHERE embedding IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )?;
+
+            let db_size_bytes = match &path {
+                Some(p) => fs::metadata(p)
+                    .map(|m| m.len())
+                    .unwrap_or(0),
+                None => {
+                    let page_count: i64 = conn
+                        .query_row("PRAGMA page_count", [], |r| r.get(0))?;
+                    let page_size: i64 = conn
+                        .query_row("PRAGMA page_size", [], |r| r.get(0))?;
+                    (page_count * page_size) as u64
+                }
+            };
+
+            Ok(MemoryStats {
+                per_scope,
+                embedded: embedded as usize,
+                db_size_bytes,
+                last_embedding_error: None,
+            })
+        })
+        .await
+        .map_err(join_error)?
     }
 }
 
