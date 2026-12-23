@@ -1,4 +1,4 @@
-use super::sqlite::{default_memory_db_path, LocalSqliteMemoryStore};
+use super::sqlite::{build_fts_match_query, default_memory_db_path, LocalSqliteMemoryStore};
 use super::{MemoryDraft, MemoryError, MemoryScope, MemoryStatus, MemoryStore};
 use tempfile::TempDir;
 
@@ -112,4 +112,85 @@ async fn save_rejects_empty_and_oversized_content() {
         store.save(draft(&huge, MemoryScope::Repo)).await,
         Err(MemoryError::InvalidContent(_))
     ));
+}
+
+#[tokio::test]
+async fn search_ranks_fts_matches_and_filters_scope() {
+    let store = LocalSqliteMemoryStore::in_memory().unwrap();
+    store
+        .save(draft("cargo test runs the suite", MemoryScope::Repo))
+        .await
+        .unwrap();
+    store
+        .save(draft("cargo build compiles", MemoryScope::Repo))
+        .await
+        .unwrap();
+    store
+        .save(draft("cargo test in another scope", MemoryScope::User))
+        .await
+        .unwrap();
+
+    let hits = store
+        .search("cargo test", Some(MemoryScope::Repo), 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].record.content, "cargo test runs the suite");
+    assert!(hits.iter().all(|h| h.record.scope == MemoryScope::Repo));
+    assert!(hits[0].snippet.is_some());
+}
+
+#[tokio::test]
+async fn search_survives_fts_operators_and_punctuation() {
+    let store = LocalSqliteMemoryStore::in_memory().unwrap();
+    store
+        .save(draft("handles \"quoted\" text", MemoryScope::Repo))
+        .await
+        .unwrap();
+    for q in ["\"", "*", "-", "AND", "(", "NEAR(foo bar)", "quoted"] {
+        let _ = store
+            .search(q, None, 10)
+            .await
+            .expect("query must not error");
+    }
+}
+
+#[tokio::test]
+async fn search_excludes_expired_and_pending_rows() {
+    let store = LocalSqliteMemoryStore::in_memory().unwrap();
+    let old = store
+        .save(draft("alpha fact", MemoryScope::Repo))
+        .await
+        .unwrap();
+    let mut d = draft("alpha fact v2", MemoryScope::Repo);
+    d.supersedes = Some(old.id);
+    store.save(d).await.unwrap();
+    let hits = store.search("alpha", None, 10).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].record.content.ends_with("v2"));
+}
+
+#[tokio::test]
+async fn two_connections_write_concurrently() {
+    let tmp = TempDir::new().unwrap();
+    let a = LocalSqliteMemoryStore::open_default(tmp.path()).unwrap();
+    let b = LocalSqliteMemoryStore::open_default(tmp.path()).unwrap();
+    let (ra, rb) = tokio::join!(
+        a.save(draft("from a", MemoryScope::Repo)),
+        b.save(draft("from b", MemoryScope::Repo)),
+    );
+    ra.unwrap();
+    rb.unwrap();
+    let all = a.list(Some(MemoryScope::Repo), false, 10).await.unwrap();
+    assert_eq!(all.len(), 2);
+}
+
+#[test]
+fn match_query_quotes_every_token() {
+    assert_eq!(
+        build_fts_match_query("cargo test").as_deref(),
+        Some("\"cargo\" OR \"test\"*")
+    );
+    assert_eq!(build_fts_match_query("   "), None);
+    assert_eq!(build_fts_match_query("\"*("), None);
 }

@@ -124,11 +124,61 @@ impl LocalSqliteMemoryStore {
 impl MemoryStore for LocalSqliteMemoryStore {
     async fn search(
         &self,
-        _query: &str,
-        _scope: Option<MemoryScope>,
-        _limit: usize,
+        query: &str,
+        scope: Option<MemoryScope>,
+        limit: usize,
     ) -> Result<Vec<MemoryHit>, MemoryError> {
-        unimplemented!("implemented in the next task")
+        let match_query = match build_fts_match_query(query) {
+            Some(q) => q,
+            None => return Ok(vec![]),
+        };
+
+        let conn = self.conn.clone();
+        let scope = scope.map(|s| s.as_str().to_string());
+
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|_| MemoryError::LockPoisoned)?;
+
+            let mut sql =
+                "SELECT m.id, m.scope, m.content, m.tags, m.source, m.repo_id, m.status, \
+                 m.embedding, m.embedding_model, m.embedding_dim, m.embedded_at, \
+                 m.valid_from, m.valid_to, m.superseded_by, m.created_at, m.updated_at, \
+                 snippet(memories_fts, 0, '[', ']', '…', 12), -bm25(memories_fts)
+                 FROM memories m
+                 JOIN memories_fts ON m.rowid = memories_fts.rowid
+                 WHERE memories_fts MATCH ?
+                   AND m.valid_to IS NULL
+                   AND m.status = 'active'"
+                    .to_string();
+            let mut values: Vec<rusqlite::types::Value> = vec![match_query.into()];
+
+            if let Some(scope) = scope {
+                sql.push_str(" AND m.scope = ?");
+                values.push(scope.into());
+            }
+
+            sql.push_str(" ORDER BY bm25(memories_fts) LIMIT ?");
+            values.push((limit as i64).into());
+
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
+            let mut hits = Vec::new();
+
+            while let Some(row) = rows.next()? {
+                let record = row_to_record(row)?;
+                let snippet: Option<String> = row.get(16)?;
+                let score: f64 = row.get(17)?;
+                hits.push(MemoryHit {
+                    record,
+                    score,
+                    snippet,
+                });
+            }
+
+            Ok(hits)
+        })
+        .await
+        .map_err(join_error)?
     }
 
     async fn save(&self, draft: MemoryDraft) -> Result<MemoryRecord, MemoryError> {
@@ -150,7 +200,7 @@ impl MemoryStore for LocalSqliteMemoryStore {
 
         tokio::task::spawn_blocking(move || {
             let mut conn = conn.lock().map_err(|_| MemoryError::LockPoisoned)?;
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
             if let Some(old_id) = draft.supersedes.as_deref() {
                 let current = tx
@@ -259,6 +309,30 @@ const SELECT_COLUMNS: &str = "id, scope, content, tags, source, repo_id, status,
 
 fn join_error(err: tokio::task::JoinError) -> MemoryError {
     MemoryError::Io(std::io::Error::other(format!("memory task failed: {err}")))
+}
+
+/// Build an FTS5 MATCH query from raw user input.
+///
+/// Splits on whitespace, strips FTS operator characters from each token,
+/// wraps surviving tokens in double quotes, joins with ` OR `, and appends
+/// a wildcard `*` to the last token. Returns `None` if no tokens survive.
+pub fn build_fts_match_query(raw: &str) -> Option<String> {
+    let mut tokens = Vec::new();
+    for token in raw.split_whitespace() {
+        let cleaned: String = token
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+            .collect();
+        if !cleaned.is_empty() {
+            tokens.push(cleaned);
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let quoted: Vec<String> = tokens.iter().map(|t| format!("\"{t}\"")).collect();
+    let joined = quoted.join(" OR ");
+    Some(format!("{joined}*"))
 }
 
 fn fetch_one(conn: &Connection, id: &str) -> Result<Option<MemoryRecord>, MemoryError> {
