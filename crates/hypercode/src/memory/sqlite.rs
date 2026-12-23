@@ -1,8 +1,14 @@
-use super::MemoryError;
-use rusqlite::Connection;
+use super::{
+    MemoryDraft, MemoryError, MemoryHit, MemoryRecord, MemoryScope, MemorySource, MemoryStats,
+    MemoryStatus, MemoryStore,
+};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, Row};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 
 /// Default path for the local memory database: `<workspace>/.hypercode/memory.db`.
 pub fn default_memory_db_path(workspace_root: &Path) -> PathBuf {
@@ -12,8 +18,6 @@ pub fn default_memory_db_path(workspace_root: &Path) -> PathBuf {
 /// Local SQLite-backed memory store with WAL, FTS5, and temporal validity.
 #[derive(Clone)]
 pub struct LocalSqliteMemoryStore {
-    // Consumed by the MemoryStore implementation in the next task.
-    #[allow(dead_code)]
     conn: Arc<Mutex<Connection>>,
     #[allow(dead_code)]
     path: Option<PathBuf>,
@@ -114,4 +118,205 @@ impl LocalSqliteMemoryStore {
     pub(crate) fn conn_for_tests(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().expect("connection lock poisoned")
     }
+}
+
+#[async_trait]
+impl MemoryStore for LocalSqliteMemoryStore {
+    async fn search(
+        &self,
+        _query: &str,
+        _scope: Option<MemoryScope>,
+        _limit: usize,
+    ) -> Result<Vec<MemoryHit>, MemoryError> {
+        unimplemented!("implemented in the next task")
+    }
+
+    async fn save(&self, draft: MemoryDraft) -> Result<MemoryRecord, MemoryError> {
+        if draft.content.trim().is_empty() {
+            return Err(MemoryError::InvalidContent(
+                "content must not be empty".to_string(),
+            ));
+        }
+        if draft.content.len() > MAX_CONTENT_BYTES {
+            return Err(MemoryError::InvalidContent(format!(
+                "content exceeds the {MAX_CONTENT_BYTES} byte limit"
+            )));
+        }
+
+        let conn = self.conn.clone();
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let tags = serde_json::to_string(&draft.tags)?;
+
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().map_err(|_| MemoryError::LockPoisoned)?;
+            let tx = conn.transaction()?;
+
+            if let Some(old_id) = draft.supersedes.as_deref() {
+                let current = tx
+                    .query_row(
+                        "SELECT 1 FROM memories WHERE id = ? AND valid_to IS NULL AND status = 'active'",
+                        [old_id],
+                        |_| Ok(()),
+                    )
+                    .optional()?;
+                if current.is_none() {
+                    return Err(MemoryError::NotFound(format!(
+                        "memory {old_id} not found or not current"
+                    )));
+                }
+            }
+
+            tx.execute(
+                "INSERT INTO memories (id, scope, content, tags, source, status, valid_from, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, 'local', 'active', ?, ?, ?)",
+                (
+                    &id,
+                    draft.scope.as_str(),
+                    &draft.content,
+                    &tags,
+                    &now,
+                    &now,
+                    &now,
+                ),
+            )?;
+
+            if let Some(old_id) = draft.supersedes.as_deref() {
+                tx.execute(
+                    "UPDATE memories SET valid_to = ?, superseded_by = ?, updated_at = ? WHERE id = ?",
+                    (&now, &id, &now, old_id),
+                )?;
+            }
+
+            tx.commit()?;
+
+            fetch_one(&conn, &id)?.ok_or_else(|| MemoryError::NotFound(id.clone()))
+        })
+        .await
+        .map_err(join_error)?
+    }
+
+    async fn list(
+        &self,
+        scope: Option<MemoryScope>,
+        include_expired: bool,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>, MemoryError> {
+        let conn = self.conn.clone();
+        let scope = scope.map(|s| s.as_str().to_string());
+
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|_| MemoryError::LockPoisoned)?;
+            let mut sql = format!("SELECT {SELECT_COLUMNS} FROM memories WHERE 1 = 1");
+            let mut values: Vec<rusqlite::types::Value> = Vec::new();
+            if !include_expired {
+                sql.push_str(" AND valid_to IS NULL AND status = 'active'");
+            }
+            if let Some(scope) = scope {
+                sql.push_str(" AND scope = ?");
+                values.push(scope.into());
+            }
+            sql.push_str(" ORDER BY updated_at DESC LIMIT ?");
+            values.push((limit as i64).into());
+
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
+            let mut records = Vec::new();
+            while let Some(row) = rows.next()? {
+                records.push(row_to_record(row)?);
+            }
+            Ok(records)
+        })
+        .await
+        .map_err(join_error)?
+    }
+
+    async fn get(&self, id: &str) -> Result<Option<MemoryRecord>, MemoryError> {
+        let conn = self.conn.clone();
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|_| MemoryError::LockPoisoned)?;
+            fetch_one(&conn, &id)
+        })
+        .await
+        .map_err(join_error)?
+    }
+
+    async fn clear(&self, _scope: MemoryScope, _purge_history: bool) -> Result<usize, MemoryError> {
+        unimplemented!("implemented in the next task")
+    }
+
+    async fn stats(&self) -> Result<MemoryStats, MemoryError> {
+        unimplemented!("implemented in the next task")
+    }
+}
+
+const MAX_CONTENT_BYTES: usize = 32 * 1024;
+
+const SELECT_COLUMNS: &str = "id, scope, content, tags, source, repo_id, status, \
+     embedding, embedding_model, embedding_dim, embedded_at, valid_from, valid_to, \
+     superseded_by, created_at, updated_at";
+
+fn join_error(err: tokio::task::JoinError) -> MemoryError {
+    MemoryError::Io(std::io::Error::other(format!("memory task failed: {err}")))
+}
+
+fn fetch_one(conn: &Connection, id: &str) -> Result<Option<MemoryRecord>, MemoryError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SELECT_COLUMNS} FROM memories WHERE id = ?"
+    ))?;
+    let mut rows = stmt.query([id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(row_to_record(row)?)),
+        None => Ok(None),
+    }
+}
+
+fn row_to_record(row: &Row<'_>) -> Result<MemoryRecord, MemoryError> {
+    let id: String = row.get(0)?;
+    let scope = MemoryScope::parse_str(&row.get::<_, String>(1)?)?;
+    let content: String = row.get(2)?;
+    let tags: Vec<String> = serde_json::from_str(&row.get::<_, String>(3)?)?;
+    let source = match row.get::<_, String>(4)?.as_str() {
+        "remote" => MemorySource::Remote,
+        _ => MemorySource::Local,
+    };
+    let repo_id: Option<String> = row.get(5)?;
+    let status = MemoryStatus::parse_str(&row.get::<_, String>(6)?)?;
+    let has_embedding = row.get::<_, Option<Vec<u8>>>(7)?.is_some();
+    let embedding_model: Option<String> = row.get(8)?;
+    let embedding_dim: Option<u32> = row.get::<_, Option<i64>>(9)?.map(|d| d as u32);
+
+    fn timestamp(raw: &str) -> Result<DateTime<Utc>, MemoryError> {
+        DateTime::parse_from_rfc3339(raw)
+            .map(|dt| dt.with_timezone(&Utc))
+            .map_err(|e| MemoryError::InvalidContent(format!("invalid timestamp {raw:?}: {e}")))
+    }
+
+    let valid_from = timestamp(&row.get::<_, String>(11)?)?;
+    let valid_to = row
+        .get::<_, Option<String>>(12)?
+        .map(|raw| timestamp(&raw))
+        .transpose()?;
+    let superseded_by: Option<String> = row.get(13)?;
+    let created_at = timestamp(&row.get::<_, String>(14)?)?;
+    let updated_at = timestamp(&row.get::<_, String>(15)?)?;
+
+    Ok(MemoryRecord {
+        id,
+        scope,
+        content,
+        tags,
+        source,
+        repo_id,
+        status,
+        embedding_model,
+        embedding_dim,
+        has_embedding,
+        valid_from,
+        valid_to,
+        superseded_by,
+        created_at,
+        updated_at,
+    })
 }
