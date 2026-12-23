@@ -183,12 +183,14 @@ export class AcpClient {
 			case 'agent_message_chunk':
 				this.opts?.onUpdate({
 					type: 'assistant_delta',
+					sessionId: params.sessionId,
 					text: update.content.text
 				});
 				break;
 			case 'user_message_chunk':
 				this.opts?.onUpdate({
 					type: 'user_message',
+					sessionId: params.sessionId,
 					text: update.content.text
 				});
 				break;
@@ -197,6 +199,7 @@ export class AcpClient {
 				this.toolNames.set(update.toolCallId, name);
 				this.opts?.onUpdate({
 					type: 'tool_started',
+					sessionId: params.sessionId,
 					toolCallId: update.toolCallId,
 					toolName: name,
 					target
@@ -211,6 +214,7 @@ export class AcpClient {
 					.join('');
 				this.opts?.onUpdate({
 					type: 'tool_executed',
+					sessionId: params.sessionId,
 					toolCallId: update.toolCallId,
 					toolName: name,
 					output: text,

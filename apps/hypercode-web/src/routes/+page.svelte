@@ -71,6 +71,8 @@
 	let commandLogs = $state<WebToolExecution[]>([]);
 	let subagents = $state<SubagentStatusEntry[]>([]);
 	let pendingApprovals = $state<PendingApprovalInfo[]>([]);
+	/// Permission options per JSON-RPC request id (the reply must use one).
+	let acpPermissionOptions = new Map<number, Array<{ optionId: string; kind?: string }>>();
 
 	// ACP transport state
 	let acp = $state<AcpClient | null>(null);
@@ -292,6 +294,10 @@
 					handleAcpEvent(event);
 				},
 				onPermission: (req) => {
+					// Same rule as other ACP events: a background session's
+					// request must not surface in the active view.
+					if (req.sessionId !== activeSessionId) return;
+					acpPermissionOptions.set(req.requestId, req.options);
 					pendingApprovals = [
 						...pendingApprovals,
 						{
@@ -338,7 +344,7 @@
 			const session = await webApi.getSession(sid);
 			if (destroyed || activeSessionId !== sid || streaming) return;
 			messages = session.messages;
-			commandLogs = [];
+			commandLogs = session.command_logs;
 			activeToolEvents = [];
 			streamingDelta = '';
 		} catch {
@@ -347,6 +353,9 @@
 	}
 
 	function handleAcpEvent(event: AcpMappedEvent) {
+		// Only the active session may touch the shared chat state; a
+		// background or switched session must not bleed in.
+		if (event.sessionId !== activeSessionId) return;
 		switch (event.type) {
 			case 'assistant_delta':
 				streamingDelta = (streamingDelta || '') + event.text;
@@ -355,9 +364,6 @@
 				// Replay of user message during resync - ignore
 				break;
 			case 'hypercode_event':
-				// Only the active session may touch the shared panels; a
-				// background or switched session must not bleed in.
-				if (event.sessionId !== activeSessionId) break;
 				applyStreamEvent(event.event, event.sessionId);
 				break;
 			case 'tool_started':
@@ -490,6 +496,7 @@
 		const seq = ++selectSeq;
 		activeSessionId = id;
 		streamError = '';
+		acpPermissionOptions.clear();
 		try {
 			const detail: SessionDetail = await webApi.getSession(id);
 			if (seq !== selectSeq) return;
@@ -891,7 +898,9 @@
 				phaseStartedAt = 0;
 				elapsedSeconds = 0;
 				activeToolRun = null;
-				if (streamingDelta) {
+				// The user may have switched sessions mid-turn: never append
+				// this turn's partial reply into another session's transcript.
+				if (streamingDelta && activeSessionId === sid) {
 					messages = [
 						...messages,
 						{
@@ -924,6 +933,12 @@
 			elapsedSeconds = 0;
 			activeToolRun = null;
 			pendingApprovals = [];
+			acpPermissionOptions.clear();
+			// The socket died mid-turn: onClose's resync was skipped while the
+			// turn was streaming, so recover the server transcript now.
+			if (overAcp && !acp?.isConnected && sid) {
+				await resyncSession(sid);
+			}
 		}
 	}
 
@@ -1335,9 +1350,24 @@
 	async function decideApproval(approvalId: string, approved: boolean) {
 		try {
 			if (approvalId.startsWith('acp-')) {
-				// Keep the card when the socket is gone: nothing was answered.
-				const sent = acp?.respondPermission(Number(approvalId.slice(4)), approved ? 'allow' : 'reject');
+				const requestId = Number(approvalId.slice(4));
+				// Answer with an option the request actually offered, preferring
+				// the one-shot kind over an always-allow/always-reject.
+				const options = acpPermissionOptions.get(requestId) ?? [];
+				const wanted = approved ? 'allow' : 'reject';
+				// Never pick an arbitrary option: for a rejection that could
+				// be an allow option, turning Deny into an approval. An
+				// unoffered plain id fails closed on the server.
+				const optionId =
+					options.find((o) => o.kind === `${wanted}_once`)?.optionId ??
+					options.find((o) => o.kind?.startsWith(wanted))?.optionId ??
+					options.find((o) => o.optionId.includes(wanted))?.optionId ??
+					wanted;
+				// Keep the card (and its options) when the socket is gone:
+				// nothing was answered, so a retry can still use them.
+				const sent = acp?.respondPermission(requestId, optionId);
 				if (!sent) return;
+				acpPermissionOptions.delete(requestId);
 			} else {
 				await webApi.resolveApproval(approvalId, approved);
 			}
