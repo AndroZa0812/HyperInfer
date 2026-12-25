@@ -2371,7 +2371,14 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
 
     let (client, mut model) = build_client_and_model(&opts).await?;
 
-    let ws_context = WorkspaceContext::discover(&workspace_path);
+    let mut ws_context = WorkspaceContext::discover(&workspace_path);
+    if persisted.settings.memory.enabled {
+        ws_context.memory_files = crate::memory::tier0::Tier0Memory::load(
+            &workspace_path,
+            persisted.settings.memory.tier0_token_cap,
+        )
+        .files;
+    }
 
     let tool_ctx = tool_ctx.with_output_filter_config(OutputFilterConfig {
         use_rtk: opts.use_rtk,

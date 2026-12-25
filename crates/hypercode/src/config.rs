@@ -91,6 +91,37 @@ impl SubagentConfig {
     }
 }
 
+/// Memory subsystem settings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MemorySettings {
+    pub enabled: bool,
+    pub write_approval: bool,
+    pub tier0_token_cap: usize,
+    pub remote_enabled: bool,
+    pub repo_id: Option<String>,
+    pub remote_scopes: String,
+    pub embedding_model: Option<String>,
+    pub embedding_dimensions: Option<u32>,
+    pub embedding_max_tokens: Option<u32>,
+}
+
+impl Default for MemorySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            write_approval: true,
+            tier0_token_cap: 800,
+            remote_enabled: true,
+            repo_id: None,
+            remote_scopes: "repo,team".to_string(),
+            embedding_model: None,
+            embedding_dimensions: None,
+            embedding_max_tokens: None,
+        }
+    }
+}
+
 /// User-facing settings (non-secret).
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
@@ -118,6 +149,9 @@ pub struct HyperCodeSettings {
     /// Subagent configuration.
     #[serde(default)]
     pub subagents: SubagentConfig,
+    /// Memory subsystem configuration.
+    #[serde(default)]
+    pub memory: MemorySettings,
 }
 
 /// API keys and secrets.
@@ -739,6 +773,41 @@ impl ConfigStore {
             "local_api_key" => upsert_slot_key(&mut cfg, "local", value)?,
             "gateway_api_key" => upsert_slot_key(&mut cfg, "gateway", value)?,
             "custom_api_key" => upsert_slot_key(&mut cfg, "custom", value)?,
+            _ if key.starts_with("memory.") => {
+                let subkey = &key["memory.".len()..];
+                match subkey {
+                    "enabled" => {
+                        cfg.settings.memory.enabled = parse_bool(value)?;
+                    }
+                    "write_approval" => {
+                        cfg.settings.memory.write_approval = parse_bool(value)?;
+                    }
+                    "tier0_token_cap" => {
+                        cfg.settings.memory.tier0_token_cap = parse_usize(value)?;
+                    }
+                    "remote_enabled" => {
+                        cfg.settings.memory.remote_enabled = parse_bool(value)?;
+                    }
+                    "repo_id" => {
+                        cfg.settings.memory.repo_id = Some(value.to_string());
+                    }
+                    "remote_scopes" => {
+                        cfg.settings.memory.remote_scopes = value.to_string();
+                    }
+                    "embedding_model" => {
+                        cfg.settings.memory.embedding_model = Some(value.to_string());
+                    }
+                    "embedding_dimensions" => {
+                        cfg.settings.memory.embedding_dimensions = Some(parse_u32(value)?);
+                    }
+                    "embedding_max_tokens" => {
+                        cfg.settings.memory.embedding_max_tokens = Some(parse_u32(value)?);
+                    }
+                    _ => {
+                        return Err(format!("Unknown configuration key: {}", key));
+                    }
+                }
+            }
             _ => return Err(format!("Unknown configuration key: {}", key)),
         }
 
@@ -775,6 +844,21 @@ impl ConfigStore {
             "local_api_key" => clear_slot_key(&mut cfg, "local"),
             "gateway_api_key" => clear_slot_key(&mut cfg, "gateway"),
             "custom_api_key" => clear_slot_key(&mut cfg, "custom"),
+            _ if key.starts_with("memory.") => {
+                let subkey = &key["memory.".len()..];
+                match subkey {
+                    "enabled" => cfg.settings.memory.enabled = true,
+                    "write_approval" => cfg.settings.memory.write_approval = true,
+                    "tier0_token_cap" => cfg.settings.memory.tier0_token_cap = 800,
+                    "remote_enabled" => cfg.settings.memory.remote_enabled = true,
+                    "repo_id" => cfg.settings.memory.repo_id = None,
+                    "remote_scopes" => cfg.settings.memory.remote_scopes = "repo,team".to_string(),
+                    "embedding_model" => cfg.settings.memory.embedding_model = None,
+                    "embedding_dimensions" => cfg.settings.memory.embedding_dimensions = None,
+                    "embedding_max_tokens" => cfg.settings.memory.embedding_max_tokens = None,
+                    _ => return Err(format!("Unknown configuration key: {}", key)),
+                }
+            }
             _ => return Err(format!("Unknown configuration key: {}", key)),
         }
 
@@ -956,6 +1040,26 @@ impl ConfigStore {
 
 fn normalize_key(key: &str) -> String {
     key.to_lowercase().replace('-', "_")
+}
+
+fn parse_bool(value: &str) -> Result<bool, String> {
+    match value {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => Err(format!("Invalid boolean value: {}", value)),
+    }
+}
+
+fn parse_usize(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .map_err(|_| format!("Invalid usize value: {}", value))
+}
+
+fn parse_u32(value: &str) -> Result<u32, String> {
+    value
+        .parse::<u32>()
+        .map_err(|_| format!("Invalid u32 value: {}", value))
 }
 
 fn write_secure_file(path: &Path, contents: &str) -> Result<(), String> {
@@ -2406,5 +2510,62 @@ mod tests {
                 .any(|m| m.id == "model-b" && m.provider == "nim"),
             "{models:?}"
         );
+    }
+
+    #[test]
+    fn memory_settings_defaults_and_roundtrip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = ConfigStore::new(dir.path().to_path_buf());
+        let cfg = store.load().unwrap();
+        assert!(cfg.settings.memory.enabled);
+        assert!(cfg.settings.memory.write_approval);
+        assert_eq!(cfg.settings.memory.tier0_token_cap, 800);
+        assert_eq!(cfg.settings.memory.remote_scopes, "repo,team");
+    }
+
+    #[test]
+    fn partial_memory_table_deserializes_with_defaults() {
+        let settings: HyperCodeSettings =
+            toml::from_str("[memory]\nembedding_model = \"text-embedding-3-small\"\n").unwrap();
+        assert_eq!(
+            settings.memory.embedding_model.as_deref(),
+            Some("text-embedding-3-small")
+        );
+        assert!(settings.memory.enabled);
+        assert!(settings.memory.write_approval);
+        assert_eq!(settings.memory.tier0_token_cap, 800);
+        assert_eq!(settings.memory.remote_scopes, "repo,team");
+    }
+
+    #[test]
+    fn memory_keys_set_and_unset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = ConfigStore::new(dir.path().to_path_buf());
+        store.set_key("memory.write_approval", "false").unwrap();
+        store.set_key("memory.tier0_token_cap", "1200").unwrap();
+        store
+            .set_key("memory.embedding_model", "text-embedding-3-small")
+            .unwrap();
+        let cfg = store.load().unwrap();
+        assert!(!cfg.settings.memory.write_approval);
+        assert_eq!(cfg.settings.memory.tier0_token_cap, 1200);
+        assert_eq!(
+            cfg.settings.memory.embedding_model.as_deref(),
+            Some("text-embedding-3-small")
+        );
+
+        store.unset_key("memory.embedding_model").unwrap();
+        store.unset_key("memory.write_approval").unwrap();
+        let cfg = store.load().unwrap();
+        assert_eq!(cfg.settings.memory.embedding_model, None);
+        assert!(cfg.settings.memory.write_approval);
+    }
+
+    #[test]
+    fn invalid_memory_values_are_rejected() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = ConfigStore::new(dir.path().to_path_buf());
+        assert!(store.set_key("memory.enabled", "maybe").is_err());
+        assert!(store.set_key("memory.tier0_token_cap", "lots").is_err());
     }
 }

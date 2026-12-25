@@ -41,6 +41,8 @@ pub struct WorkspaceContext {
     pub workspace_root: PathBuf,
     /// `(filename, content)` of discovered instruction files (e.g. `AGENTS.md`).
     pub instruction_files: Vec<(String, String)>,
+    /// `(filename, content)` of Tier 0 memory files (USER.md, MEMORY.md).
+    pub memory_files: Vec<(String, String)>,
     /// Shallow directory tree of the workspace.
     pub file_tree: Vec<String>,
     /// Discovered `.hypercode/` conventions.
@@ -83,6 +85,7 @@ impl WorkspaceContext {
         Self {
             workspace_root: canonical,
             instruction_files,
+            memory_files: Vec::new(),
             file_tree,
             conventions,
             workflows,
@@ -122,6 +125,11 @@ impl WorkspaceContext {
                     content.trim()
                 ));
             }
+        }
+
+        if let Some(section) = crate::memory::tier0::render_memory_section(&self.memory_files) {
+            out.push_str("\n\n");
+            out.push_str(&section);
         }
 
         let user_skills = crate::conventions::discover_user_skills();
@@ -891,5 +899,30 @@ mod tests {
         let empty = WorkspaceContext::default();
         let prompt2 = empty.build_system_prompt("You are HyperCode.");
         assert!(prompt2.contains("Built-in skills:"));
+    }
+
+    #[test]
+    fn system_prompt_includes_memory_section_when_files_present() {
+        let ctx = WorkspaceContext {
+            memory_files: vec![
+                (
+                    "USER.md".to_string(),
+                    "I prefer concise answers.".to_string(),
+                ),
+                ("MEMORY.md".to_string(), "Project uses Rust.".to_string()),
+            ],
+            ..Default::default()
+        };
+        let prompt = ctx.build_system_prompt("You are HyperCode.");
+        assert!(prompt.contains("## Persistent Memory"));
+        assert!(prompt.contains("I prefer concise answers."));
+        assert!(prompt.contains("Project uses Rust."));
+    }
+
+    #[test]
+    fn system_prompt_omits_memory_section_when_empty() {
+        let ctx = WorkspaceContext::default();
+        let prompt = ctx.build_system_prompt("You are HyperCode.");
+        assert!(!prompt.contains("## Persistent Memory"));
     }
 }

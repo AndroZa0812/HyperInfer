@@ -13,6 +13,7 @@ pub mod gateway;
 pub mod hooks;
 pub mod init;
 pub mod lsp;
+pub mod memory;
 pub mod models;
 pub mod probe;
 pub mod recipe;
