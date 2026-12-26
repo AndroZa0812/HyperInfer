@@ -327,6 +327,42 @@ impl Default for McpFileConfig {
 }
 
 #[cfg(test)]
+static TEST_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Points `$HOME` at a temp directory for the duration of a test, so MCP
+/// tests never read the developer's real `~/.hypercode/mcp.json`.
+///
+/// The loader reads `$HOME` directly (not `HYPERCODE_CONFIG_DIR`), and tests
+/// run in parallel threads, so the lock serialises any test that mutates it.
+#[cfg(test)]
+pub(crate) struct TestHomeGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    old_home: Option<std::ffi::OsString>,
+}
+
+#[cfg(test)]
+impl TestHomeGuard {
+    pub(crate) fn new(tmp: &tempfile::TempDir) -> Self {
+        let _lock = TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", tmp.path());
+        Self { _lock, old_home }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestHomeGuard {
+    fn drop(&mut self) {
+        match &self.old_home {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
@@ -334,6 +370,8 @@ mod tests {
     #[test]
     fn test_save_load_roundtrip() {
         let tmp = TempDir::new().unwrap();
+        // Isolate from the developer's global ~/.hypercode/mcp.json.
+        let _home = TestHomeGuard::new(&tmp);
         let config = McpFileConfig {
             catalog_mode: true,
             servers: vec![McpServerConfig {

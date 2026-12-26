@@ -851,7 +851,7 @@ async fn test_edit_appends_diagnostics_block() {
     use crate::tool::{Tool, ToolContext};
     use crate::tools::edit_file::EditFileTool;
 
-    let tmp = std::env::temp_dir();
+    let tmp = PathBuf::from("/tmp");
     let manager = LspManager::new("/tmp").with_server_command(
         Language::Python,
         mock_argv(),
@@ -895,7 +895,7 @@ async fn test_write_clean_line() {
     use crate::tool::{Tool, ToolContext};
     use crate::tools::write_file::WriteFileTool;
 
-    let tmp = std::env::temp_dir();
+    let tmp = PathBuf::from("/tmp");
     let manager = LspManager::new("/tmp").with_server_command(
         Language::Python,
         mock_argv(),
@@ -932,7 +932,7 @@ async fn test_no_server_output_unchanged() {
     use crate::tool::{Tool, ToolContext};
     use crate::tools::write_file::WriteFileTool;
 
-    let tmp = std::env::temp_dir();
+    let tmp = PathBuf::from("/tmp");
 
     // Manager with nonexistent binary
     let manager = LspManager::new("/tmp").with_server_command(
@@ -965,7 +965,7 @@ async fn test_staged_skills_write_untouched() {
     use crate::tool::{Tool, ToolContext};
     use crate::tools::write_file::WriteFileTool;
 
-    let tmp = std::env::temp_dir();
+    let tmp = PathBuf::from("/tmp");
     let manager = LspManager::new("/tmp").with_server_command(
         Language::Python,
         mock_argv(),
@@ -993,7 +993,7 @@ async fn test_read_triggers_warmup_only() {
     use crate::tool::{Tool, ToolContext};
     use crate::tools::read_file::ReadFileTool;
 
-    let tmp = std::env::temp_dir();
+    let tmp = PathBuf::from("/tmp");
     let manager = LspManager::new("/tmp").with_server_command(
         Language::Rust,
         mock_argv(),

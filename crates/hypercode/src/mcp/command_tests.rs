@@ -2,7 +2,7 @@
 
 use crate::agent::{Agent, AgentConfig, ChatBackend};
 use crate::commands::{execute_repl_command, parse_repl_command, ReplCommand};
-use crate::mcp::{parse_mcp_subcommand, McpSubcommand};
+use crate::mcp::{execute_mcp_subcommand, parse_mcp_subcommand, McpSubcommand};
 use crate::tool::{ToolContext, ToolRegistry};
 use async_trait::async_trait;
 use hyperinfer_core::{ChatRequest, ChatResponse, HyperInferError, Usage};
@@ -28,6 +28,11 @@ impl ChatBackend for DummyBackend {
 }
 
 fn make_agent(tmp: &TempDir) -> Agent {
+    // Build the agent's MCP manager with $HOME pointing at the temp dir, so
+    // the real ~/.hypercode/mcp.json never leaks into these tests. The guard
+    // restores HOME before returning; the manager it loaded is already in
+    // memory inside the Agent.
+    let _home = crate::mcp::config::TestHomeGuard::new(tmp);
     Agent::new(
         AgentConfig::default(),
         Arc::new(DummyBackend),
@@ -48,9 +53,30 @@ fn test_parse_mcp_list() {
 
 #[test]
 fn test_parse_mcp_status_alias() {
-    // "status" is not a recognized subcommand; list is the default
-    let result = parse_mcp_subcommand(Some("status"));
-    assert!(result.is_err());
+    // "status" without a name lists all servers
+    assert!(matches!(
+        parse_mcp_subcommand(Some("status")).unwrap(),
+        McpSubcommand::List
+    ));
+    // "status <name>" inspects that server
+    assert!(matches!(
+        parse_mcp_subcommand(Some("status myserver")).unwrap(),
+        McpSubcommand::Inspect { ref name } if name == "myserver"
+    ));
+}
+
+#[test]
+fn test_parse_mcp_load_unload_aliases() {
+    assert!(matches!(
+        parse_mcp_subcommand(Some("load myserver")).unwrap(),
+        McpSubcommand::Connect { ref name } if name == "myserver"
+    ));
+    assert!(matches!(
+        parse_mcp_subcommand(Some("unload myserver")).unwrap(),
+        McpSubcommand::Disconnect { ref name } if name == "myserver"
+    ));
+    assert!(parse_mcp_subcommand(Some("load")).is_err());
+    assert!(parse_mcp_subcommand(Some("unload")).is_err());
 }
 
 #[test]
@@ -159,6 +185,28 @@ fn test_parse_mcp_invalid_subcommand() {
     assert!(result.is_err());
 }
 
+#[tokio::test]
+async fn test_execute_mcp_add_rejects_sse() {
+    let tmp = TempDir::new().unwrap();
+    let mut agent = make_agent(&tmp);
+    let cmd = parse_repl_command(
+        "/mcp add sseserver {\"type\":\"sse\",\"url\":\"http://localhost:1/sse\"}",
+    )
+    .unwrap()
+    .unwrap();
+    let out = match cmd {
+        ReplCommand::Mcp(sub) => execute_mcp_subcommand(&mut agent, sub).await,
+        _ => panic!("expected Mcp command"),
+    };
+    assert!(out.contains("SSE transport is not supported"), "got: {out}");
+    assert!(!agent
+        .mcp_manager()
+        .list_servers()
+        .await
+        .iter()
+        .any(|s| s.name == "sseserver"));
+}
+
 // --- execute_repl_command tests ---
 
 #[tokio::test]
@@ -243,4 +291,35 @@ async fn test_execute_mcp_remove() {
     assert!(
         output.contains("not found") || output.contains("Removed") || output.contains("Failed")
     );
+}
+
+#[tokio::test]
+async fn test_auto_load_selects_only_enabled_auto_load_servers() {
+    use crate::mcp::config::{McpFileConfig, McpServerConfig, McpTransport};
+    use crate::mcp::McpManager;
+    use std::collections::HashMap;
+
+    let stdio = |name: &str, enabled: bool, auto_load: bool| McpServerConfig {
+        name: name.to_string(),
+        transport: McpTransport::Stdio {
+            command: "/bin/true".to_string(),
+            args: vec![],
+            env: HashMap::new(),
+        },
+        enabled,
+        auto_load,
+    };
+    let tmp = TempDir::new().unwrap();
+    let manager = McpManager::with_config(
+        tmp.path(),
+        McpFileConfig {
+            catalog_mode: false,
+            servers: vec![
+                stdio("auto-on", true, true),
+                stdio("auto-off", true, false),
+                stdio("disabled-auto", false, true),
+            ],
+        },
+    );
+    assert_eq!(manager.auto_load_server_names().await, vec!["auto-on"]);
 }

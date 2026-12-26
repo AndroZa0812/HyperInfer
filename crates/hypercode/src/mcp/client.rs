@@ -163,6 +163,18 @@ impl McpManager {
         self.connect_server(name).await
     }
 
+    /// Names of servers that are enabled and marked `auto_load` in config.
+    pub async fn auto_load_server_names(&self) -> Vec<String> {
+        self.config
+            .read()
+            .await
+            .servers
+            .iter()
+            .filter(|s| s.enabled && s.auto_load)
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
     /// Disconnect from an MCP server.
     pub async fn disconnect_server(&self, name: &str) -> Result<(), String> {
         disconnect_server(name, &self.runtime).await

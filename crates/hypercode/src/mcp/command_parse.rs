@@ -45,6 +45,14 @@ pub fn parse_mcp_subcommand(args: Option<&str>) -> Result<McpSubcommand, String>
 
     match sub {
         "list" => Ok(McpSubcommand::List),
+        // `status` is an alias: with a server name it inspects that server,
+        // without one it lists all servers.
+        "status" => match parts.get(1) {
+            Some(name) => Ok(McpSubcommand::Inspect {
+                name: name.to_string(),
+            }),
+            None => Ok(McpSubcommand::List),
+        },
         "tools" => {
             let name = parts.get(1).map(|s| s.to_string());
             Ok(McpSubcommand::Tools { name })
@@ -84,17 +92,17 @@ pub fn parse_mcp_subcommand(args: Option<&str>) -> Result<McpSubcommand, String>
                 name: parts[1].to_string(),
             })
         }
-        "connect" => {
+        "connect" | "load" => {
             if parts.len() < 2 {
-                return Err("Usage: /mcp connect <name>".to_string());
+                return Err(format!("Usage: /mcp {} <name>", sub));
             }
             Ok(McpSubcommand::Connect {
                 name: parts[1].to_string(),
             })
         }
-        "disconnect" => {
+        "disconnect" | "unload" => {
             if parts.len() < 2 {
-                return Err("Usage: /mcp disconnect <name>".to_string());
+                return Err(format!("Usage: /mcp {} <name>", sub));
             }
             Ok(McpSubcommand::Disconnect {
                 name: parts[1].to_string(),

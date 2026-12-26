@@ -2564,6 +2564,21 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         agent.with_event_sink(event_sink.clone())
     };
 
+    // Honor `enabled && auto_load` servers from mcp.json. Best-effort: a
+    // failing server prints a warning and never blocks startup.
+    if recipe_plan.is_none() {
+        let mcp = agent.mcp_manager().clone();
+        let auto = mcp.auto_load_server_names().await;
+        if !auto.is_empty() {
+            for name in &auto {
+                if let Err(e) = mcp.connect_server(name).await {
+                    eprintln!("Warning: MCP server '{}' auto_load failed: {}", name, e);
+                }
+            }
+            agent.sync_mcp_tools().await;
+        }
+    }
+
     // Session store: best-effort open, attach to agent
     let store = match crate::session::SessionStore::open_default() {
         Ok(s) => Some(std::sync::Arc::new(s)),

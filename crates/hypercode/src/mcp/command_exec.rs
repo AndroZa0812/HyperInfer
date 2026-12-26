@@ -49,6 +49,10 @@ pub async fn execute_mcp_subcommand(agent: &mut Agent, sub: McpSubcommand) -> St
             name,
             transport_json,
         } => match serde_json::from_str::<McpTransport>(&transport_json) {
+            Ok(McpTransport::Sse { .. }) => {
+                "SSE transport is not supported yet. Use 'streamable_http' or 'gateway' instead."
+                    .to_string()
+            }
             Ok(transport) => {
                 let cfg = McpServerConfig {
                     name: name.clone(),
