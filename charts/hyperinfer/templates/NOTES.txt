@@ -1,0 +1,18 @@
+HyperInfer Gateway has been deployed!
+
+{{- if .Values.ingress.enabled }}
+Access the Gateway & Dashboard via Ingress:
+{{- range $host := .Values.ingress.hosts }}
+  {{- range .paths }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ $host.host }}{{ .path }}
+  {{- end }}
+{{- end }}
+{{- else }}
+Port-forward to access the Gateway & Dashboard locally:
+
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "hyperinfer.fullname" . }} 3000:{{ .Values.service.port }}
+
+Then open:
+  Dashboard: http://127.0.0.1:3000/
+  Health:    http://127.0.0.1:3000/healthz
+{{- end }}
