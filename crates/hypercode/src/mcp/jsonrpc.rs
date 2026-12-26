@@ -229,6 +229,12 @@ pub async fn http_jsonrpc(
         .map_err(|e| format!("HTTP request failed: {}", e))?;
 
     let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let text = resp
         .text()
         .await
@@ -238,10 +244,83 @@ pub async fn http_jsonrpc(
         return Err(format!("HTTP {} error: {}", status, text));
     }
 
-    let val: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("Invalid JSON response: {}", e))?;
+    let val = parse_http_jsonrpc_body(&text, &content_type, 2)?;
 
     extract_result(&val)
+}
+
+/// Parse an MCP Streamable HTTP response body, supporting both plain
+/// `application/json` and `text/event-stream` (SSE) responses per the
+/// MCP Streamable HTTP specification.
+fn parse_http_jsonrpc_body(
+    body: &str,
+    content_type: &str,
+    expected_id: i64,
+) -> Result<serde_json::Value, String> {
+    let trimmed = body.trim();
+    let is_sse = content_type.contains("text/event-stream")
+        || trimmed.starts_with("event:")
+        || trimmed.starts_with("data:");
+
+    if !is_sse {
+        return serde_json::from_str(body).map_err(|e| format!("Invalid JSON response: {}", e));
+    }
+
+    parse_sse_jsonrpc(body, expected_id)
+}
+
+/// Extract the JSON-RPC response from an SSE (`text/event-stream`) payload.
+///
+/// Server-initiated notifications or log messages may precede the response
+/// event, so we prefer the message matching `expected_id` and fall back to
+/// the last message carrying `result` or `error`.
+fn parse_sse_jsonrpc(body: &str, expected_id: i64) -> Result<serde_json::Value, String> {
+    let mut fallback: Option<serde_json::Value> = None;
+    let mut data_lines: Vec<&str> = Vec::new();
+
+    let mut flush_event = |lines: &mut Vec<&str>| -> Result<Option<serde_json::Value>, String> {
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let payload = lines.join("\n");
+        lines.clear();
+        let trimmed = payload.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("Invalid JSON in SSE data: {}", e))?;
+        if val.get("id").and_then(|id| id.as_i64()) == Some(expected_id) {
+            return Ok(Some(val));
+        }
+        if val.get("result").is_some() || val.get("error").is_some() {
+            fallback = Some(val);
+        }
+        Ok(None)
+    };
+
+    for raw_line in body.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            if let Some(matched) = flush_event(&mut data_lines)? {
+                return Ok(matched);
+            }
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            let value = rest.strip_prefix(' ').unwrap_or(rest);
+            data_lines.push(value);
+        }
+    }
+
+    if let Some(matched) = flush_event(&mut data_lines)? {
+        return Ok(matched);
+    }
+
+    fallback.ok_or_else(|| "No JSON-RPC message found in SSE response".to_string())
 }
 
 #[cfg(test)]
@@ -257,5 +336,45 @@ mod tests {
             req["params"]["clientInfo"]["version"],
             env!("CARGO_PKG_VERSION")
         );
+    }
+
+    #[test]
+    fn test_parse_http_jsonrpc_plain_json() {
+        let body = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#;
+        let val = parse_http_jsonrpc_body(body, "application/json", 2).unwrap();
+        assert_eq!(val["id"], 2);
+        assert!(val["result"]["tools"].is_array());
+    }
+
+    #[test]
+    fn test_parse_http_jsonrpc_sse_response() {
+        let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"list_issues\"}]}}\n\n";
+        let val = parse_http_jsonrpc_body(body, "text/event-stream; charset=utf-8", 2).unwrap();
+        assert_eq!(val["id"], 2);
+        assert_eq!(val["result"]["tools"][0]["name"], "list_issues");
+    }
+
+    #[test]
+    fn test_parse_http_jsonrpc_sse_skips_notifications_and_comments() {
+        let body = concat!(
+            ": keepalive\r\n",
+            "\r\n",
+            "event: message\r\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"data\":\"hi\"}}\r\n",
+            "\r\n",
+            "event: message\r\n",
+            "data: {\"jsonrpc\":\"2.0\",\r\n",
+            "data: \"id\":2,\"result\":{\"ok\":true}}\r\n",
+            "\r\n"
+        );
+        let val = parse_http_jsonrpc_body(body, "text/event-stream", 2).unwrap();
+        assert_eq!(val["id"], 2);
+        assert_eq!(val["result"]["ok"], true);
+    }
+
+    #[test]
+    fn test_parse_http_jsonrpc_sse_empty_errors() {
+        let err = parse_http_jsonrpc_body(": ping\n\n", "text/event-stream", 2).unwrap_err();
+        assert!(err.contains("No JSON-RPC message"), "got: {err}");
     }
 }
