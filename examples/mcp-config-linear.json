@@ -1,0 +1,18 @@
+{
+  "servers": [
+    {
+      "name": "linear",
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-linear"],
+        "env": {
+          "LINEAR_API_KEY": "$LINEAR_API_KEY",
+          "LINEAR_TEAM_ID": "$LINEAR_TEAM_ID"
+        }
+      },
+      "enabled": true,
+      "auto_load": true
+    }
+  ]
+}
