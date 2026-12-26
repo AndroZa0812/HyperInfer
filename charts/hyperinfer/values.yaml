@@ -1,0 +1,159 @@
+# Default values for hyperinfer.
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/androza0812/hyperinfer-server
+  pullPolicy: IfNotPresent
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Set to true to run hyperinfer-server in standalone in-memory mode
+# (no PostgreSQL or Redis required; useful for quick evaluation/dev).
+standalone: false
+
+serviceAccount:
+  create: true
+  automount: false
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 3000
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: hyperinfer.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 1000m
+    memory: 512Mi
+
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 10
+  periodSeconds: 15
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 80
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Non-secret server configuration (rendered into ConfigMap)
+config:
+  logLevel: "info"
+  allowedOrigins: "http://localhost:3000"
+  enableDocs: false
+  enablePiiRedaction: false
+  authCookieSecure: true
+  allowLocalhostUpstreams: false
+  databaseMaxConnections: 20
+  seedTeamName: "Default Team"
+  langfuseHost: ""
+
+# Secret values (rendered into Secret unless existingSecret is set).
+# For production, prefer setting secrets.existingSecret with keys:
+#   ADMIN_TOKEN, MCP_JWT_SECRET, DATABASE_URL (if external), REDIS_URL (if external),
+#   and optionally INITIAL_ADMIN_EMAIL, INITIAL_ADMIN_PASSWORD, LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY.
+secrets:
+  existingSecret: ""
+  adminToken: ""
+  mcpJwtSecret: ""
+  initialAdminEmail: ""
+  initialAdminPassword: ""
+  langfusePublicKey: ""
+  langfuseSecretKey: ""
+  # Additional provider API keys or custom secrets injected as env vars (e.g. OPENAI_API_KEY)
+  extra: {}
+
+# Bundled PostgreSQL for turnkey dev/self-hosted installs.
+# For production, disable this and set postgresql.externalUrl (or DATABASE_URL in secrets.existingSecret).
+postgresql:
+  enabled: true
+  externalUrl: ""
+  image:
+    repository: postgres
+    tag: "16-alpine"
+    pullPolicy: IfNotPresent
+  auth:
+    username: "postgres"
+    password: "hyperinfer-change-me"
+    database: "hyperinfer"
+  persistence:
+    enabled: true
+    size: 8Gi
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+# Bundled Redis for turnkey dev/self-hosted installs.
+# For production, disable this and set redis.externalUrl (or REDIS_URL in secrets.existingSecret).
+redis:
+  enabled: true
+  externalUrl: ""
+  image:
+    repository: redis
+    tag: "7-alpine"
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi

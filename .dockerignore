@@ -6,7 +6,8 @@ target/
 .trunk/
 .jules/
 .changeset/
-node_modules/
+**/node_modules/
+**/.svelte-kit/
 *.log
 .env
 .env.*

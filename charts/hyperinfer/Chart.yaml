@@ -1,0 +1,16 @@
+apiVersion: v2
+name: hyperinfer
+description: Open-source high-performance LLM gateway and control plane (Axum + SvelteKit Dashboard)
+type: application
+version: 0.3.2
+appVersion: "0.3.2"
+home: https://docs.hyperinfer.dev
+sources:
+  - https://github.com/AndroZa0812/HyperInfer
+keywords:
+  - llm
+  - ai-gateway
+  - openai
+  - anthropic
+  - mcp
+  - rust

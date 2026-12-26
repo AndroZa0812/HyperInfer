@@ -1,99 +1,146 @@
 <div align="center">
 
-  <img src="docs/assets/hyperinfer-icon.svg" width="120" alt="HyperInfer">
+  <img src="docs/assets/hyperinfer-icon.svg" width="110" alt="HyperInfer">
 
-  # HyperInfer
+  # HyperInfer & HyperCode
 
-  **The open-source LLM gateway for high-performance AI infrastructure.**
+  **Two complementary, open-source Rust tools for AI engineering — use either standalone, or together.**
 
-   [![GitHub Stars](https://img.shields.io/github/stars/AndroZa0812/HyperInfer?style=flat-square&logo=github)](https://github.com/AndroZa0812/HyperInfer)
-   [![Crates.io](https://img.shields.io/crates/v/hyperinfer-core?style=flat-square&logo=rust)](https://crates.io/crates/hyperinfer-core)
-   [![PyPI](https://img.shields.io/pypi/v/hyperinfer?style=flat-square&logo=pypi)](https://pypi.org/project/hyperinfer/)
-   [![CI](https://img.shields.io/github/actions/workflow/status/AndroZa0812/HyperInfer/rust-ci.yml?style=flat-square&logo=githubactions)](https://github.com/AndroZa0812/HyperInfer/actions)
-   [![License](https://img.shields.io/github/license/AndroZa0812/HyperInfer?style=flat-square)](LICENSE)
+  [![Docs](https://img.shields.io/badge/docs-docs.hyperinfer.dev-6d28d9?style=flat-square)](https://docs.hyperinfer.dev)
+  [![GitHub Stars](https://img.shields.io/github/stars/AndroZa0812/HyperInfer?style=flat-square&logo=github)](https://github.com/AndroZa0812/HyperInfer)
+  [![Crates.io](https://img.shields.io/crates/v/hyperinfer-core?style=flat-square&logo=rust)](https://crates.io/crates/hyperinfer-core)
+  [![PyPI](https://img.shields.io/pypi/v/hyperinfer?style=flat-square&logo=pypi)](https://pypi.org/project/hyperinfer/)
+  [![CI](https://img.shields.io/github/actions/workflow/status/AndroZa0812/HyperInfer/rust-ci.yml?style=flat-square&logo=githubactions)](https://github.com/AndroZa0812/HyperInfer/actions)
+  [![License](https://img.shields.io/github/license/AndroZa0812/HyperInfer?style=flat-square)](LICENSE)
 
 </div>
 
-HyperInfer is a modular, high-performance gateway for LLM infrastructure. It combines a **data plane** (thick client library for zero-latency LLM calls) with a **control plane** (centralized server for configuration, routing, and MCP hosting).
+This monorepo houses two related products that share a Rust core:
 
-Built in Rust for performance and safety, with Python bindings for ML workflows.
+| Product | What it is | Best for | Standalone? | Docs |
+|---|---|---|---|---|
+| **[HyperCode](crates/hypercode/README.md)** | Provider-agnostic AI coding agent (TUI, embedded WebUI, ACP/A2A server) | Developers running coding agents against any cloud or local model | **Yes** — talks directly to OpenAI, Anthropic, Gemini, Ollama, llama.cpp, vLLM, or any OpenAI-compatible API | [HyperCode README](crates/hypercode/README.md) |
+| **HyperInfer** | High-performance LLM gateway & SDK (Rust + Python data plane + Axum control plane + Dashboard) | Platform & ML teams needing routing, virtual keys, budgets, embeddings, MCP hosting, and observability | **Yes** — deploy as an OpenAI-compatible gateway or embed the Rust/Python client directly | [docs.hyperinfer.dev](https://docs.hyperinfer.dev) |
 
-## ✨ Features
+## How They Fit Together
 
-| Feature | Description |
-|---------|-------------|
-| **Data Plane** | Distributed gateway node — direct LLM calls, local routing, rate limiting, caching. No proxy latency. |
-| **Control Plane** | Centralized server for team/user/auth management, config sync, MCP hosting. |
-| **Intelligent Routing** | Pluggable routing strategies — weighted shuffle, latency-based, least-busy, usage-based, cost-based. |
-| **Multi-Provider** | Built-in OpenAI and Anthropic support. Custom providers via a trait-based registry. |
-| **Python Bindings** | Native PyO3 bindings with a Pythonic API. LangChain and LlamaIndex integrations. |
-| **Observability** | OpenTelemetry + Langfuse integration for tracing, metrics, and usage tracking. |
-| **Rate Limiting** | Distributed rate limiting via GCRA (token bucket) with Redis. |
+```text
+  Standalone mode (zero infrastructure)
+  ┌─────────────────────┐        ┌──────────────────────────────────────────┐
+  │     HyperCode       │───────▶│  OpenAI / Anthropic / Gemini / Ollama /  │
+  │  TUI · WebUI · ACP  │        │  llama.cpp / vLLM / OpenRouter / Custom  │
+  └─────────────────────┘        └──────────────────────────────────────────┘
 
-## 🚀 Quick Start
+  Team / Gateway mode (optional)
+  ┌─────────────────────┐        ┌──────────────────────────────────────────┐
+  │     HyperCode       │───────▶│        HyperInfer Gateway (Axum)         │
+  │  (or Rust / Python  │        │  Auth · Routing · Budgets · Embeddings   │
+  │   SDK / OpenAI app) │        │  MCP Hosting · Shared Memory · Dashboard │
+  └─────────────────────┘        └────────────────────┬─────────────────────┘
+                                                      │
+                                                      ▼
+                                 ┌──────────────────────────────────────────┐
+                                 │  Upstream LLM & Embedding Providers      │
+                                 └──────────────────────────────────────────┘
+```
 
-### HyperCode (CLI)
+- **Start with HyperCode** if you want a fast, single-binary coding agent with TUI, WebUI, MCP, skills, YAML recipes, parallel subagents, and persistent memory.
+- **Start with HyperInfer** if you want a multi-provider LLM gateway, Rust/Python SDK, routing engine, virtual-key budgets, and admin dashboard.
+- **Connect them** (`hypercode login --gateway <url> --key <vk_...>`) when you want team-wide model routing, spend limits, observability, and shared repo/team memories.
 
-One-line install — Linux and macOS (detects OS/arch, verifies SHA-256, installs to `~/.hypercode/bin`):
+---
+
+## Quick Start: HyperCode (Coding Agent)
+
+Install the prebuilt binary (includes the embedded WebUI; verifies SHA-256):
 
 ```bash
+# Linux / macOS
 curl -fsSL https://raw.githubusercontent.com/AndroZa0812/HyperInfer/main/scripts/install.sh | sh
 ```
 
-Windows (PowerShell):
-
 ```powershell
+# Windows (PowerShell)
 irm https://raw.githubusercontent.com/AndroZa0812/HyperInfer/main/scripts/install.ps1 | iex
 ```
 
-Or with cargo (prebuilt binaries, no compile):
+Or via `cargo-binstall`:
 
 ```bash
-cargo install cargo-binstall
 cargo binstall hypercode
 ```
 
-Prebuilt binaries for Linux (x86_64/aarch64), macOS (x86_64/aarch64), and
-Windows (x86_64) — including the embedded WebUI — are attached to every
-[GitHub release](https://github.com/AndroZa0812/HyperInfer/releases) with
-`SHA256SUMS`. Keep it current with `hypercode update`.
-
-### Rust (Client Library)
+Connect a provider (cloud or local) and launch:
 
 ```bash
-cargo add hyperinfer-client
+# Examples: openai, anthropic, gemini, ollama, llamacpp, vllm, opencode-go, openai-compatible
+hypercode providers add llamacpp        # or: hypercode providers add openai --key sk-...
+hypercode                               # interactive TUI
+```
+
+Other modes:
+- `hypercode --web` — local WebUI (embedded SvelteKit app)
+- `hypercode --acp` — Agent Client Protocol (ACP) JSON-RPC server over stdio
+- `hypercode run --recipe <file.yaml>` — portable headless YAML recipes
+- `hypercode update` — self-update to the latest GitHub release
+
+See **[crates/hypercode/README.md](crates/hypercode/README.md)** for full HyperCode documentation (providers, tools, MCP, skills, persistent memory, subagents, and ACP/A2A).
+
+---
+
+## Quick Start: HyperInfer (LLM Gateway & SDK)
+
+### 1. Gateway Server (Docker Compose)
+
+```bash
+git clone https://github.com/AndroZa0812/HyperInfer.git
+cd HyperInfer
+cp .env.example .env
+# Set ADMIN_TOKEN and MCP_JWT_SECRET in .env (e.g. openssl rand -hex 32)
+docker compose up -d
+# Gateway & Dashboard: http://localhost:3000
+# Health check:        http://localhost:3000/healthz
+```
+
+### 2. Kubernetes (Helm Chart)
+
+A ready-to-use Helm chart lives in [`charts/hyperinfer`](charts/hyperinfer):
+
+```bash
+helm install hyperinfer ./charts/hyperinfer \
+  --namespace hyperinfer --create-namespace \
+  --set secrets.adminToken="$(openssl rand -hex 32)" \
+  --set secrets.mcpJwtSecret="$(openssl rand -hex 32)"
+```
+
+See [docs/deployment/kubernetes.md](docs/deployment/kubernetes.md) for production values (external Postgres/Redis, Ingress, TLS, HPA, and Podman K8s testing).
+
+### 3. Rust SDK (`hyperinfer-client`)
+
+```bash
+cargo add hyperinfer-client hyperinfer-core
 ```
 
 ```rust
 use std::collections::HashMap;
 use hyperinfer_client::HyperInferClient;
-use hyperinfer_core::types::{Config, ChatRequest, ChatMessage};
+use hyperinfer_core::types::{ChatMessage, ChatRequest, Config};
 
 let config = Config {
     api_keys: HashMap::from([("openai".to_string(), "sk-...".to_string())]),
-    routing_rules: vec![],
-    quotas: HashMap::new(),
-    model_aliases: HashMap::new(),
-    default_provider: None,
+    ..Default::default()
 };
 let client = HyperInferClient::new_local(config).await?;
 let request = ChatRequest {
     model: "gpt-4o-mini".to_string(),
     messages: vec![ChatMessage::user("Hello!")],
-    temperature: None,
-    max_tokens: None,
-    stream: None,
-    stop: None,
-    tools: None,
-    tool_choice: None,
-    response_format: None,
-    prompt_caching: None,
+    ..Default::default()
 };
 let response = client.chat("default", request).await?;
 println!("{}", response.choices[0].message.content);
 ```
 
-### Python
+### 4. Python SDK (`hyperinfer`)
 
 ```bash
 pip install hyperinfer
@@ -114,71 +161,66 @@ async def main():
 asyncio.run(main())
 ```
 
-### Server (Docker Compose)
+---
 
-```bash
-git clone https://github.com/AndroZa0812/HyperInfer.git
-cd HyperInfer
-docker compose up -d
-# Server runs at http://localhost:8080
-# Dashboard at http://localhost:8080/dashboard
-```
+## Key Capabilities
 
-## 📦 Architecture
+### HyperCode
+- **Multi-surface:** Rich terminal TUI, embedded WebUI, headless `-p` / YAML recipes, plus ACP (`--acp`) and A2A (`--a2a-port` / `--a2a-stdio`) server modes.
+- **Provider-agnostic:** Works with OpenAI, Anthropic, Gemini, Ollama, llama.cpp, vLLM, LM Studio, OpenCode Go/Zen, Nous Portal, NVIDIA NIM, or any OpenAI-compatible server.
+- **Agent primitives:** File/search/bash tools with configurable approval modes, isolated git worktrees, parallel subagents, LSP diagnostics loop, MCP client, skills, lifecycle hooks, and 3-tier persistent memory.
+
+### HyperInfer
+- **Zero-latency data plane + centralized control plane:** Direct LLM calls with local routing, GCRA rate limiting (Redis), response caching, and config sync.
+- **OpenAI-compatible proxy:** `POST /v1/chat/completions` (streaming & tool calling) and `POST /v1/embeddings` (with truncation and provider options).
+- **Intelligent routing:** Weighted shuffle, latency-based, least-busy, usage-based, and cost-based strategies with fallbacks and cooldowns.
+- **Governance & observability:** Virtual keys, per-team/key budgets, optional PII redaction, MCP gateway hosting, shared team/repo memories, OpenTelemetry + Langfuse tracing, and SvelteKit admin dashboard.
+- **Rust & Python:** Native Rust crates plus PyO3 Python bindings, LangChain, and LlamaIndex integrations.
+
+---
+
+## Project Structure
 
 ```text
-┌─────────────────────────────────────────────────────┐
-│                   Control Plane                      │
-│  ┌──────────────────────────────────────────────┐   │
-│  │         hyperinfer-server (Axum)             │   │
-│  │  Auth │ Config │ MCP │ Proxy │ Dashboard     │   │
-│  └──────┬───────────────────────────────────────┘   │
-└─────────┼───────────────────────────────────────────┘
-          │ Config sync (Redis Pub/Sub)
-┌─────────┼───────────────────────────────────────────┐
-│  ┌──────┴───────────────────────────────────────┐   │
-│  │         hyperinfer-client                     │   │
-│  │  Router │ Cache │ Telemetry │ Mirroring      │   │
-│  └──────┬───────────────────────────────────────┘   │
-│         │                                            │
-│  ┌──────┴───────────────────────────────────────┐   │
-│  │    LLM Providers (OpenAI, Anthropic, ...)     │   │
-│  └──────────────────────────────────────────────┘   │
-│                   Data Plane                         │
-└─────────────────────────────────────────────────────┘
-```
-
-## 📚 Documentation
-
-| Resource | Link |
-|----------|------|
-| Documentation Site | [docs.hyperinfer.dev](https://docs.hyperinfer.dev) |
-| Rust API Reference | [docs.rs/hyperinfer-core](https://docs.rs/hyperinfer-core) |
-| Python Package | [pypi.org/project/hyperinfer](https://pypi.org/project/hyperinfer) |
-
-## 🧩 Project Structure
-
-```
-hyperinfer/
+HyperInfer/
 ├── crates/
-│   ├── hyperinfer-core       # Shared types, traits, error handling
-│   ├── hyperinfer-client     # Data plane client library
-│   ├── hyperinfer-server     # Control plane server binary
-│   ├── hyperinfer-providers  # LLM provider trait + OpenAI/Anthropic
-│   ├── hyperinfer-router     # Intelligent request routing engine
-│   └── hyperinfer-python     # PyO3 bindings
-├── bindings/
-│   ├── hyperinfer-langchain  # LangChain integration
-│   └── hyperinfer-llamaindex # LlamaIndex integration
+│   ├── hypercode/            # AI coding agent harness (TUI, WebUI host, ACP/A2A, MCP, memory)
+│   ├── hyperinfer-core/      # Shared types (chat, embeddings, config), traits, errors
+│   ├── hyperinfer-providers/ # Provider adapters (OpenAI, Anthropic, Gemini, OpenAI-compat)
+│   ├── hyperinfer-router/    # Routing strategies, deployments, cooldowns, fallbacks
+│   ├── hyperinfer-client/    # Thick data-plane client library (chat, embed, cache, OTel)
+│   ├── hyperinfer-server/    # Axum control-plane gateway, proxy, auth, MCP, memories
+│   └── hyperinfer-python/    # PyO3 Python bindings
 ├── apps/
-│   └── dashboard             # SvelteKit admin UI
+│   ├── hypercode-web/        # SvelteKit WebUI embedded in HyperCode
+│   └── dashboard/            # SvelteKit admin UI embedded in hyperinfer-server
+├── packages/
+│   └── ui/                   # Shared Svelte UI components
+├── bindings/
+│   ├── hyperinfer-langchain/ # LangChain integration
+│   └── hyperinfer-llamaindex/# LlamaIndex integration
+├── charts/
+│   └── hyperinfer/           # Kubernetes Helm chart for hyperinfer-server
 └── docs/                     # Documentation site (Zensical)
 ```
 
-## 🤝 Contributing
+---
 
-We welcome contributions! See the [contributing guide](docs/contributing.md) on the documentation site.
+## Documentation
 
-## 📄 License
+| Resource | Link |
+|---|---|
+| HyperCode Guide | [crates/hypercode/README.md](crates/hypercode/README.md) |
+| Documentation Site | [docs.hyperinfer.dev](https://docs.hyperinfer.dev) |
+| Kubernetes / Helm Deployment | [docs/deployment/kubernetes.md](docs/deployment/kubernetes.md) |
+| Docker Deployment | [docs/deployment/docker.md](docs/deployment/docker.md) |
+| Rust API Reference | [docs.rs/hyperinfer-core](https://docs.rs/hyperinfer-core) |
+| Python Package | [pypi.org/project/hyperinfer](https://pypi.org/project/hyperinfer) |
+
+## Contributing
+
+Contributions are welcome! See [docs/contributing.md](docs/contributing.md) for local setup, linting, and testing guidelines.
+
+## License
 
 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)
