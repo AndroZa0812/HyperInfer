@@ -144,22 +144,104 @@ pub fn validate_transport(transport: &McpTransport) -> Result<(), String> {
     Ok(())
 }
 
+const MAX_ENV_EXPANSION_DEPTH: usize = 8;
+
 /// Mask a secret value for display.
+///
+/// Values that are environment templates (`$VAR`, `${VAR}`, optionally embedded in
+/// text such as `"Bearer $LINEAR_API_KEY"`) are not secrets themselves, so they are
+/// shown as written; anything else is masked.
 pub fn mask_secret_value(val: &str) -> String {
-    if val.starts_with('$') {
+    if has_env_reference(val) {
         val.to_string()
     } else {
         "***".to_string()
     }
 }
 
-/// Resolve an environment variable reference.
+/// Resolve environment variable references anywhere in `val`.
+///
+/// Unlike the previous implementation — which only expanded a value that *started*
+/// with `$` — this also handles references embedded in a larger string, so a header
+/// like `"Bearer $LINEAR_API_KEY"` becomes `"Bearer <key>"` instead of being sent
+/// literally (which always failed authentication). Missing variables expand to an
+/// empty string, matching the previous single-reference behaviour.
 pub fn resolve_env_value(val: &str) -> String {
-    if let Some(var) = val.strip_prefix('$') {
-        env::var(var).unwrap_or_default()
-    } else {
-        val.to_string()
+    if !val.contains('$') {
+        return val.to_string();
     }
+    expand_refs(val, 0)
+}
+
+fn expand_refs(val: &str, depth: usize) -> String {
+    let mut out = String::with_capacity(val.len());
+    let mut rest = val;
+    while !rest.is_empty() {
+        let Some(dollar) = rest.find('$') else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..dollar]);
+        let tail = &rest[dollar..];
+        let Some((name, len)) = parse_env_ref(tail) else {
+            // Not a reference (e.g. a literal price or escaped dollar): keep it.
+            out.push('$');
+            rest = &tail[1..];
+            continue;
+        };
+        if depth >= MAX_ENV_EXPANSION_DEPTH {
+            out.push_str(tail);
+            break;
+        }
+        if let Ok(value) = env::var(&name) {
+            out.push_str(&expand_refs(&value, depth + 1));
+        }
+        // Missing variables expand to an empty string, as before.
+        rest = &tail[len..];
+    }
+    out
+}
+
+/// Parse a reference that starts with `$`. Returns the variable name and the total
+/// number of bytes consumed (including the `$`), or `None` when it is not a reference.
+fn parse_env_ref(tail: &str) -> Option<(String, usize)> {
+    let after = tail.strip_prefix('$')?;
+    let (name, len) = if let Some(inner) = after.strip_prefix('{') {
+        let end = inner.find('}')?;
+        let name = &inner[..end];
+        if !is_valid_env_name(name) {
+            return None;
+        }
+        (name.to_string(), end + 3)
+    } else {
+        let end = after
+            .char_indices()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
+            .map(|(i, _)| i)
+            .unwrap_or(after.len());
+        if end == 0 || !is_valid_env_name(&after[..end]) {
+            return None;
+        }
+        (after[..end].to_string(), end + 1)
+    };
+    Some((name, len))
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+fn has_env_reference(val: &str) -> bool {
+    let mut rest = val;
+    while let Some(dollar) = rest.find('$') {
+        if parse_env_ref(&rest[dollar..]).is_some() {
+            return true;
+        }
+        rest = &rest[dollar + 1..];
+    }
+    false
 }
 
 /// Mask all values in a map for display.
@@ -467,6 +549,45 @@ mod tests {
         assert_eq!(resolve_env_value("literal"), "literal");
         assert_eq!(resolve_env_value("$NONEXISTENT_VAR"), "");
         env::remove_var("TEST_MCP_VAR");
+    }
+
+    #[test]
+    fn test_env_resolution_inline_references() {
+        env::set_var("TEST_MCP_API_KEY", "test-token");
+        // The exact case from the Linear MCP docs: a static prefix before the reference.
+        assert_eq!(
+            resolve_env_value("Bearer $TEST_MCP_API_KEY"),
+            "Bearer test-token"
+        );
+        assert_eq!(resolve_env_value("${TEST_MCP_API_KEY}"), "test-token");
+        assert_eq!(
+            resolve_env_value("prefix-$TEST_MCP_API_KEY-suffix"),
+            "prefix-test-token-suffix"
+        );
+        assert_eq!(
+            resolve_env_value("$TEST_MCP_API_KEY-$TEST_MCP_API_KEY"),
+            "test-token-test-token"
+        );
+        assert_eq!(resolve_env_value("$NONEXISTENT_VAR_XYZ"), "");
+        assert_eq!(resolve_env_value("literal"), "literal");
+        // "$5" is not a variable name, so it must be left alone.
+        assert_eq!(resolve_env_value("cost $5"), "cost $5");
+        env::remove_var("TEST_MCP_API_KEY");
+    }
+
+    #[test]
+    fn test_mask_secret_value_inline_reference() {
+        env::set_var("TEST_MCP_MASK_KEY", "s3cr3t");
+        assert_eq!(
+            mask_secret_value("Bearer $TEST_MCP_MASK_KEY"),
+            "Bearer $TEST_MCP_MASK_KEY"
+        );
+        assert_eq!(
+            mask_secret_value("$TEST_MCP_MASK_KEY"),
+            "$TEST_MCP_MASK_KEY"
+        );
+        assert_eq!(mask_secret_value("Bearer s3cr3t"), "***");
+        env::remove_var("TEST_MCP_MASK_KEY");
     }
 
     #[test]
