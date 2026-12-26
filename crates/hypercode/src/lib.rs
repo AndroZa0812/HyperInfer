@@ -98,8 +98,9 @@ pub use context::{
     compact_history_with_llm, compact_history_with_llm_usage, deduplicate_read_file_outputs,
     estimate_messages_tokens, estimate_tokens, find_safe_compaction_split, model_context_profile,
     model_context_profile_from_catalog, prune_old_tool_outputs, refresh_model_catalog,
-    set_model_catalog, CompactionConfig, ModelContextProfile, ModelUsage, TokenAccounting,
-    WorkspaceContext, INSTRUCTION_FILES,
+    register_discovered_context_window, register_discovered_context_windows, set_model_catalog,
+    CompactionConfig, ModelContextProfile, ModelUsage, TokenAccounting, WorkspaceContext,
+    INSTRUCTION_FILES,
 };
 pub use line_editor::{EditorAction, LineEditor};
 pub use mcp::{
@@ -1775,9 +1776,21 @@ mod tests {
     #[test]
     fn test_model_context_profile_local_model() {
         let p = model_context_profile("qwen2.5-coder:latest");
-        assert_eq!(p.context_window, 32_000);
+        assert_eq!(p.context_window, 128_000);
         assert_eq!(p.input_cost_per_million, 0.0);
         assert_eq!(p.output_cost_per_million, 0.0);
+    }
+
+    #[test]
+    fn test_discovered_context_window_overrides_fallback() {
+        register_discovered_context_window("hyp159-test-local-model", 131_072);
+        let p = model_context_profile("HYP159-TEST-LOCAL-MODEL");
+        assert_eq!(p.context_window, 131_072);
+        let cfg = CompactionConfig::default();
+        assert_eq!(
+            cfg.effective_max_context_tokens("hyp159-test-local-model"),
+            (131_072_f64 * 0.85) as usize
+        );
     }
 
     #[test]
@@ -1809,14 +1822,16 @@ mod tests {
     fn test_compaction_config_auto_model_budget() {
         let config = CompactionConfig::default();
         assert!(config.auto_model_budget);
-        assert_eq!(config.compaction_ratio, 0.75);
-        // Claude Sonnet: 200_000 * 0.75 = 150_000
+        assert_eq!(config.compaction_ratio, 0.85);
+        assert_eq!(config.keep_recent_messages, 16);
+        assert_eq!(config.max_old_tool_output_chars, 2_400);
+        // Claude Sonnet: 200_000 * 0.85 = 170_000
         assert_eq!(
             config.effective_max_context_tokens("claude-sonnet-4-20250514"),
-            150_000
+            170_000
         );
-        // GPT-4o: 128_000 * 0.75 = 96_000
-        assert_eq!(config.effective_max_context_tokens("gpt-4o"), 96_000);
+        // GPT-4o: 128_000 * 0.85 = 108_800
+        assert_eq!(config.effective_max_context_tokens("gpt-4o"), 108_800);
     }
 
     #[test]

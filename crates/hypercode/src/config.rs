@@ -123,7 +123,7 @@ impl Default for MemorySettings {
 }
 
 /// User-facing settings (non-secret).
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct HyperCodeSettings {
     pub default_model: String,
@@ -152,6 +152,9 @@ pub struct HyperCodeSettings {
     /// Memory subsystem configuration.
     #[serde(default)]
     pub memory: MemorySettings,
+    /// Context compaction configuration.
+    #[serde(default)]
+    pub compaction: crate::context::CompactionConfig,
 }
 
 /// API keys and secrets.
@@ -168,7 +171,7 @@ pub struct HyperCodeCredentials {
 }
 
 /// Top-level persisted configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct PersistedConfig {
     pub settings: HyperCodeSettings,
     pub credentials: HyperCodeCredentials,
@@ -808,6 +811,37 @@ impl ConfigStore {
                     }
                 }
             }
+            _ if key.starts_with("compaction.") => {
+                let subkey = &key["compaction.".len()..];
+                match subkey {
+                    "ratio" | "compaction_ratio" => {
+                        let ratio: f64 = value
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("Invalid float value for {}: '{}'", key, value))?;
+                        if !(0.1..=0.98).contains(&ratio) {
+                            return Err(format!(
+                                "Invalid compaction.ratio '{}': must be between 0.1 and 0.98",
+                                value
+                            ));
+                        }
+                        cfg.settings.compaction.compaction_ratio = ratio;
+                    }
+                    "max_context_tokens" => {
+                        cfg.settings.compaction.max_context_tokens = parse_usize(value)?;
+                    }
+                    "keep_recent_messages" => {
+                        cfg.settings.compaction.keep_recent_messages = parse_usize(value)?;
+                    }
+                    "max_old_tool_output_chars" => {
+                        cfg.settings.compaction.max_old_tool_output_chars = parse_usize(value)?;
+                    }
+                    "auto_model_budget" => {
+                        cfg.settings.compaction.auto_model_budget = parse_bool(value)?;
+                    }
+                    _ => return Err(format!("Unknown configuration key: {}", key)),
+                }
+            }
             _ => return Err(format!("Unknown configuration key: {}", key)),
         }
 
@@ -856,6 +890,30 @@ impl ConfigStore {
                     "embedding_model" => cfg.settings.memory.embedding_model = None,
                     "embedding_dimensions" => cfg.settings.memory.embedding_dimensions = None,
                     "embedding_max_tokens" => cfg.settings.memory.embedding_max_tokens = None,
+                    _ => return Err(format!("Unknown configuration key: {}", key)),
+                }
+            }
+            _ if key.starts_with("compaction.") => {
+                let defaults = crate::context::CompactionConfig::default();
+                let subkey = &key["compaction.".len()..];
+                match subkey {
+                    "ratio" | "compaction_ratio" => {
+                        cfg.settings.compaction.compaction_ratio = defaults.compaction_ratio;
+                    }
+                    "max_context_tokens" => {
+                        cfg.settings.compaction.max_context_tokens = defaults.max_context_tokens;
+                    }
+                    "keep_recent_messages" => {
+                        cfg.settings.compaction.keep_recent_messages =
+                            defaults.keep_recent_messages;
+                    }
+                    "max_old_tool_output_chars" => {
+                        cfg.settings.compaction.max_old_tool_output_chars =
+                            defaults.max_old_tool_output_chars;
+                    }
+                    "auto_model_budget" => {
+                        cfg.settings.compaction.auto_model_budget = defaults.auto_model_budget;
+                    }
                     _ => return Err(format!("Unknown configuration key: {}", key)),
                 }
             }
@@ -2567,5 +2625,36 @@ mod tests {
         let store = ConfigStore::new(dir.path().to_path_buf());
         assert!(store.set_key("memory.enabled", "maybe").is_err());
         assert!(store.set_key("memory.tier0_token_cap", "lots").is_err());
+    }
+
+    #[test]
+    fn compaction_partial_toml_and_set_unset() {
+        let settings: HyperCodeSettings = toml::from_str(
+            r#"
+            [compaction]
+            compaction_ratio = 0.90
+            "#,
+        )
+        .unwrap();
+        assert_eq!(settings.compaction.compaction_ratio, 0.90);
+        assert_eq!(settings.compaction.keep_recent_messages, 16);
+        assert_eq!(settings.compaction.max_old_tool_output_chars, 2_400);
+        assert!(settings.compaction.auto_model_budget);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = ConfigStore::new(dir.path().to_path_buf());
+        store.set_key("compaction.ratio", "0.80").unwrap();
+        store
+            .set_key("compaction.keep_recent_messages", "24")
+            .unwrap();
+        assert!(store.set_key("compaction.ratio", "1.5").is_err());
+
+        let cfg = store.load().unwrap();
+        assert_eq!(cfg.settings.compaction.compaction_ratio, 0.80);
+        assert_eq!(cfg.settings.compaction.keep_recent_messages, 24);
+
+        store.unset_key("compaction.ratio").unwrap();
+        let cfg = store.load().unwrap();
+        assert_eq!(cfg.settings.compaction.compaction_ratio, 0.85);
     }
 }

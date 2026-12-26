@@ -2413,8 +2413,8 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         tool_ctx
     };
 
-    let subagents_config = ConfigStore::default_location()
-        .map(|store| store.load_settings().subagents)
+    let loaded_settings = ConfigStore::default_location()
+        .map(|store| store.load_settings())
         .unwrap_or_default();
     let agent_config = AgentConfig {
         model: model.clone(),
@@ -2422,8 +2422,9 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         compaction_model: eff.compaction_model.clone(),
         max_steps: opts.max_steps,
         approval_mode: eff.approval_mode,
+        compaction: loaded_settings.compaction,
         max_cost_usd: opts.max_cost_usd,
-        subagents: subagents_config,
+        subagents: loaded_settings.subagents,
         ..Default::default()
     };
 
