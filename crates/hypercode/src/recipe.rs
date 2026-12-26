@@ -1406,6 +1406,8 @@ sub_recipes:
     #[test]
     fn test_inline_mcp_overrides_by_name_without_disk_write() {
         let tmp = TempDir::new().unwrap();
+        // Isolate from the developer's global ~/.hypercode/mcp.json.
+        let _home = crate::mcp::config::TestHomeGuard::new(&tmp);
         write_mcp(tmp.path(), serde_json::json!([http_server("db", true)]));
         let raw = "title: r\ninstructions: x\nmcp_servers:\n  - name: db\n    transport:\n      type: stdio\n      command: echo\n";
         let recipe = parse_recipe_yaml(raw, Path::new("r.yaml")).unwrap();

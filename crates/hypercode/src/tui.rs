@@ -2302,6 +2302,13 @@ impl TuiViewport {
             }
         }
 
+        // Esc cancels the running turn (tool, stream, or subagent wait). Open
+        // overlays (palette, popup, completions) consume Esc above, so this
+        // only fires when nothing else is open.
+        if self.busy && key.code == KeyCode::Esc {
+            return EditorAction::CancelTurn;
+        }
+
         // Mode cycling: Shift+Tab always, Tab on empty buffer (when no popup/completion open)
         if key.code == KeyCode::BackTab {
             return EditorAction::CycleMode;
@@ -4637,6 +4644,31 @@ mod tests {
         assert!(
             matches!(action, EditorAction::CancelTurn),
             "expected CancelTurn, got {action:?}"
+        );
+    }
+
+    #[test]
+    fn test_busy_esc_cancels_turn_and_keeps_draft() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_busy(true);
+        vp.editor.set_buffer("draft survives esc");
+        vp.sync_from_editor();
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            matches!(action, EditorAction::CancelTurn),
+            "expected CancelTurn, got {action:?}"
+        );
+        assert_eq!(vp.editor.buffer(), "draft survives esc");
+    }
+
+    #[test]
+    fn test_idle_esc_does_not_cancel() {
+        let mut vp = TuiViewport::new("Test", TerminalSize { cols: 80, rows: 24 });
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            !matches!(action, EditorAction::CancelTurn),
+            "idle Esc must not cancel, got {action:?}"
         );
     }
 

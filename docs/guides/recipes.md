@@ -83,6 +83,20 @@ In the REPL:
 servers are scoped to the recipe run and are never written to disk. Referencing
 a missing or disabled server is an error. Use `$ENV_VAR` values for secrets.
 
+### Example: Linear integration
+
+```yaml
+mcp_servers:
+  - name: linear
+    transport:
+      type: streamable_http
+      url: https://mcp.linear.app/mcp
+      headers:
+        Authorization: Bearer $LINEAR_API_KEY
+```
+
+See [Linear Integration](linear-integration.md) for a complete guide.
+
 ## Sub-recipes and limits
 
 Sub-recipes run depth-first after their parent in one session. Paths are

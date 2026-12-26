@@ -852,14 +852,14 @@ async fn test_edit_appends_diagnostics_block() {
     use crate::tools::edit_file::EditFileTool;
 
     let tmp = std::env::temp_dir();
-    let manager = LspManager::new("/tmp").with_server_command(
+    let manager = LspManager::new(tmp.clone()).with_server_command(
         Language::Python,
         mock_argv(),
         mock_env("single"),
     );
 
     let manager = std::sync::Arc::new(manager);
-    let ctx = ToolContext::new("/tmp").with_lsp(manager.clone());
+    let ctx = ToolContext::new(tmp.clone()).with_lsp(manager.clone());
 
     // Create a test file
     let test_file = tmp.join("test_edit.py");
@@ -896,14 +896,14 @@ async fn test_write_clean_line() {
     use crate::tools::write_file::WriteFileTool;
 
     let tmp = std::env::temp_dir();
-    let manager = LspManager::new("/tmp").with_server_command(
+    let manager = LspManager::new(tmp.clone()).with_server_command(
         Language::Python,
         mock_argv(),
         mock_env("clean"),
     );
 
     let manager = std::sync::Arc::new(manager);
-    let ctx = ToolContext::new("/tmp").with_lsp(manager.clone());
+    let ctx = ToolContext::new(tmp.clone()).with_lsp(manager.clone());
 
     let test_file = tmp.join("test_write_clean.py");
     let tool = WriteFileTool;
@@ -935,14 +935,14 @@ async fn test_no_server_output_unchanged() {
     let tmp = std::env::temp_dir();
 
     // Manager with nonexistent binary
-    let manager = LspManager::new("/tmp").with_server_command(
+    let manager = LspManager::new(tmp.clone()).with_server_command(
         Language::Python,
         vec!["/nonexistent/mock_server".to_string()],
         vec![],
     );
 
-    let ctx_with_lsp = ToolContext::new("/tmp").with_lsp(std::sync::Arc::new(manager));
-    let ctx_without_lsp = ToolContext::new("/tmp");
+    let ctx_with_lsp = ToolContext::new(tmp.clone()).with_lsp(std::sync::Arc::new(manager));
+    let ctx_without_lsp = ToolContext::new(tmp.clone());
 
     let test_file = tmp.join("test_no_server.py");
     let tool = WriteFileTool;
@@ -966,13 +966,13 @@ async fn test_staged_skills_write_untouched() {
     use crate::tools::write_file::WriteFileTool;
 
     let tmp = std::env::temp_dir();
-    let manager = LspManager::new("/tmp").with_server_command(
+    let manager = LspManager::new(tmp.clone()).with_server_command(
         Language::Python,
         mock_argv(),
         mock_env("single"),
     );
 
-    let ctx = ToolContext::new("/tmp").with_lsp(std::sync::Arc::new(manager));
+    let ctx = ToolContext::new(tmp.clone()).with_lsp(std::sync::Arc::new(manager));
 
     // Write a .md file (staged skills path)
     let test_file = tmp.join("test_skill.md");
@@ -994,13 +994,13 @@ async fn test_read_triggers_warmup_only() {
     use crate::tools::read_file::ReadFileTool;
 
     let tmp = std::env::temp_dir();
-    let manager = LspManager::new("/tmp").with_server_command(
+    let manager = LspManager::new(tmp.clone()).with_server_command(
         Language::Rust,
         mock_argv(),
         mock_env("silent"),
     );
 
-    let ctx = ToolContext::new("/tmp").with_lsp(std::sync::Arc::new(manager));
+    let ctx = ToolContext::new(tmp.clone()).with_lsp(std::sync::Arc::new(manager));
 
     // Create a test file
     let test_file = tmp.join("test_read.rs");

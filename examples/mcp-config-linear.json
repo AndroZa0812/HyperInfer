@@ -1,0 +1,16 @@
+{
+  "servers": [
+    {
+      "name": "linear",
+      "transport": {
+        "type": "streamable_http",
+        "url": "https://mcp.linear.app/mcp",
+        "headers": {
+          "Authorization": "Bearer $LINEAR_API_KEY"
+        }
+      },
+      "enabled": true,
+      "auto_load": true
+    }
+  ]
+}
