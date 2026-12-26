@@ -1,11 +1,19 @@
 # Linear Integration
 
-Connect HyperCode to your Linear workspace using the official Linear MCP server.
+Connect HyperCode to Linear using Linear's official remote MCP server: a
+centrally hosted Streamable HTTP endpoint at `https://mcp.linear.app/mcp`. It
+uses OAuth 2.1, or a Linear API key sent as a bearer token.
+
+There is no `npx` package to install and no local process to spawn.
 
 ## Prerequisites
 
-- A Linear API key (generate at https://linear.app/settings/api)
-- Your Linear team ID (found in your Linear workspace URL)
+- A Linear API key with read/write scopes (generate at
+  https://linear.app/settings/api). HyperCode sends it as
+  `Authorization: Bearer $LINEAR_API_KEY`.
+- No team ID is needed: the server exposes the workspaces your credential can
+  access. For read-only access use `https://mcp.linear.app/mcp/readonly`, or
+  request the `read` scope.
 
 ## Configuration
 
@@ -17,12 +25,10 @@ Add the Linear MCP server to your `.hypercode/mcp.json`:
     {
       "name": "linear",
       "transport": {
-        "type": "stdio",
-        "command": "npx",
-        "args": ["-y", "@modelcontextprotocol/server-linear"],
-        "env": {
-          "LINEAR_API_KEY": "$LINEAR_API_KEY",
-          "LINEAR_TEAM_ID": "$LINEAR_TEAM_ID"
+        "type": "streamable_http",
+        "url": "https://mcp.linear.app/mcp",
+        "headers": {
+          "Authorization": "Bearer $LINEAR_API_KEY"
         }
       },
       "enabled": true,
@@ -32,24 +38,30 @@ Add the Linear MCP server to your `.hypercode/mcp.json`:
 }
 ```
 
-Set the environment variables:
+Values starting with `$` are resolved from the environment at connect time, so
+the key stays out of the config file.
 
 ```bash
 export LINEAR_API_KEY="your-api-key-here"
-export LINEAR_TEAM_ID="your-team-id-here"
 ```
 
-## Available Tools
+If you prefer OAuth, point a client that supports remote MCP sign-in at the same
+URL; the endpoint is identical. HyperCode's current setup uses the bearer key.
 
-Once configured, the following Linear tools become available:
+Removing an older stdio setup: delete any server entry that runs
+`npx -y @modelcontextprotocol/server-linear` and replace it with the HTTP entry
+above. That package is not Linear's official server.
 
-- `linear__list_issues` - List issues in your workspace
-- `linear__get_issue` - Get details of a specific issue
-- `linear__create_issue` - Create a new issue
-- `linear__update_issue` - Update an existing issue
-- `linear__list_teams` - List all teams
-- `linear__list_projects` - List all projects
-- `linear__search_issues` - Search issues by query
+## Available tools
+
+Tools are namespaced as `linear__<tool>`. The exact list depends on the server
+version, so ask the server rather than trusting a list:
+
+```
+/mcp tools linear
+```
+
+`/mcp status linear` shows the connection state and tool count.
 
 ## Example: Create Issue from Code Review
 
@@ -101,6 +113,12 @@ mcp_servers:
 
 ## Troubleshooting
 
-- **Authentication errors**: Verify your `LINEAR_API_KEY` is correct and has the right scopes
-- **Team ID errors**: Ensure `LINEAR_TEAM_ID` matches your workspace
-- **Tool not found**: Run `hypercode mcp list` to verify the server is connected
+- **Authentication errors**: check `LINEAR_API_KEY` is exported, is a current
+  key, and has the scopes you need. `/mcp status linear` shows the connect
+  error.
+- **404 or connection refused**: the URL must be `https://mcp.linear.app/mcp`.
+  The legacy `/sse` endpoint is retired and HyperCode does not implement SSE.
+- **Tool not found**: run `/mcp tools linear`; tool names come from the server,
+  and older guides may list names this version does not expose.
+- **Read-only behaviour**: use `https://mcp.linear.app/mcp/readonly` if you do
+  not want write tools available.

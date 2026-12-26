@@ -175,6 +175,19 @@ impl McpManager {
             .collect()
     }
 
+    /// Connect every enabled `auto_load` server concurrently.
+    ///
+    /// Returns one entry per server in config order, with the tool count or the
+    /// connection error, so one slow or broken server never delays the others.
+    pub async fn connect_auto_load(&self) -> Vec<(String, Result<usize, String>)> {
+        let names = self.auto_load_server_names().await;
+        futures::future::join_all(names.into_iter().map(|name| async move {
+            let result = self.connect_server(&name).await;
+            (name, result.map(|tools| tools.len()))
+        }))
+        .await
+    }
+
     /// Disconnect from an MCP server.
     pub async fn disconnect_server(&self, name: &str) -> Result<(), String> {
         disconnect_server(name, &self.runtime).await

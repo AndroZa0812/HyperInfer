@@ -2568,13 +2568,15 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
     // failing server prints a warning and never blocks startup.
     if recipe_plan.is_none() {
         let mcp = agent.mcp_manager().clone();
-        let auto = mcp.auto_load_server_names().await;
-        if !auto.is_empty() {
-            for name in &auto {
-                if let Err(e) = mcp.connect_server(name).await {
-                    eprintln!("Warning: MCP server '{}' auto_load failed: {}", name, e);
-                }
+        // Connect auto_load servers concurrently: a slow stdio server must not
+        // delay TUI startup behind its full timeout.
+        let results = mcp.connect_auto_load().await;
+        for (name, result) in &results {
+            if let Err(e) = result {
+                eprintln!("Warning: MCP server '{}' auto_load failed: {}", name, e);
             }
+        }
+        if !results.is_empty() {
             agent.sync_mcp_tools().await;
         }
     }

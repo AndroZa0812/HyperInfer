@@ -89,12 +89,10 @@ a missing or disabled server is an error. Use `$ENV_VAR` values for secrets.
 mcp_servers:
   - name: linear
     transport:
-      type: stdio
-      command: npx
-      args: ["-y", "@modelcontextprotocol/server-linear"]
-      env:
-        LINEAR_API_KEY: $LINEAR_API_KEY
-        LINEAR_TEAM_ID: $LINEAR_TEAM_ID
+      type: streamable_http
+      url: https://mcp.linear.app/mcp
+      headers:
+        Authorization: Bearer $LINEAR_API_KEY
 ```
 
 See [Linear Integration](linear-integration.md) for a complete guide.
