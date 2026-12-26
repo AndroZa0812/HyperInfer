@@ -104,6 +104,7 @@ pub async fn discover_models_from_config(
         }
     }
 
+    crate::context::register_discovered_context_windows(&all_models);
     Ok(all_models)
 }
 

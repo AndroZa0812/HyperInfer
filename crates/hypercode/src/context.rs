@@ -278,9 +278,38 @@ pub struct ModelContextProfile {
 }
 
 static SHARED_CATALOG: OnceLock<RwLock<ModelCatalog>> = OnceLock::new();
+static DISCOVERED_CONTEXT_WINDOWS: OnceLock<RwLock<HashMap<String, usize>>> = OnceLock::new();
 
 fn shared_catalog() -> &'static RwLock<ModelCatalog> {
     SHARED_CATALOG.get_or_init(|| RwLock::new(ModelCatalog::new()))
+}
+
+fn discovered_context_windows() -> &'static RwLock<HashMap<String, usize>> {
+    DISCOVERED_CONTEXT_WINDOWS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Register a provider-discovered context window for `model` so compaction
+/// budgets use the real window reported by `/v1/models` instead of a static fallback.
+pub fn register_discovered_context_window(model: &str, context_window: usize) {
+    if context_window == 0 {
+        return;
+    }
+    if let Ok(mut guard) = discovered_context_windows().write() {
+        guard.insert(model.to_lowercase(), context_window);
+    }
+}
+
+/// Register context windows from a batch of discovered models.
+pub fn register_discovered_context_windows(models: &[hyperinfer_core::DiscoveredModel]) {
+    if let Ok(mut guard) = discovered_context_windows().write() {
+        for m in models {
+            if let Some(ctx) = m.context_window {
+                if ctx > 0 {
+                    guard.insert(m.id.to_lowercase(), ctx);
+                }
+            }
+        }
+    }
 }
 
 /// Replace the process-wide `ModelCatalog` used by `model_context_profile`.
@@ -333,12 +362,30 @@ pub fn model_context_profile_from_catalog(
 /// Prefers live metadata from `hyperinfer_core::ModelCatalog` when loaded;
 /// falls back to conservative defaults when offline or for unknown local models.
 pub fn model_context_profile(model: &str) -> ModelContextProfile {
+    let discovered_window = discovered_context_windows()
+        .read()
+        .ok()
+        .and_then(|guard| guard.get(&model.to_lowercase()).copied());
+
     if let Ok(guard) = shared_catalog().read() {
         if !guard.is_empty() {
-            if let Some(profile) = model_context_profile_from_catalog(&guard, model) {
+            if let Some(mut profile) = model_context_profile_from_catalog(&guard, model) {
+                if let Some(win) = discovered_window {
+                    profile.context_window = win;
+                }
                 return profile;
             }
         }
+    }
+
+    if let Some(win) = discovered_window {
+        return ModelContextProfile {
+            context_window: win,
+            input_cost_per_million: 0.0,
+            output_cost_per_million: 0.0,
+            cache_read_cost_per_million: 0.0,
+            cache_creation_cost_per_million: 0.0,
+        };
     }
 
     let lower = model.to_lowercase();
@@ -404,9 +451,9 @@ pub fn model_context_profile(model: &str) -> ModelContextProfile {
             cache_creation_cost_per_million: 1.25,
         }
     } else {
-        // Local models (qwen, llama, etc.)
+        // Local / unknown models (qwen, llama, etc.)
         ModelContextProfile {
-            context_window: 32_000,
+            context_window: 128_000,
             input_cost_per_million: 0.0,
             output_cost_per_million: 0.0,
             cache_read_cost_per_million: 0.0,
@@ -417,6 +464,7 @@ pub fn model_context_profile(model: &str) -> ModelContextProfile {
 
 /// Configuration for automatic and manual context compaction.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CompactionConfig {
     /// Trigger automatic compaction when estimated history tokens exceed this threshold.
     pub max_context_tokens: usize,
@@ -433,10 +481,10 @@ pub struct CompactionConfig {
 impl Default for CompactionConfig {
     fn default() -> Self {
         Self {
-            max_context_tokens: 32_000,
-            keep_recent_messages: 6,
-            max_old_tool_output_chars: 800,
-            compaction_ratio: 0.75,
+            max_context_tokens: 128_000,
+            keep_recent_messages: 16,
+            max_old_tool_output_chars: 2_400,
+            compaction_ratio: 0.85,
             auto_model_budget: true,
         }
     }
