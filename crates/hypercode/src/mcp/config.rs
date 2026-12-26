@@ -144,8 +144,6 @@ pub fn validate_transport(transport: &McpTransport) -> Result<(), String> {
     Ok(())
 }
 
-const MAX_ENV_EXPANSION_DEPTH: usize = 8;
-
 /// Mask a secret value for display.
 ///
 /// Values that are environment templates (`$VAR`, `${VAR}`, optionally embedded in
@@ -170,10 +168,10 @@ pub fn resolve_env_value(val: &str) -> String {
     if !val.contains('$') {
         return val.to_string();
     }
-    expand_refs(val, 0)
+    expand_refs(val)
 }
 
-fn expand_refs(val: &str, depth: usize) -> String {
+fn expand_refs(val: &str) -> String {
     let mut out = String::with_capacity(val.len());
     let mut rest = val;
     while !rest.is_empty() {
@@ -189,14 +187,11 @@ fn expand_refs(val: &str, depth: usize) -> String {
             rest = &tail[1..];
             continue;
         };
-        if depth >= MAX_ENV_EXPANSION_DEPTH {
-            out.push_str(tail);
-            break;
-        }
         if let Ok(value) = env::var(&name) {
-            out.push_str(&expand_refs(&value, depth + 1));
+            // Insert the value verbatim: a `$WORD` inside it is literal data, not
+            // another reference, so secrets are never re-interpreted.
+            out.push_str(&value);
         }
-        // Missing variables expand to an empty string, as before.
         rest = &tail[len..];
     }
     out
@@ -572,6 +567,13 @@ mod tests {
         assert_eq!(resolve_env_value("literal"), "literal");
         // "$5" is not a variable name, so it must be left alone.
         assert_eq!(resolve_env_value("cost $5"), "cost $5");
+        // A resolved value is inserted verbatim: `$WORD` inside it is literal data.
+        env::set_var("TEST_MCP_NESTED", "prefix-$TEST_MCP_API_KEY");
+        assert_eq!(
+            resolve_env_value("$TEST_MCP_NESTED"),
+            "prefix-$TEST_MCP_API_KEY"
+        );
+        env::remove_var("TEST_MCP_NESTED");
         env::remove_var("TEST_MCP_API_KEY");
     }
 
