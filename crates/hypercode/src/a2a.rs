@@ -1317,7 +1317,7 @@ async fn http_rpc_handler(
         let mut rx = record_arc.lock().await.events_tx.subscribe();
         let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
             Box::pin(futures::stream::poll_fn(move |cx| {
-                let mut fut = Box::pin(rx.recv());
+                let mut fut = std::pin::pin!(rx.recv());
                 match std::future::Future::poll(fut.as_mut(), cx) {
                     std::task::Poll::Ready(Ok(ev)) => {
                         let resp =
