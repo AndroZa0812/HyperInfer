@@ -1,5 +1,8 @@
+use super::embed::{cosine_similarity, decode_embedding, encode_embedding, Embedder};
 use super::sqlite::{build_fts_match_query, default_memory_db_path, LocalSqliteMemoryStore};
 use super::{MemoryDraft, MemoryError, MemoryScope, MemoryStatus, MemoryStore};
+use async_trait::async_trait;
+use std::sync::Arc;
 use tempfile::TempDir;
 
 fn draft(content: &str, scope: MemoryScope) -> MemoryDraft {
@@ -276,4 +279,182 @@ async fn stats_reports_per_scope_counts() {
     assert_eq!(user.current, 1);
     assert_eq!(s.embedded, 0);
     assert!(s.db_size_bytes > 0);
+}
+
+// Mock embedder that returns deterministic vectors based on keywords.
+struct MockEmbedder {
+    model: String,
+    fail: bool,
+}
+
+impl MockEmbedder {
+    fn new(model: &str) -> Self {
+        Self {
+            model: model.to_string(),
+            fail: false,
+        }
+    }
+
+    fn failing(model: &str) -> Self {
+        Self {
+            model: model.to_string(),
+            fail: true,
+        }
+    }
+}
+
+#[async_trait]
+impl Embedder for MockEmbedder {
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    async fn embed_document(&self, text: &str) -> Result<Vec<f32>, MemoryError> {
+        if self.fail {
+            return Err(MemoryError::EmbeddingUnavailable);
+        }
+        // Deterministic 4-dim vector based on keyword presence.
+        let mut vec = vec![0.0f32; 4];
+        if text.contains("cargo") || text.contains("build") {
+            vec[0] = 1.0;
+        }
+        if text.contains("test") {
+            vec[1] = 1.0;
+        }
+        if text.contains("deploy") || text.contains("release") {
+            vec[2] = 1.0;
+        }
+        if text.contains("docs") || text.contains("readme") {
+            vec[3] = 1.0;
+        }
+        Ok(vec)
+    }
+
+    async fn embed_query(&self, text: &str) -> Result<Vec<f32>, MemoryError> {
+        self.embed_document(text).await
+    }
+}
+
+#[tokio::test]
+async fn hybrid_search_finds_semantic_match_without_exact_keyword() {
+    let store = LocalSqliteMemoryStore::in_memory()
+        .unwrap()
+        .with_embedder(Arc::new(MockEmbedder::new("mock-embed")));
+
+    // Save a memory about "building" — shares embedding space with "cargo"
+    store
+        .save(draft(
+            "compile the project with the build tool",
+            MemoryScope::Repo,
+        ))
+        .await
+        .unwrap();
+
+    // Small delay to let async embedding complete.
+    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+    // Search for "cargo" — no exact keyword match, but semantic match via embedding.
+    let hits = store
+        .search("cargo", Some(MemoryScope::Repo), 10)
+        .await
+        .unwrap();
+    assert!(
+        !hits.is_empty(),
+        "hybrid search should find semantic match even without exact keyword"
+    );
+}
+
+#[tokio::test]
+async fn failing_embedder_still_saves_and_searches_via_fts() {
+    let store = LocalSqliteMemoryStore::in_memory()
+        .unwrap()
+        .with_embedder(Arc::new(MockEmbedder::failing("mock-embed")));
+
+    // Save should succeed even though embedding fails.
+    let saved = store
+        .save(draft("important fact about cargo test", MemoryScope::Repo))
+        .await
+        .unwrap();
+    assert_eq!(saved.content, "important fact about cargo test");
+
+    // Search should still work via FTS5.
+    let hits = store
+        .search("cargo test", Some(MemoryScope::Repo), 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record.id, saved.id);
+}
+
+#[tokio::test]
+async fn reindex_backfills_missing_embeddings() {
+    // First, save without an embedder.
+    let store_no_embed = LocalSqliteMemoryStore::in_memory().unwrap();
+    store_no_embed
+        .save(draft("cargo test runs tests", MemoryScope::Repo))
+        .await
+        .unwrap();
+    store_no_embed
+        .save(draft("cargo build compiles", MemoryScope::Repo))
+        .await
+        .unwrap();
+
+    // Verify no embeddings.
+    let stats = store_no_embed.stats().await.unwrap();
+    assert_eq!(stats.embedded, 0);
+
+    // Now attach an embedder and reindex.
+    let store_with_embed = store_no_embed
+        .clone()
+        .with_embedder(Arc::new(MockEmbedder::new("mock-embed")));
+    let (reindexed, failed) = store_with_embed.reindex().await.unwrap();
+    assert_eq!(reindexed, 2);
+    assert_eq!(failed, 0);
+
+    // Verify embeddings are now present.
+    let stats = store_with_embed.stats().await.unwrap();
+    assert_eq!(stats.embedded, 2);
+}
+
+#[tokio::test]
+async fn reindex_with_model_change_reembeds() {
+    let store = LocalSqliteMemoryStore::in_memory()
+        .unwrap()
+        .with_embedder(Arc::new(MockEmbedder::new("model-v1")));
+
+    store
+        .save(draft("cargo test", MemoryScope::Repo))
+        .await
+        .unwrap();
+
+    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+    // Reindex with a different model name — should re-embed.
+    let store_v2 = store
+        .clone()
+        .with_embedder(Arc::new(MockEmbedder::new("model-v2")));
+    let (reindexed, failed) = store_v2.reindex().await.unwrap();
+    assert_eq!(reindexed, 1);
+    assert_eq!(failed, 0);
+}
+
+#[test]
+fn encode_decode_embedding_roundtrip() {
+    let original = vec![0.1, 0.2, 0.3, -0.5, 1.0];
+    let encoded = encode_embedding(&original);
+    assert_eq!(encoded.len(), original.len() * 4);
+    let decoded = decode_embedding(&encoded).unwrap();
+    assert_eq!(decoded, original);
+}
+
+#[test]
+fn cosine_similarity_math() {
+    let a = vec![1.0, 0.0];
+    let b = vec![0.0, 1.0];
+    assert!((cosine_similarity(&a, &b) - 0.0).abs() < 1e-6);
+
+    let c = vec![1.0, 1.0];
+    assert!((cosine_similarity(&a, &c) - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+
+    assert!((cosine_similarity(&a, &a) - 1.0).abs() < 1e-6);
 }

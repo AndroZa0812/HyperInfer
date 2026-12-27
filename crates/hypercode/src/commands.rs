@@ -158,6 +158,12 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
         description: "Show bundled .hypercode/ conventions reference docs or load a skill",
         usage: "/docs [skill-name]",
     },
+    SlashCommandSpec {
+        name: "memory",
+        aliases: &[],
+        description: "Manage persistent memory (search, add, show, clear, stats)",
+        usage: "/memory [show|search|add|clear|reindex|stats|help] [args]",
+    },
 ];
 
 /// Subcommand actions for the /skills command.
@@ -229,6 +235,10 @@ pub enum ReplCommand {
         check: bool,
         version: Option<String>,
         yes: bool,
+    },
+    Memory {
+        subcommand: String,
+        args: Vec<String>,
     },
 }
 
@@ -523,6 +533,12 @@ impl ReplCommand {
                     version,
                     yes,
                 }
+            }
+            "memory" => {
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                let subcommand = parts.get(1).map(|s| s.to_string()).unwrap_or_default();
+                let args = parts.iter().skip(2).map(|s| s.to_string()).collect();
+                ReplCommand::Memory { subcommand, args }
             }
             _ => return Some(Err(format!("Unknown command: /{}", cmd_name))),
         };
@@ -1257,6 +1273,266 @@ pub async fn execute_repl_command(
             };
             (result, false)
         }
+        ReplCommand::Memory { subcommand, args } => {
+            let store = match agent.memory_store() {
+                Some(s) => s.clone(),
+                None => return ("Memory is disabled or unavailable.".to_string(), false),
+            };
+            let result = execute_memory_command(&store, &subcommand, &args).await;
+            (result, false)
+        }
+    }
+}
+
+async fn execute_memory_command(
+    store: &Arc<dyn crate::memory::MemoryStore>,
+    subcommand: &str,
+    args: &[String],
+) -> String {
+    match subcommand {
+        "" | "help" => memory_help(),
+        "show" => memory_show(store, args).await,
+        "search" => memory_search(store, args).await,
+        "add" => memory_add(store, args).await,
+        "clear" => memory_clear(store, args).await,
+        "reindex" => memory_reindex(store).await,
+        "stats" => memory_stats(store).await,
+        other => format!("Unknown memory subcommand: {}. Use /memory help.", other),
+    }
+}
+
+fn memory_help() -> String {
+    "Memory commands:\n\
+     /memory show [scope] [--history]    List memories (scope: user|repo|team)\n\
+     /memory search <query> [scope]      Search memories\n\
+     /memory add <fact> [--scope user|repo|team] [--tags a,b]  Add a memory\n\
+     /memory clear <scope> [--yes] [--history]  Clear memories (requires --yes)\n\
+     /memory reindex                     Reindex memories for search\n\
+     /memory stats                       Show memory statistics\n\
+     /memory help                        Show this help"
+        .to_string()
+}
+
+async fn memory_show(store: &Arc<dyn crate::memory::MemoryStore>, args: &[String]) -> String {
+    let scope = parse_memory_scope_arg(args);
+    let include_expired = args.iter().any(|a| a == "--history");
+    let limit = 20;
+
+    match store.list(scope, include_expired, limit).await {
+        Ok(records) if records.is_empty() => {
+            let scope_str = scope.map(|s| s.as_str()).unwrap_or("all");
+            format!("No memories in scope '{}'.", scope_str)
+        }
+        Ok(records) => {
+            let mut out = format!("Memories ({}):\n\n", records.len());
+            for record in &records {
+                let id_prefix = &record.id[..8.min(record.id.len())];
+                let tags = if record.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [tags: {}]", record.tags.join(", "))
+                };
+                out.push_str(&format!(
+                    "[{}] scope={} status={} created={}\n  {}{}\n",
+                    id_prefix,
+                    record.scope,
+                    record.status,
+                    record.created_at.format("%Y-%m-%d %H:%M"),
+                    truncate(&record.content, 150),
+                    tags
+                ));
+            }
+            out
+        }
+        Err(e) => format!("Failed to list memories: {}", e),
+    }
+}
+
+async fn memory_search(store: &Arc<dyn crate::memory::MemoryStore>, args: &[String]) -> String {
+    if args.is_empty() {
+        return "Usage: /memory search <query> [scope]".to_string();
+    }
+    let scope = args
+        .last()
+        .filter(|_| args.len() > 1)
+        .and_then(|arg| crate::memory::MemoryScope::parse_str(arg).ok());
+    let query_end = args.len() - usize::from(scope.is_some());
+    let query = args[..query_end].join(" ");
+
+    match store.search(&query, scope, 8).await {
+        Ok(hits) if hits.is_empty() => format!("No memories found matching '{}'.", query),
+        Ok(hits) => {
+            let mut out = format!("Found {} memory(ies) matching '{}':\n\n", hits.len(), query);
+            for (i, hit) in hits.iter().enumerate() {
+                let id_prefix = &hit.record.id[..8.min(hit.record.id.len())];
+                let tags = if hit.record.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [tags: {}]", hit.record.tags.join(", "))
+                };
+                out.push_str(&format!(
+                    "{}. [{}] scope={} score={:.3}{}\n   {}\n",
+                    i + 1,
+                    id_prefix,
+                    hit.record.scope,
+                    hit.score,
+                    tags,
+                    truncate(&hit.record.content, 150)
+                ));
+            }
+            out
+        }
+        Err(e) => format!("Memory search failed: {}", e),
+    }
+}
+
+async fn memory_add(store: &Arc<dyn crate::memory::MemoryStore>, args: &[String]) -> String {
+    if args.is_empty() {
+        return "Usage: /memory add <fact> [--scope user|repo|team] [--tags a,b]".to_string();
+    }
+
+    let mut content = String::new();
+    let mut scope = crate::memory::MemoryScope::Repo;
+    let mut tags = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--scope" => {
+                i += 1;
+                if i < args.len() {
+                    if let Ok(s) = crate::memory::MemoryScope::parse_str(&args[i]) {
+                        scope = s;
+                    }
+                }
+            }
+            "--tags" => {
+                i += 1;
+                if i < args.len() {
+                    tags = args[i]
+                        .split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                }
+            }
+            other => {
+                if content.is_empty() {
+                    content = other.to_string();
+                } else {
+                    content.push(' ');
+                    content.push_str(other);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if content.is_empty() {
+        return "Memory content is empty.".to_string();
+    }
+
+    let draft = crate::memory::MemoryDraft {
+        content,
+        scope,
+        tags,
+        supersedes: None,
+    };
+
+    match store.save(draft).await {
+        Ok(record) => {
+            let id_prefix = &record.id[..8.min(record.id.len())];
+            format!("Memory saved: [{}] scope={}", id_prefix, record.scope)
+        }
+        Err(e) => format!("Failed to save memory: {}", e),
+    }
+}
+
+async fn memory_clear(store: &Arc<dyn crate::memory::MemoryStore>, args: &[String]) -> String {
+    if args.is_empty() {
+        return "Usage: /memory clear <scope> [--yes] [--history]".to_string();
+    }
+
+    let scope_str = &args[0];
+    let has_yes = args.iter().any(|a| a == "--yes");
+    let purge_history = args.iter().any(|a| a == "--history");
+
+    let scope = match crate::memory::MemoryScope::parse_str(scope_str) {
+        Ok(s) => s,
+        Err(_) => return format!("Invalid scope '{}'. Use: user, repo, team.", scope_str),
+    };
+
+    if !has_yes {
+        return format!(
+            "Refusing to clear scope '{}' without --yes. Use /memory clear {} --yes{} to confirm.",
+            scope,
+            scope,
+            if purge_history { " --history" } else { "" }
+        );
+    }
+
+    match store.clear(scope, purge_history).await {
+        Ok(count) => {
+            if purge_history {
+                format!(
+                    "Purged {} expired memory(ies) from scope '{}'.",
+                    count, scope
+                )
+            } else {
+                format!("Cleared {} memory(ies) from scope '{}'.", count, scope)
+            }
+        }
+        Err(e) => format!("Failed to clear memories: {}", e),
+    }
+}
+
+async fn memory_reindex(store: &Arc<dyn crate::memory::MemoryStore>) -> String {
+    match store.reindex().await {
+        Ok((reindexed, failed)) => {
+            format!(
+                "Reindex complete: {} reindexed, {} failed.",
+                reindexed, failed
+            )
+        }
+        Err(e) => format!("Reindex failed: {}", e),
+    }
+}
+
+async fn memory_stats(store: &Arc<dyn crate::memory::MemoryStore>) -> String {
+    match store.stats().await {
+        Ok(stats) => {
+            let mut out = "Memory statistics:\n\n".to_string();
+            for (scope, scope_stats) in &stats.per_scope {
+                out.push_str(&format!(
+                    "  {}: {} current, {} expired, {} pending\n",
+                    scope, scope_stats.current, scope_stats.expired, scope_stats.pending
+                ));
+            }
+            out.push_str(&format!("  Embedded: {}\n", stats.embedded));
+            out.push_str(&format!("  DB size: {} bytes\n", stats.db_size_bytes));
+            if let Some(err) = &stats.last_embedding_error {
+                out.push_str(&format!("  Last embedding error: {}\n", err));
+            }
+            out
+        }
+        Err(e) => format!("Failed to get memory stats: {}", e),
+    }
+}
+
+fn parse_memory_scope_arg(args: &[String]) -> Option<crate::memory::MemoryScope> {
+    args.first()
+        .and_then(|s| crate::memory::MemoryScope::parse_str(s).ok())
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        s.to_string()
+    } else {
+        let mut cut = max;
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}…", &s[..cut])
     }
 }
 

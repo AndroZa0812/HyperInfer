@@ -4,6 +4,7 @@ pub mod bash;
 pub mod edit_file;
 pub mod grep;
 pub mod list_files;
+pub mod memory;
 pub mod read_file;
 pub mod subagent;
 pub mod write_file;

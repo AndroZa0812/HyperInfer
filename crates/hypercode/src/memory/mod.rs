@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 
+pub mod embed;
 pub mod rrf;
+pub mod runtime;
 pub mod sqlite;
 pub mod tier0;
 pub mod types;
@@ -41,6 +43,12 @@ pub trait MemoryStore: Send + Sync {
 
     /// Return store statistics.
     async fn stats(&self) -> Result<MemoryStats, MemoryError>;
+
+    /// Reindex memories that are missing embeddings or have stale model versions.
+    /// Returns (reindexed_count, failed_count).
+    async fn reindex(&self) -> Result<(usize, usize), MemoryError> {
+        Ok((0, 0))
+    }
 }
 
 #[cfg(test)]
