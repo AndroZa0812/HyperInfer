@@ -1,7 +1,9 @@
 use crate::tools::subagent::SubagentProfile;
+use hyperinfer_core::Usage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -47,9 +49,50 @@ pub struct SubagentEntry {
     pub transcript: Vec<SubagentTranscriptItem>,
 }
 
+/// A completed subagent's result, sent to the parent's completion inbox.
+#[derive(Debug, Clone)]
+pub struct SubagentCompletion {
+    pub id: String,
+    pub role: String,
+    pub profile: SubagentProfile,
+    pub model: String,
+    pub steps_taken: usize,
+    pub is_error: bool,
+    pub cancelled: bool,
+    pub output: String,
+    pub worktree_branch: Option<String>,
+    pub usage: Usage,
+}
+
+/// Format a completion as a concise notification message for the parent agent.
+pub fn format_completion_message(c: &SubagentCompletion) -> String {
+    let status = if c.cancelled {
+        "cancelled"
+    } else if c.is_error {
+        "failed"
+    } else {
+        "completed"
+    };
+    let branch_info = c
+        .worktree_branch
+        .as_ref()
+        .map(|b| format!(" (branch: {b})"))
+        .unwrap_or_default();
+    format!(
+        "[subagent {status}] {role} (id: {id}) finished after {steps} steps{branch}. Output: {output}",
+        status = status,
+        role = c.role,
+        id = c.id,
+        steps = c.steps_taken,
+        branch = branch_info,
+        output = c.output
+    )
+}
+
 pub struct SubagentRegistry {
     entries: Vec<SubagentEntry>,
     by_id: HashMap<String, usize>,
+    cancel_tokens: HashMap<String, CancellationToken>,
 }
 
 fn now_ms() -> i64 {
@@ -82,7 +125,48 @@ impl SubagentRegistry {
         Self {
             entries: Vec::new(),
             by_id: HashMap::new(),
+            cancel_tokens: HashMap::new(),
         }
+    }
+
+    /// Store the cancellation token for a running subagent.
+    pub fn register_cancel_token(&mut self, id: &str, token: CancellationToken) {
+        self.cancel_tokens.insert(id.to_string(), token);
+    }
+
+    /// Cancel a running subagent by id. Returns true if a running subagent was found and cancelled.
+    pub fn cancel_subagent(&mut self, id: &str) -> bool {
+        if let Some(token) = self.cancel_tokens.get(id) {
+            token.cancel();
+        }
+        if let Some(e) = self.get_mut(id) {
+            if matches!(e.status, SubagentStatus::Running) {
+                e.status = SubagentStatus::Cancelled;
+                e.completed_at_ms = Some(now_ms());
+                e.current_tool = None;
+                self.cancel_tokens.remove(id);
+                self.evict_completed();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Cancel all running subagents. Returns the count of subagents cancelled.
+    pub fn cancel_all_running(&mut self) -> usize {
+        let running_ids: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| matches!(e.status, SubagentStatus::Running))
+            .map(|e| e.id.clone())
+            .collect();
+        let mut count = 0;
+        for id in running_ids {
+            if self.cancel_subagent(&id) {
+                count += 1;
+            }
+        }
+        count
     }
 
     pub fn register(
@@ -93,6 +177,9 @@ impl SubagentRegistry {
         model: String,
         isolation: String,
     ) {
+        if self.by_id.contains_key(&id) {
+            return;
+        }
         let entry = SubagentEntry {
             id: id.clone(),
             role,
@@ -115,6 +202,12 @@ impl SubagentRegistry {
 
     pub fn record_prompt(&mut self, id: &str, text: String) {
         if let Some(e) = self.get_mut(id) {
+            if matches!(
+                e.transcript.first(),
+                Some(SubagentTranscriptItem::Prompt { .. })
+            ) {
+                return;
+            }
             e.transcript.push(SubagentTranscriptItem::Prompt { text });
         }
     }
@@ -193,6 +286,7 @@ impl SubagentRegistry {
             e.completed_at_ms = Some(now_ms());
             e.current_tool = None;
         }
+        self.cancel_tokens.remove(id);
         self.evict_completed();
     }
 
@@ -202,6 +296,7 @@ impl SubagentRegistry {
             e.completed_at_ms = Some(now_ms());
             e.current_tool = None;
         }
+        self.cancel_tokens.remove(id);
         self.evict_completed();
     }
 
@@ -221,6 +316,7 @@ impl SubagentRegistry {
             if !matches!(self.entries[i].status, SubagentStatus::Running) {
                 let id = self.entries[i].id.clone();
                 self.by_id.remove(&id);
+                self.cancel_tokens.remove(&id);
                 self.entries.remove(i);
                 to_remove -= 1;
             } else {

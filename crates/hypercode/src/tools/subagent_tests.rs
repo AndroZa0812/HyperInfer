@@ -1276,3 +1276,201 @@ async fn test_usage_ledger_survives_runtime_turns() {
     assert_eq!(drained[0].0, "late-model");
     assert_eq!(drained[0].1.input_tokens, 5);
 }
+
+// --- HYP-161: async background subagents ---
+
+#[tokio::test]
+async fn test_background_invoke_returns_immediately() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let backend = Arc::new(ScriptedBackend::new(
+        vec![ScriptedBackend::text("background result")],
+        100,
+    ));
+    let mut runtime = runtime_with(backend, SubagentConfig::default());
+    runtime.completion_tx = Some(tx);
+    let ctx = context_with(runtime);
+
+    let out = InvokeSubagentTool
+        .execute(
+            serde_json::json!({"role": "Bg", "prompt": "do work", "background": true}),
+            &ctx,
+        )
+        .await;
+
+    assert!(!out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("started in background"),
+        "{}",
+        out.content
+    );
+    assert!(out.content.contains("id: "), "{}", out.content);
+
+    // Wait for the completion to arrive
+    let completion = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("completion should arrive")
+        .expect("completion message should be received");
+
+    assert_eq!(completion.role, "Bg");
+    assert!(!completion.is_error);
+    assert!(completion.output.contains("background result"));
+}
+
+#[tokio::test]
+async fn test_background_defaults_to_true_when_channel_wired() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let backend = Arc::new(ScriptedBackend::new(
+        vec![ScriptedBackend::text("result")],
+        50,
+    ));
+    let mut runtime = runtime_with(backend, SubagentConfig::default());
+    runtime.completion_tx = Some(tx);
+    let ctx = context_with(runtime);
+
+    // No explicit "background" arg - should default to true since channel is wired
+    let out = InvokeSubagentTool
+        .execute(
+            serde_json::json!({"role": "AutoBg", "prompt": "work"}),
+            &ctx,
+        )
+        .await;
+
+    assert!(!out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("started in background"),
+        "{}",
+        out.content
+    );
+}
+
+#[tokio::test]
+async fn test_background_false_forces_sync() {
+    let backend = Arc::new(ScriptedBackend::new(
+        vec![ScriptedBackend::text("sync result")],
+        50,
+    ));
+    let ctx = context_with(runtime_with(backend, SubagentConfig::default()));
+
+    let out = InvokeSubagentTool
+        .execute(
+            serde_json::json!({"role": "Sync", "prompt": "work", "background": false}),
+            &ctx,
+        )
+        .await;
+
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains("sync result"), "{}", out.content);
+    assert!(!out.content.contains("started in background"));
+}
+
+#[tokio::test]
+async fn test_manage_subagents_list() {
+    let backend = Arc::new(ScriptedBackend::new(
+        vec![ScriptedBackend::text("result")],
+        50,
+    ));
+    let runtime = runtime_with(backend.clone(), SubagentConfig::default());
+    let ctx = context_with(runtime);
+
+    // List when empty
+    let out = ManageSubagentsTool
+        .execute(serde_json::json!({"action": "list"}), &ctx)
+        .await;
+    assert!(!out.is_error);
+    assert!(out.content.contains("No subagents"), "{}", out.content);
+
+    // Spawn a subagent and list it
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut runtime2 = runtime_with(backend, SubagentConfig::default());
+    runtime2.completion_tx = Some(tx);
+    let ctx2 = context_with(runtime2);
+
+    let _ = InvokeSubagentTool
+        .execute(
+            serde_json::json!({"role": "Listed", "prompt": "work", "background": true}),
+            &ctx2,
+        )
+        .await;
+
+    // Give it a moment to register
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let out = ManageSubagentsTool
+        .execute(serde_json::json!({"action": "list"}), &ctx2)
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains("Listed"), "{}", out.content);
+}
+
+#[tokio::test]
+async fn test_manage_subagents_cancel() {
+    let backend = Arc::new(ScriptedBackend::new(
+        vec![ScriptedBackend::text("result")],
+        500,
+    ));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut runtime = runtime_with(backend, SubagentConfig::default());
+    runtime.completion_tx = Some(tx);
+    let ctx = context_with(runtime);
+
+    let out = InvokeSubagentTool
+        .execute(
+            serde_json::json!({"role": "ToCancel", "prompt": "work", "background": true}),
+            &ctx,
+        )
+        .await;
+    assert!(!out.is_error);
+
+    // Extract the subagent id from the output (format: "id: {uuid}, profile: ...")
+    let id_start = out.content.find("id: ").unwrap() + 4;
+    let id_end = out.content[id_start..].find(',').unwrap() + id_start;
+    let subagent_id = &out.content[id_start..id_end];
+
+    // Cancel it
+    let out = ManageSubagentsTool
+        .execute(
+            serde_json::json!({"action": "cancel", "subagent_id": subagent_id}),
+            &ctx,
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains("cancelled"), "{}", out.content);
+}
+
+#[tokio::test]
+async fn test_manage_subagents_cancel_all() {
+    let backend = Arc::new(ScriptedBackend::new(
+        vec![
+            ScriptedBackend::text("result1"),
+            ScriptedBackend::text("result2"),
+        ],
+        500,
+    ));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut runtime = runtime_with(backend, SubagentConfig::default());
+    runtime.completion_tx = Some(tx);
+    let ctx = context_with(runtime);
+
+    // Spawn two background subagents
+    let _ = InvokeSubagentTool
+        .execute(
+            serde_json::json!({"role": "One", "prompt": "work", "background": true}),
+            &ctx,
+        )
+        .await;
+    let _ = InvokeSubagentTool
+        .execute(
+            serde_json::json!({"role": "Two", "prompt": "work", "background": true}),
+            &ctx,
+        )
+        .await;
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Cancel all
+    let out = ManageSubagentsTool
+        .execute(serde_json::json!({"action": "cancel_all"}), &ctx)
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains("Cancelled"), "{}", out.content);
+}

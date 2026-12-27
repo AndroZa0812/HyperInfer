@@ -15,6 +15,7 @@ use hyperinfer_core::{ToolDefinition, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 /// Subagent profile: what a child is allowed to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +176,9 @@ pub struct SubagentRuntime {
     pub max_depth: usize,
     /// Shared registry for tracking child subagent activity.
     pub subagent_registry: Arc<std::sync::RwLock<crate::subagent_registry::SubagentRegistry>>,
+    /// Optional channel to send subagent completions to the parent (for async/background mode).
+    pub completion_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<crate::subagent_registry::SubagentCompletion>>,
 }
 
 impl SubagentRuntime {
@@ -224,6 +228,7 @@ impl SubagentRuntime {
             subagent_registry: Arc::new(std::sync::RwLock::new(
                 crate::subagent_registry::SubagentRegistry::new(),
             )),
+            completion_tx: None,
         }
     }
 }
@@ -390,6 +395,145 @@ fn subagent_setup_failed(
         worktree_branch: None,
     });
     ToolOutput::error(message)
+}
+
+/// Run a subagent inline (inherit isolation or explore profile).
+#[allow(clippy::too_many_arguments)]
+async fn run_inline_subagent(
+    runtime: &SubagentRuntime,
+    ctx: &ToolContext,
+    subagent_id: &str,
+    role: &str,
+    prompt: &str,
+    profile: SubagentProfile,
+    effort: SubagentEffort,
+    isolation_str: &str,
+    model: &str,
+    child_config: &AgentConfig,
+    timeout_secs: u64,
+    child_cancel: CancellationToken,
+) -> ToolOutput {
+    // Register the subagent in the shared registry
+    if let Ok(mut reg) = runtime.subagent_registry.write() {
+        reg.register(
+            subagent_id.to_string(),
+            role.to_string(),
+            profile,
+            model.to_string(),
+            isolation_str.to_string(),
+        );
+        reg.record_prompt(subagent_id, prompt.to_string());
+    }
+
+    // Keep the parent's execution context (sandbox command runner, output
+    // filters, protected paths); only the turn-scoped bits are reset.
+    let mut child_ctx = ctx.clone().with_cancel_token(child_cancel.clone());
+    child_ctx.subagent_runtime = None;
+    child_ctx.allow_protected_writes = false;
+    if profile == SubagentProfile::Explore {
+        // Read-only children need no LSP: zero lock contention in fan-out.
+        child_ctx.lsp = None;
+    }
+    let child_registry = match profile {
+        SubagentProfile::Explore => ToolRegistry::with_read_only_tools(),
+        SubagentProfile::Worker => ToolRegistry::with_default_coding_tools(),
+    };
+    let child_max_steps = child_config.max_steps;
+    let child_sink = crate::subagent_registry::ChildSubagentSink::new(
+        subagent_id.to_string(),
+        runtime.subagent_registry.clone(),
+        None,
+    );
+    let mut child = Agent::new_subagent(
+        child_config.clone(),
+        runtime.backend.clone(),
+        child_registry,
+        child_ctx,
+        runtime.depth + 1,
+    );
+    child.set_event_sink(child_sink);
+    if profile == SubagentProfile::Worker {
+        // Inherit isolation runs in the LIVE workspace: the child obeys the
+        // parent's approval gate (never auto-approves there).
+        child.set_approval_mode(runtime.parent_approval_mode);
+        child =
+            child.with_approval_handler(SharedApprovalHandler(runtime.approval_handler.clone()));
+    }
+
+    let run_token = child_cancel.clone();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        child.run_turn_with_cancel(prompt, run_token),
+    )
+    .await;
+    if result.is_err() {
+        // Per-child timeout: cancel only this child, siblings continue.
+        child_cancel.cancel();
+    }
+
+    let (steps_taken, is_error, output_text, usage): (usize, bool, String, Usage) = match result {
+        Ok(Ok(outcome)) => (
+            outcome.steps_taken,
+            false,
+            outcome.final_response,
+            outcome.total_usage,
+        ),
+        Ok(Err(e)) => {
+            let child_usage = child_usage(&child);
+            let steps = child.current_step_index();
+            let mut text = format!("Error: {e}");
+            if let Some(summary) = partial_progress_summary(&child) {
+                text.push_str(&format!("\n\nPartial progress:\n{summary}"));
+            }
+            (steps, true, text, child_usage)
+        }
+        Err(_) => {
+            let child_usage = child_usage(&child);
+            let steps = child.current_step_index();
+            let mut text = format!("Subagent '{role}' timed out after {timeout_secs}s");
+            if let Some(summary) = partial_progress_summary(&child) {
+                text.push_str(&format!("\n\nPartial progress:\n{summary}"));
+            }
+            (steps, true, text, child_usage)
+        }
+    };
+
+    runtime.record_usage(model, usage.clone());
+    if let Ok(mut reg) = runtime.subagent_registry.write() {
+        if child_cancel.is_cancelled() {
+            reg.cancel(subagent_id);
+        } else {
+            reg.complete(subagent_id, steps_taken, is_error);
+        }
+    }
+    runtime.event_sink.on_event(&AgentEvent::SubagentCompleted {
+        id: subagent_id.to_string(),
+        role: role.to_string(),
+        profile,
+        model: model.to_string(),
+        steps_taken,
+        usage: usage.clone(),
+        is_error,
+        worktree_branch: None,
+    });
+
+    // Cap the summary so a verbose child cannot blow up the parent context.
+    let (text, footer) = cap_output(output_text);
+    let header = output_header(
+        role,
+        profile,
+        effort,
+        model,
+        steps_taken,
+        child_max_steps,
+        &usage,
+    );
+    let body = format!("{header}\n{text}{footer}");
+    if is_error {
+        ToolOutput::error(body)
+    } else {
+        ToolOutput::success(body)
+    }
 }
 
 /// The full worktree-worker flow, run inside a detached task: dropping the
@@ -623,7 +767,8 @@ impl Tool for InvokeSubagentTool {
                     "profile": { "type": "string", "enum": ["explore", "worker"], "default": "explore", "description": "'explore' is read-only; 'worker' has the full coding toolset." },
                     "isolation": { "type": "string", "enum": ["inherit", "worktree"], "description": "Workspace isolation: defaults to 'inherit' for explore and 'worktree' for worker." },
                     "effort": { "type": "string", "enum": ["low", "medium", "high", "max"], "default": "medium", "description": "Semantic effort level controlling step/timeout budget. Low=quick, Medium=standard, High=extended, Max=very complex." },
-                    "max_steps": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Optional explicit step budget override (clamped 1..=200). Overrides effort preset." }
+                    "max_steps": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Optional explicit step budget override (clamped 1..=200). Overrides effort preset." },
+                    "background": { "type": "boolean", "description": "Run the subagent in the background and return immediately. You will be notified when it completes. Defaults to true when async subagents are enabled." }
                 },
                 "required": ["role", "prompt"]
             }),
@@ -722,16 +867,11 @@ impl Tool for InvokeSubagentTool {
             .map(|n| (n as usize).clamp(1, 200))
             .unwrap_or(default_steps);
 
-        // One owned permit for the whole call: the worktree branch moves it
-        // into the detached task, every other path drops it after the run.
-        let permit = tokio::select! {
-            permit = runtime.semaphore.clone().acquire_owned() => match permit {
-                Ok(permit) => permit,
-                Err(_) => return ToolOutput::error("subagent concurrency limit closed"),
-            },
-            _ = ctx.cancel_token.cancelled() => {
-                return ToolOutput::error("cancelled while waiting for a subagent slot");
-            }
+        // Determine background mode: explicit arg wins, otherwise default to
+        // async when a completion channel is wired.
+        let background = match args.get("background").and_then(|v| v.as_bool()) {
+            Some(b) => b,
+            None => runtime.completion_tx.is_some(),
         };
 
         let subagent_id = uuid::Uuid::new_v4().to_string();
@@ -768,6 +908,141 @@ impl Tool for InvokeSubagentTool {
 
         let child_cancel = ctx.cancel_token.child_token();
 
+        // Background mode: spawn the child and return immediately.
+        if background && runtime.completion_tx.is_some() {
+            // Detached background subagents own an independent cancellation token
+            // (cancelled via manage_subagents or TUI shutdown, not by parent turn end).
+            let bg_cancel = CancellationToken::new();
+            // Register in the registry BEFORE spawning so it's immediately
+            // visible in manage_subagents / TUI sidebar.
+            if let Ok(mut reg) = runtime.subagent_registry.write() {
+                reg.register(
+                    subagent_id.clone(),
+                    role.clone(),
+                    profile,
+                    model.clone(),
+                    isolation_str.to_string(),
+                );
+                reg.record_prompt(&subagent_id, prompt.clone());
+                reg.register_cancel_token(&subagent_id, bg_cancel.clone());
+            }
+
+            let runtime_clone = runtime.clone();
+            let ctx_clone = ctx.clone().with_cancel_token(bg_cancel.clone());
+            let subagent_id_clone = subagent_id.clone();
+            let role_clone = role.clone();
+            let prompt_clone = prompt.clone();
+            let model_clone = model.clone();
+            let child_config_clone = child_config.clone();
+            let child_cancel_clone = bg_cancel.clone();
+            let isolation_str_owned = isolation_str.to_string();
+
+            tokio::spawn(async move {
+                // Acquire permit inside the spawned task so invoke_subagent
+                // returns immediately even if the semaphore is full.
+                let permit = match runtime_clone.semaphore.clone().acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => {
+                        if let Ok(mut reg) = runtime_clone.subagent_registry.write() {
+                            reg.complete(&subagent_id_clone, 0, true);
+                        }
+                        return;
+                    }
+                };
+
+                let result = if profile == SubagentProfile::Worker
+                    && isolation == SubagentIsolation::Worktree
+                {
+                    run_worktree_worker(
+                        runtime_clone.clone(),
+                        ctx_clone,
+                        subagent_id_clone.clone(),
+                        role_clone.clone(),
+                        prompt_clone.clone(),
+                        profile,
+                        effort,
+                        isolation_str_owned.clone(),
+                        model_clone.clone(),
+                        child_config_clone.clone(),
+                        timeout_secs,
+                        permit,
+                    )
+                    .await
+                } else {
+                    // Run inline (inherit isolation or explore), holding permit until done.
+                    let _permit = permit;
+                    run_inline_subagent(
+                        &runtime_clone,
+                        &ctx_clone,
+                        &subagent_id_clone,
+                        &role_clone,
+                        &prompt_clone,
+                        profile,
+                        effort,
+                        &isolation_str_owned,
+                        &model_clone,
+                        &child_config_clone,
+                        timeout_secs,
+                        child_cancel_clone.clone(),
+                    )
+                    .await
+                };
+
+                // Send completion to parent with real steps/cancelled status from registry.
+                if let Some(tx) = &runtime_clone.completion_tx {
+                    let (steps_taken, cancelled) = runtime_clone
+                        .subagent_registry
+                        .read()
+                        .ok()
+                        .and_then(|reg| reg.get(&subagent_id_clone))
+                        .map(|entry| match entry.status {
+                            crate::subagent_registry::SubagentStatus::Completed {
+                                steps, ..
+                            } => (steps, false),
+                            crate::subagent_registry::SubagentStatus::Cancelled => (0, true),
+                            crate::subagent_registry::SubagentStatus::Running => {
+                                (0, child_cancel_clone.is_cancelled())
+                            }
+                        })
+                        .unwrap_or((0, child_cancel_clone.is_cancelled()));
+                    let completion = crate::subagent_registry::SubagentCompletion {
+                        id: subagent_id_clone,
+                        role: role_clone,
+                        profile,
+                        model: model_clone,
+                        steps_taken,
+                        is_error: result.is_error,
+                        cancelled,
+                        output: result.content,
+                        worktree_branch: None,
+                        usage: Usage::default(),
+                    };
+                    let _ = tx.send(completion);
+                }
+            });
+
+            let profile_str = match profile {
+                SubagentProfile::Explore => "explore",
+                SubagentProfile::Worker => "worker",
+            };
+            return ToolOutput::success(format!(
+                "Subagent '{}' started in background (id: {}, profile: {}, model: {}). You will be notified automatically when it completes; do not poll. Use manage_subagents to list or cancel running subagents.",
+                role, subagent_id, profile_str, model
+            ));
+        }
+
+        // One owned permit for the whole call: the worktree branch moves it
+        // into the detached task, every other path drops it after the run.
+        let permit = tokio::select! {
+            permit = runtime.semaphore.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => return ToolOutput::error("subagent concurrency limit closed"),
+            },
+            _ = ctx.cancel_token.cancelled() => {
+                return ToolOutput::error("cancelled while waiting for a subagent slot");
+            }
+        };
+
         // Worker + worktree: the whole flow runs in a detached task, so a
         // parent cancellation drops only our await, never the cleanup.
         if profile == SubagentProfile::Worker && isolation == SubagentIsolation::Worktree {
@@ -797,128 +1072,115 @@ impl Tool for InvokeSubagentTool {
             };
             return output;
         }
-        // Register the subagent in the shared registry
-        if let Ok(mut reg) = runtime.subagent_registry.write() {
-            reg.register(
-                subagent_id.clone(),
-                role.clone(),
-                profile,
-                model.clone(),
-                isolation_str.to_string(),
-            );
-            reg.record_prompt(&subagent_id, prompt.clone());
-        }
-
-        // Keep the parent's execution context (sandbox command runner, output
-        // filters, protected paths); only the turn-scoped bits are reset.
-        let mut child_ctx = ctx.clone().with_cancel_token(child_cancel.clone());
-        child_ctx.subagent_runtime = None;
-        child_ctx.allow_protected_writes = false;
-        if profile == SubagentProfile::Explore {
-            // Read-only children need no LSP: zero lock contention in fan-out.
-            child_ctx.lsp = None;
-        }
-        let child_registry = match profile {
-            SubagentProfile::Explore => ToolRegistry::with_read_only_tools(),
-            SubagentProfile::Worker => ToolRegistry::with_default_coding_tools(),
-        };
-        let child_max_steps = child_config.max_steps;
-        let child_sink = crate::subagent_registry::ChildSubagentSink::new(
-            subagent_id.clone(),
-            runtime.subagent_registry.clone(),
-            None,
-        );
-        let mut child = Agent::new_subagent(
-            child_config,
-            runtime.backend.clone(),
-            child_registry,
-            child_ctx,
-            runtime.depth + 1,
-        );
-        child.set_event_sink(child_sink);
-        if profile == SubagentProfile::Worker {
-            // Inherit isolation runs in the LIVE workspace: the child obeys the
-            // parent's approval gate (never auto-approves there).
-            child.set_approval_mode(runtime.parent_approval_mode);
-            child = child
-                .with_approval_handler(SharedApprovalHandler(runtime.approval_handler.clone()));
-        }
-
-        let run_token = child_cancel.clone();
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(timeout_secs),
-            child.run_turn_with_cancel(&prompt, run_token),
-        )
-        .await;
-        if result.is_err() {
-            // Per-child timeout: cancel only this child, siblings continue.
-            child_cancel.cancel();
-        }
+        // Inline execution (non-background)
         drop(permit);
-
-        let (steps_taken, is_error, output_text, usage): (usize, bool, String, Usage) = match result
-        {
-            Ok(Ok(outcome)) => (
-                outcome.steps_taken,
-                false,
-                outcome.final_response,
-                outcome.total_usage,
-            ),
-            Ok(Err(e)) => {
-                let child_usage = child_usage(&child);
-                let steps = child.current_step_index();
-                let mut text = format!("Error: {e}");
-                if let Some(summary) = partial_progress_summary(&child) {
-                    text.push_str(&format!("\n\nPartial progress:\n{summary}"));
-                }
-                (steps, true, text, child_usage)
-            }
-            Err(_) => {
-                let child_usage = child_usage(&child);
-                let steps = child.current_step_index();
-                let mut text = format!("Subagent '{role}' timed out after {timeout_secs}s");
-                if let Some(summary) = partial_progress_summary(&child) {
-                    text.push_str(&format!("\n\nPartial progress:\n{summary}"));
-                }
-                (steps, true, text, child_usage)
-            }
-        };
-
-        runtime.record_usage(&model, usage.clone());
-        if let Ok(mut reg) = runtime.subagent_registry.write() {
-            if child_cancel.is_cancelled() {
-                reg.cancel(&subagent_id);
-            } else {
-                reg.complete(&subagent_id, steps_taken, is_error);
-            }
-        }
-        runtime.event_sink.on_event(&AgentEvent::SubagentCompleted {
-            id: subagent_id,
-            role: role.clone(),
-            profile,
-            model: model.clone(),
-            steps_taken,
-            usage: usage.clone(),
-            is_error,
-            worktree_branch: None,
-        });
-
-        // Cap the summary so a verbose child cannot blow up the parent context.
-        let (text, footer) = cap_output(output_text);
-        let header = output_header(
+        run_inline_subagent(
+            runtime,
+            ctx,
+            &subagent_id,
             &role,
+            &prompt,
             profile,
             effort,
+            isolation_str,
             &model,
-            steps_taken,
-            child_max_steps,
-            &usage,
-        );
-        let body = format!("{header}\n{text}{footer}");
-        if is_error {
-            ToolOutput::error(body)
-        } else {
-            ToolOutput::success(body)
+            &child_config,
+            timeout_secs,
+            child_cancel,
+        )
+        .await
+    }
+}
+
+/// The `manage_subagents` tool: list, cancel, or cancel all running subagents.
+pub struct ManageSubagentsTool;
+
+#[async_trait]
+impl Tool for ManageSubagentsTool {
+    fn name(&self) -> &str {
+        "manage_subagents"
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "manage_subagents".to_string(),
+            description: "List, cancel, or cancel all running subagents.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "cancel", "cancel_all"], "description": "Action to perform: 'list' shows all subagents, 'cancel' cancels one by id, 'cancel_all' cancels all running." },
+                    "subagent_id": { "type": "string", "description": "Required when action is 'cancel': the id of the subagent to cancel." }
+                },
+                "required": ["action"]
+            }),
+        }
+    }
+
+    async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
+        let action = match args.get("action").and_then(|v| v.as_str()) {
+            Some(a) => a,
+            None => return ToolOutput::error("action is required"),
+        };
+
+        let runtime = match &ctx.subagent_runtime {
+            Some(r) => r,
+            None => return ToolOutput::error("No subagent runtime available"),
+        };
+
+        match action {
+            "list" => {
+                let entries = runtime.subagent_registry.read().unwrap().list();
+                if entries.is_empty() {
+                    return ToolOutput::success("No subagents have been spawned in this session.");
+                }
+                let mut lines = Vec::new();
+                for e in &entries {
+                    let status = match &e.status {
+                        crate::subagent_registry::SubagentStatus::Running => "running".to_string(),
+                        crate::subagent_registry::SubagentStatus::Completed { steps, is_error } => {
+                            if *is_error {
+                                format!("failed ({} steps)", steps)
+                            } else {
+                                format!("completed ({} steps)", steps)
+                            }
+                        }
+                        crate::subagent_registry::SubagentStatus::Cancelled => {
+                            "cancelled".to_string()
+                        }
+                    };
+                    let tool = e.current_tool.as_deref().unwrap_or("idle");
+                    lines.push(format!(
+                        "  [{}] {} (profile: {:?}, model: {}) - {} - current: {}",
+                        e.id, e.role, e.profile, e.model, status, tool
+                    ));
+                }
+                ToolOutput::success(format!("Subagents:\n{}", lines.join("\n")))
+            }
+            "cancel" => {
+                let id = match args.get("subagent_id").and_then(|v| v.as_str()) {
+                    Some(i) => i,
+                    None => return ToolOutput::error("subagent_id is required for cancel action"),
+                };
+                let cancelled = runtime
+                    .subagent_registry
+                    .write()
+                    .unwrap()
+                    .cancel_subagent(id);
+                if cancelled {
+                    ToolOutput::success(format!("Subagent '{}' cancelled.", id))
+                } else {
+                    ToolOutput::error(format!("Subagent '{}' not found or not running.", id))
+                }
+            }
+            "cancel_all" => {
+                let count = runtime
+                    .subagent_registry
+                    .write()
+                    .unwrap()
+                    .cancel_all_running();
+                ToolOutput::success(format!("Cancelled {} running subagent(s).", count))
+            }
+            _ => ToolOutput::error(format!("Invalid action: {}", action)),
         }
     }
 }

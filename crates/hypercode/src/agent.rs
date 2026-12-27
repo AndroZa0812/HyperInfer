@@ -495,6 +495,17 @@ pub struct Agent {
     /// Optional persistent memory store.
     memory_store: Option<Arc<dyn crate::memory::MemoryStore>>,
     subagent_registry: Arc<std::sync::RwLock<SubagentRegistry>>,
+    /// Async subagent completion channel (sender side).
+    subagent_completion_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<crate::subagent_registry::SubagentCompletion>>,
+    /// Async subagent completion channel (receiver side, shared via Arc).
+    subagent_completion_rx: Option<
+        Arc<
+            tokio::sync::Mutex<
+                tokio::sync::mpsc::UnboundedReceiver<crate::subagent_registry::SubagentCompletion>,
+            >,
+        >,
+    >,
 }
 
 impl Agent {
@@ -545,6 +556,8 @@ impl Agent {
             approval_mode_slot: None,
             memory_store: None,
             subagent_registry: Arc::new(std::sync::RwLock::new(SubagentRegistry::new())),
+            subagent_completion_tx: None,
+            subagent_completion_rx: None,
         }
     }
 
@@ -605,6 +618,8 @@ impl Agent {
             approval_mode_slot: None,
             memory_store: None,
             subagent_registry: Arc::new(std::sync::RwLock::new(SubagentRegistry::new())),
+            subagent_completion_tx: None,
+            subagent_completion_rx: None,
         }
     }
 
@@ -652,6 +667,37 @@ impl Agent {
 
     pub fn subagent_registry(&self) -> &Arc<std::sync::RwLock<SubagentRegistry>> {
         &self.subagent_registry
+    }
+
+    /// Enable async subagent completions. Creates an unbounded channel and
+    /// returns a clone of the receiver wrapped in Arc<Mutex<>> so interactive
+    /// loops (TUI/Web) can await completions when idle.
+    pub fn enable_async_subagents(
+        &mut self,
+    ) -> Arc<
+        tokio::sync::Mutex<
+            tokio::sync::mpsc::UnboundedReceiver<crate::subagent_registry::SubagentCompletion>,
+        >,
+    > {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.subagent_completion_tx = Some(tx);
+        let rx_arc = Arc::new(tokio::sync::Mutex::new(rx));
+        self.subagent_completion_rx = Some(rx_arc.clone());
+        rx_arc
+    }
+
+    /// Non-blocking drain of any subagent completions that arrived since the
+    /// last call. Returns a Vec of completions (empty if none).
+    pub fn drain_subagent_completions(&self) -> Vec<crate::subagent_registry::SubagentCompletion> {
+        let mut completions = Vec::new();
+        if let Some(rx_arc) = &self.subagent_completion_rx {
+            if let Ok(mut rx) = rx_arc.try_lock() {
+                while let Ok(c) = rx.try_recv() {
+                    completions.push(c);
+                }
+            }
+        }
+        completions
     }
 
     pub fn with_steer_queue(
@@ -1497,6 +1543,7 @@ impl Agent {
                     depth: self.subagent_depth,
                     max_depth: 1,
                     subagent_registry: self.subagent_registry.clone(),
+                    completion_tx: self.subagent_completion_tx.clone(),
                 },
             ));
         }
@@ -1520,6 +1567,13 @@ impl Agent {
                 self.history.push(ChatMessage::user(text));
                 self.event_sink
                     .on_event(&AgentEvent::SteerApplied { text: event_text });
+            }
+
+            // Drain any subagent completions that arrived mid-turn and inject
+            // them as user messages so the model sees finished subagent results.
+            for completion in self.drain_subagent_completions() {
+                let msg = crate::subagent_registry::format_completion_message(&completion);
+                self.history.push(ChatMessage::user(msg));
             }
 
             // Local cost guard: check before every LLM call
@@ -2850,10 +2904,11 @@ mod tests {
     fn test_agent_registry_contains_subagent_tool() {
         let registry = ToolRegistry::with_default_agent_tools();
         assert!(registry.get("invoke_subagent").is_some());
+        assert!(registry.get("manage_subagents").is_some());
         assert_eq!(
             registry.definitions().len(),
-            7,
-            "6 base tools + invoke_subagent"
+            8,
+            "6 base tools + invoke_subagent + manage_subagents"
         );
     }
 

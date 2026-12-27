@@ -1771,6 +1771,11 @@ struct AgentTaskArgs {
     steer_queue: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
     mode_slot: Arc<std::sync::Mutex<ApprovalMode>>,
     cancel_slot: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    subagent_completion_rx: Arc<
+        tokio::sync::Mutex<
+            tokio::sync::mpsc::UnboundedReceiver<crate::subagent_registry::SubagentCompletion>,
+        >,
+    >,
 }
 
 fn cancel_slot_token(slot: &Arc<std::sync::Mutex<Option<CancellationToken>>>) {
@@ -1826,10 +1831,50 @@ async fn run_agent_task(mut args: AgentTaskArgs) {
     }
 
     let mut pending: std::collections::VecDeque<UiCmd> = std::collections::VecDeque::new();
+    let mut subagent_rx_open = true;
     loop {
         let cmd = match pending.pop_front() {
             Some(cmd) => Some(cmd),
-            None => args.cmd_rx.recv().await,
+            None => {
+                // Idle: wait for either a user command or a subagent completion.
+                // Lock the subagent completion receiver before the select so the
+                // guard lives long enough for the recv() future.
+                let mut sub_rx = args.subagent_completion_rx.lock().await;
+                tokio::select! {
+                    maybe_cmd = args.cmd_rx.recv() => {
+                        drop(sub_rx);
+                        maybe_cmd
+                    }
+                    maybe_completion = sub_rx.recv(), if subagent_rx_open => {
+                        let Some(first) = maybe_completion else {
+                            subagent_rx_open = false;
+                            drop(sub_rx);
+                            continue;
+                        };
+                        // Subagent completed while idle — drain any others that
+                        // arrived simultaneously, then trigger a reactive turn.
+                        let mut completions = vec![first];
+                        while let Ok(c) = sub_rx.try_recv() {
+                            completions.push(c);
+                        }
+                        drop(sub_rx);
+                        let messages: Vec<String> = completions
+                            .iter()
+                            .map(crate::subagent_registry::format_completion_message)
+                            .collect();
+                        let combined = messages.join("\n\n");
+                        let notice = format!(
+                            "Background subagent results arrived ({} completion(s)). Processing...",
+                            completions.len()
+                        );
+                        let _ = args.update_tx.send(UiUpdate::System(notice));
+                        if !run_one_prompt(&mut args, vec![combined], &mut pending).await {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
         };
         let Some(cmd) = cmd else {
             cancel_slot_token(&args.cancel_slot);
@@ -2865,6 +2910,8 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
             Arc::new(std::sync::Mutex::new(None));
         agent.set_event_sink(channel_sink.clone());
         agent.set_approval_handler(ChannelApprovalHandler::new(update_tx.clone()));
+        // Enable async subagent completions for the interactive TUI loop.
+        let subagent_completion_rx = agent.enable_async_subagents();
         let agent = agent
             .with_steer_queue(steer_queue.clone())
             .with_approval_mode_slot(mode_slot.clone());
@@ -2880,7 +2927,9 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
             steer_queue,
             mode_slot,
             cancel_slot,
+            subagent_completion_rx,
         };
+        let subagent_reg = task_args.agent.subagent_registry().clone();
         let agent_handle = tokio::spawn(run_agent_task(task_args));
 
         if let Err(e) = run_tui_loop_blocking(viewport, cmd_tx, update_rx).await {
@@ -2889,6 +2938,16 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         // cmd_tx dropped with the blocking loop's return: the agent task
         // sees the channel close, cancels any current token, and exits.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), agent_handle).await;
+        // Clean up any orphaned background subagent tasks on TUI exit.
+        if let Ok(mut reg) = subagent_reg.write() {
+            let cancelled = reg.cancel_all_running();
+            if cancelled > 0 {
+                tracing::info!(
+                    "Cancelled {} background subagent task(s) on exit.",
+                    cancelled
+                );
+            }
+        };
     } else {
         // Non-TTY (piped): print banner and startup info, then use simple read_line
         let banner = crate::tui::render_banner(
@@ -3530,7 +3589,7 @@ mod tests {
         let steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let mode_slot = Arc::new(std::sync::Mutex::new(ApprovalMode::SmartSandbox));
         let cancel_slot = Arc::new(std::sync::Mutex::new(None));
-        let agent = Agent::new(
+        let mut agent = Agent::new(
             AgentConfig::default(),
             backend,
             ToolRegistry::new(),
@@ -3540,6 +3599,7 @@ mod tests {
         .with_event_sink(channel_sink.clone())
         .with_steer_queue(steer_queue.clone())
         .with_approval_mode_slot(mode_slot.clone());
+        let subagent_completion_rx = agent.enable_async_subagents();
         let handle = tokio::spawn(run_agent_task(AgentTaskArgs {
             cmd_rx,
             update_tx: upd_tx,
@@ -3552,6 +3612,7 @@ mod tests {
             steer_queue: steer_queue.clone(),
             mode_slot,
             cancel_slot,
+            subagent_completion_rx,
         }));
         (cmd_tx, upd_rx, handle, steer_queue)
     }
