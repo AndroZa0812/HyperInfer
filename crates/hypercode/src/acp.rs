@@ -1457,10 +1457,6 @@ impl AcpDispatcher {
         if let Some(source) = &self.session_source {
             return match source.load(&session_id, &cwd).await {
                 Ok(attached) => {
-                    self.closed_sessions
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(&session_id);
                     // Replay the live conversation before the response so a
                     // reconnecting client can resync.
                     let Some(history) = attached.runner.history().await else {
@@ -1471,6 +1467,10 @@ impl AcpDispatcher {
                             None,
                         ));
                     };
+                    self.closed_sessions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&session_id);
                     let mut replayed = 0usize;
                     for msg in history {
                         let kind = match msg.role {
@@ -1999,6 +1999,14 @@ impl AcpDispatcher {
         };
         // Shared-source mode (web): the turn handle lives in the web map.
         if let Some(source) = &self.session_source {
+            if self
+                .closed_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(session_id)
+            {
+                return;
+            }
             if let Some(attached) = source.resolve(session_id).await {
                 attached.turn.cancel_active();
             }

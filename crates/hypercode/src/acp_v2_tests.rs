@@ -897,7 +897,13 @@ async fn test_session_close_detaches_attached_session() {
         !other_conn_token.is_cancelled(),
         "closing from a second connection must not cancel another connection's turn"
     );
-    shared_turn.end();
+
+    // Sending session/cancel after close on this detached connection must also
+    // not cancel another connection's turn.
+    in_tx
+        .send(notification("session/cancel", json!({"sessionId": "shared-1"})).to_string())
+        .await
+        .unwrap();
 
     // Subsequent prompt on the closed shared session is rejected on this connection.
     in_tx
@@ -913,4 +919,9 @@ async fn test_session_close_detaches_attached_session() {
         .unwrap();
     let prompt_reply: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
     assert_eq!(prompt_reply["error"]["code"], errors::INVALID_PARAMS);
+    assert!(
+        !other_conn_token.is_cancelled(),
+        "session/cancel after close must not cancel another connection's turn"
+    );
+    shared_turn.end();
 }
