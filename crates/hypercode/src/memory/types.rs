@@ -153,6 +153,8 @@ pub enum MemoryError {
     EmbeddingUnavailable,
     #[error("lock poisoned")]
     LockPoisoned,
+    #[error("remote memory API error: {0}")]
+    Remote(String),
 }
 
 #[cfg(test)]

@@ -2417,11 +2417,24 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         .map(|store| store.load_settings())
         .unwrap_or_default();
 
+    // Resolve optional remote memory gateway from endpoints
+    let remote_gateway = eff
+        .endpoints
+        .iter()
+        .filter(|ep| ep.kind == "gateway" && !ep.base_url.is_empty())
+        .find_map(|ep| {
+            ep.api_key
+                .as_ref()
+                .filter(|k| !k.is_empty())
+                .map(|k| (ep.base_url.clone(), k.clone()))
+        });
+
     // Initialize memory runtime (best-effort)
-    let memory_runtime = crate::memory::runtime::MemoryRuntime::init(
+    let memory_runtime = crate::memory::runtime::MemoryRuntime::init_with_remote(
         &workspace_path,
         &loaded_settings,
         Some((client.clone(), "hypercode".to_string())),
+        remote_gateway,
     );
 
     let agent_config = AgentConfig {

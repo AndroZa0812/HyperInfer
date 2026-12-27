@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 
+pub mod composite;
 pub mod embed;
+pub mod remote;
 pub mod rrf;
 pub mod runtime;
 pub mod sqlite;
