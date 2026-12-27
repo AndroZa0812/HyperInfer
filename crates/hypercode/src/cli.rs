@@ -2580,6 +2580,21 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
                 available_models.push(m.clone());
             }
         }
+        // Best-effort parallel model discovery with a per-source 3s timeout so
+        // ACP v2 clients (e.g. T3 Code) receive every model from healthy
+        // endpoints without discarding results when another endpoint is offline.
+        if let Ok(discovered) = crate::models::discover_models_from_config_with_timeout(
+            &eff,
+            std::time::Duration::from_secs(3),
+        )
+        .await
+        {
+            for m in discovered {
+                if !m.id.is_empty() && !available_models.contains(&m.id) {
+                    available_models.push(m.id);
+                }
+            }
+        }
         let dispatcher = AcpDispatcher::new(factory, store, ws_context.workspace_root.clone())
             .with_available_models(available_models)
             .with_require_initialize(true);
