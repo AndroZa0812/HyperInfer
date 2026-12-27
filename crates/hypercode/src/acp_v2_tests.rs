@@ -623,6 +623,23 @@ async fn test_v2_set_config_option_model_and_mode() {
     );
     assert_eq!(mode_reply["result"]["modes"]["currentModeId"], "plan");
 
+    // Resuming the session must restore the persisted model and approval mode.
+    h.send(request(
+        json!(41),
+        "session/resume",
+        json!({"sessionId": session_id}),
+    ))
+    .await;
+    let (_notes, resumed) = h.collect().await;
+    assert_eq!(resumed["result"]["modes"]["currentModeId"], "plan");
+    let resumed_model = resumed["result"]["configOptions"]
+        .as_array()
+        .expect("configOptions")
+        .iter()
+        .find(|o| o["id"] == "model")
+        .expect("model option");
+    assert_eq!(resumed_model["currentValue"], "gpt-4o");
+
     h.send(request(
         json!(5),
         "session/set_config_option",

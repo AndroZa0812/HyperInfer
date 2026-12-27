@@ -1086,11 +1086,19 @@ impl AcpDispatcher {
                 None,
             ));
         }
-        if msg.get("method").is_some() && msg.get("id") == Some(&Value::Null) {
+        if msg.get("method").is_some()
+            && (msg.get("id") == Some(&Value::Null)
+                || (self.is_v2()
+                    && (msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+                        || !matches!(
+                            msg.get("id"),
+                            None | Some(Value::String(_) | Value::Number(_))
+                        ))))
+        {
             return Some(error_response(
                 Value::Null,
                 errors::INVALID_REQUEST,
-                "request id must not be null",
+                "invalid request envelope",
                 None,
             ));
         }
@@ -1387,24 +1395,21 @@ impl AcpDispatcher {
                 Err(msg) => return Some(error_response(id, errors::INVALID_PARAMS, &msg, None)),
             },
             None if is_resume => {
-                // session/resume: cwd is optional; try the persisted session's
-                // workspace first and fall back to the confined workspace root.
+                // session/resume: cwd is optional; use the persisted session's
+                // workspace (or the server workspace root if none exists) and
+                // fail closed if that workspace is missing or no longer allowed.
                 let persisted_ws = self
                     .store
                     .as_ref()
                     .and_then(|store| store.get_session(&session_id).ok().flatten())
                     .map(|record| record.workspace);
-                let candidate = persisted_ws
-                    .as_deref()
-                    .and_then(|ws| self.confine_cwd(ws).ok());
-                match candidate {
-                    Some(p) => p,
-                    None => match self.confine_cwd(&self.workspace_root.display().to_string()) {
-                        Ok(p) => p,
-                        Err(msg) => {
-                            return Some(error_response(id, errors::INVALID_PARAMS, &msg, None))
-                        }
-                    },
+                let candidate =
+                    persisted_ws.unwrap_or_else(|| self.workspace_root.display().to_string());
+                match self.confine_cwd(&candidate) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        return Some(error_response(id, errors::INVALID_PARAMS, &msg, None))
+                    }
                 }
             }
             None => {
@@ -1502,8 +1507,8 @@ impl AcpDispatcher {
                 ))
             }
         };
-        match store.get_session(&session_id) {
-            Ok(Some(_)) => {}
+        let persisted_record = match store.get_session(&session_id) {
+            Ok(Some(rec)) => rec,
             Ok(None) => {
                 return Some(error_response(
                     id,
@@ -1520,11 +1525,23 @@ impl AcpDispatcher {
                     None,
                 ))
             }
-        }
+        };
 
         // Replaying to the CLIENT is not enough: the agent itself must carry
         // the restored conversation or the next prompt starts from nothing.
         let mut agent = (self.factory)(cwd.clone());
+        if !persisted_record.model.is_empty() {
+            agent.set_model(persisted_record.model.clone());
+        }
+        if let Some(ui_json) = &persisted_record.ui_state_json {
+            if let Ok(state) = serde_json::from_str::<Value>(ui_json) {
+                if let Some(mode_str) = state.get("approval_mode").and_then(|v| v.as_str()) {
+                    if let Some(mode) = parse_approval_mode_id(mode_str) {
+                        agent.set_approval_mode(mode);
+                    }
+                }
+            }
+        }
         agent.set_session_store(Some(store.clone()), Some(session_id.clone()));
         let steer_queue: Arc<Mutex<std::collections::VecDeque<String>>> =
             Arc::new(Mutex::new(std::collections::VecDeque::new()));
@@ -1743,9 +1760,29 @@ impl AcpDispatcher {
                 apply_meta_patch(&mut meta, patch);
             }
         }
-        let config_options = self.build_config_options(agent.model(), agent.approval_mode());
-        let modes = Self::build_modes(agent.approval_mode());
+        let updated_model = agent.model().to_string();
+        let updated_mode = agent.approval_mode();
+        let config_options = self.build_config_options(&updated_model, updated_mode);
+        let modes = Self::build_modes(updated_mode);
         drop(agent);
+        // Persist updated model and approval_mode so session/resume restores them.
+        if let Some(store) = &self.store {
+            if let Ok(Some(mut record)) = store.get_session(&session_id) {
+                record.model = updated_model;
+                let mut ui_state = record
+                    .ui_state_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<serde_json::Map<String, Value>>(s).ok())
+                    .unwrap_or_default();
+                ui_state.insert(
+                    "approval_mode".to_string(),
+                    Value::String(crate::config::approval_mode_to_str(updated_mode).to_string()),
+                );
+                record.ui_state_json = Some(Value::Object(ui_state).to_string());
+                record.updated_at = chrono::Utc::now();
+                let _ = store.upsert_session(&record);
+            }
+        }
         let note = notification(
             "session/update",
             json!({
@@ -1782,7 +1819,7 @@ impl AcpDispatcher {
             .unwrap_or_default();
         let is_allowed_workspace = |ws: &str| -> bool {
             if allowed_roots.is_empty() {
-                return true;
+                return false;
             }
             let p = Path::new(ws);
             let canonical = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
@@ -2017,11 +2054,24 @@ impl AcpDispatcher {
 
         if self.is_v2() {
             let message_id = format!("msg_{}", uuid::Uuid::new_v4());
-            let Some(token) = session.turn.begin() else {
-                // A turn is already running: steer it instead of rejecting.
-                if let Ok(mut queue) = session.steer_queue.lock() {
-                    queue.push_back(prompt.clone());
+            // Serialize busy check + steer enqueue under `steer_queue` mutex so
+            // a steer can never land between the worker's final drain and
+            // `turn.end()`.
+            let claimed_token = {
+                let mut queue = session
+                    .steer_queue
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                match session.turn.begin() {
+                    Some(token) => Some(token),
+                    None => {
+                        queue.push_back(prompt.clone());
+                        None
+                    }
                 }
+            };
+            let Some(token) = claimed_token else {
+                // A turn is already running: steered atomically above.
                 let note = notification(
                     "session/update",
                     json!({
@@ -2036,6 +2086,11 @@ impl AcpDispatcher {
                 let _ = outbound.try_send(note.to_string());
                 return Some(response(id, json!({"messageId": message_id})));
             };
+            // Track this turn's token so connection close cancels it cleanly.
+            connection_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session_id.clone(), token.clone());
             // Idle: announce running, then spawn the turn and return at once.
             let note = notification(
                 "session/update",
@@ -2051,9 +2106,12 @@ impl AcpDispatcher {
             let _ = outbound.try_send(note.to_string());
             let outbound = outbound.clone();
             let session_id_for_task = session_id.clone();
+            let connection_turns = connection_turns.clone();
             tokio::spawn(async move {
                 struct TurnGuard {
                     session: Arc<AcpSession>,
+                    connection_turns: Arc<Mutex<HashMap<String, CancellationToken>>>,
+                    session_id: String,
                     active: bool,
                 }
                 impl Drop for TurnGuard {
@@ -2061,14 +2119,19 @@ impl AcpDispatcher {
                         if self.active {
                             self.session.turn.end();
                         }
+                        if let Ok(mut map) = self.connection_turns.lock() {
+                            map.remove(&self.session_id);
+                        }
                     }
                 }
                 let mut guard = TurnGuard {
                     session: session.clone(),
+                    connection_turns: connection_turns.clone(),
+                    session_id: session_id_for_task.clone(),
                     active: true,
                 };
                 let mut current_prompt = prompt;
-                let mut current_token = token;
+                let current_token = token;
                 loop {
                     let mut agent = session.agent.lock().await;
                     let mut outcome = agent
@@ -2206,31 +2269,28 @@ impl AcpDispatcher {
                         }
                     }
 
-                    // Release the turn, then re-check steer_queue once to close
-                    // the race where a steer landed right before turn.end().
-                    guard.active = false;
-                    session.turn.end();
-                    let stranded: Vec<String> = session
-                        .steer_queue
-                        .lock()
-                        .map(|mut q| q.drain(..).collect())
-                        .unwrap_or_default();
-                    if stranded.is_empty() || current_token.is_cancelled() {
-                        break;
-                    }
-                    let Some(next_token) = session.turn.begin() else {
-                        // Another prompt already claimed the session; put back
-                        // so the new turn picks them up.
-                        if let Ok(mut q) = session.steer_queue.lock() {
-                            for item in stranded.into_iter().rev() {
-                                q.push_front(item);
-                            }
+                    // Atomically check `steer_queue` and release the turn under
+                    // the same mutex used by `handle_session_prompt` so no
+                    // steering prompt can ever be lost between drain and end().
+                    let next_prompt = {
+                        let mut queue = session
+                            .steer_queue
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if queue.is_empty() || current_token.is_cancelled() {
+                            queue.clear();
+                            guard.active = false;
+                            session.turn.end();
+                            None
+                        } else {
+                            let stranded: Vec<String> = queue.drain(..).collect();
+                            Some(stranded.join("\n"))
                         }
+                    };
+                    let Some(next_prompt) = next_prompt else {
                         break;
                     };
-                    guard.active = true;
-                    current_prompt = stranded.join("\n");
-                    current_token = next_token;
+                    current_prompt = next_prompt;
                     let running_note = notification(
                         "session/update",
                         json!({
