@@ -1830,19 +1830,26 @@ async fn run_agent_task(mut args: AgentTaskArgs) {
         });
     }
 
+    const MAX_CONSECUTIVE_REACTIVE_TURNS: usize = 8;
     let mut pending: std::collections::VecDeque<UiCmd> = std::collections::VecDeque::new();
     let mut subagent_rx_open = true;
+    let mut consecutive_reactive_turns: usize = 0;
     loop {
         let cmd = match pending.pop_front() {
-            Some(cmd) => Some(cmd),
+            Some(cmd) => {
+                consecutive_reactive_turns = 0;
+                Some(cmd)
+            }
             None => {
                 // Idle: wait for either a user command or a subagent completion.
                 // Lock the subagent completion receiver before the select so the
                 // guard lives long enough for the recv() future.
                 let mut sub_rx = args.subagent_completion_rx.lock().await;
                 tokio::select! {
+                    biased;
                     maybe_cmd = args.cmd_rx.recv() => {
                         drop(sub_rx);
+                        consecutive_reactive_turns = 0;
                         maybe_cmd
                     }
                     maybe_completion = sub_rx.recv(), if subagent_rx_open => {
@@ -1863,6 +1870,17 @@ async fn run_agent_task(mut args: AgentTaskArgs) {
                             .map(crate::subagent_registry::format_completion_message)
                             .collect();
                         let combined = messages.join("\n\n");
+                        if consecutive_reactive_turns >= MAX_CONSECUTIVE_REACTIVE_TURNS {
+                            let notice = format!(
+                                "Background subagent results arrived ({} completion(s)), but the reactive follow-up limit ({}) was reached. Waiting for user input.\n{}",
+                                completions.len(),
+                                MAX_CONSECUTIVE_REACTIVE_TURNS,
+                                combined
+                            );
+                            let _ = args.update_tx.send(UiUpdate::System(notice));
+                            continue;
+                        }
+                        consecutive_reactive_turns += 1;
                         let notice = format!(
                             "Background subagent results arrived ({} completion(s)). Processing...",
                             completions.len()

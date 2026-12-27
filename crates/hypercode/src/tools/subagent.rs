@@ -611,10 +611,49 @@ async fn run_worktree_worker(
         reg.record_prompt(&subagent_id, prompt.clone());
     }
     let child_cancel = parent_ctx.cancel_token.child_token();
+    if child_cancel.is_cancelled() {
+        if let Ok(mut reg) = runtime.subagent_registry.write() {
+            reg.cancel(&subagent_id);
+        }
+        return SubagentRunResult {
+            output: ToolOutput::error("Subagent cancelled before worktree creation."),
+            steps_taken: 0,
+            usage: Usage::default(),
+            worktree_branch: None,
+            cancelled: true,
+        };
+    }
     let repo_root = parent_ctx.workspace_root.clone();
     let wt_name = format!("sub-{}", &subagent_id[..8]);
     let create = {
-        let _git_guard = WORKTREE_GIT_LOCK.lock().await;
+        let _git_guard = tokio::select! {
+            biased;
+            _ = child_cancel.cancelled() => {
+                if let Ok(mut reg) = runtime.subagent_registry.write() {
+                    reg.cancel(&subagent_id);
+                }
+                return SubagentRunResult {
+                    output: ToolOutput::error("Subagent cancelled while waiting for worktree lock."),
+                    steps_taken: 0,
+                    usage: Usage::default(),
+                    worktree_branch: None,
+                    cancelled: true,
+                };
+            }
+            guard = WORKTREE_GIT_LOCK.lock() => guard,
+        };
+        if child_cancel.is_cancelled() {
+            if let Ok(mut reg) = runtime.subagent_registry.write() {
+                reg.cancel(&subagent_id);
+            }
+            return SubagentRunResult {
+                output: ToolOutput::error("Subagent cancelled before worktree creation."),
+                steps_taken: 0,
+                usage: Usage::default(),
+                worktree_branch: None,
+                cancelled: true,
+            };
+        }
         tokio::task::spawn_blocking(move || WorktreeManager::create(&repo_root, &wt_name)).await
     };
     let manager = match create {
@@ -963,12 +1002,22 @@ impl Tool for InvokeSubagentTool {
 
         // Background mode: spawn the child and return immediately.
         if background && runtime.completion_tx.is_some() {
+            // Bound total active + queued background invocations so repeated
+            // delegation cannot accumulate unbounded pending tasks.
+            let max_pending = runtime.config.max_concurrent.saturating_mul(4).max(8);
             // Detached background subagents own an independent cancellation token
             // (cancelled via manage_subagents or TUI shutdown, not by parent turn end).
             let bg_cancel = CancellationToken::new();
             // Register in the registry BEFORE spawning so it's immediately
             // visible in manage_subagents / TUI sidebar.
             if let Ok(mut reg) = runtime.subagent_registry.write() {
+                if reg.running_count() >= max_pending {
+                    return ToolOutput::error(format!(
+                        "Too many background subagents already running or queued ({}/{}). Wait for completions or cancel existing subagents via manage_subagents.",
+                        reg.running_count(),
+                        max_pending
+                    ));
+                }
                 reg.register(
                     subagent_id.clone(),
                     role.clone(),
