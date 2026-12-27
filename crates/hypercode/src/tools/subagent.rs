@@ -36,6 +36,60 @@ pub enum SubagentIsolation {
     Worktree,
 }
 
+/// Semantic effort level for subagent budgeting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SubagentEffort {
+    /// Quick, focused task with minimal steps.
+    Low,
+    /// Standard effort (default).
+    #[default]
+    Medium,
+    /// Extended effort for complex tasks.
+    High,
+    /// Maximum effort for very complex tasks.
+    Max,
+}
+
+impl SubagentEffort {
+    /// Resolve the (max_steps, timeout_secs) budget for this effort level and profile.
+    /// Uses SubagentConfig defaults for Medium; fixed presets for Low/High/Max.
+    pub fn resolve_budget(
+        &self,
+        profile: SubagentProfile,
+        config: &SubagentConfig,
+    ) -> (usize, u64) {
+        match self {
+            SubagentEffort::Low => match profile {
+                SubagentProfile::Explore => (10, 90),
+                SubagentProfile::Worker => (15, 90),
+            },
+            SubagentEffort::Medium => match profile {
+                SubagentProfile::Explore => (config.explore_max_steps, config.explore_timeout_secs),
+                SubagentProfile::Worker => (config.worker_max_steps, config.worker_timeout_secs),
+            },
+            SubagentEffort::High => match profile {
+                SubagentProfile::Explore => (40, 480),
+                SubagentProfile::Worker => (60, 480),
+            },
+            SubagentEffort::Max => match profile {
+                SubagentProfile::Explore => (60, 900),
+                SubagentProfile::Worker => (100, 900),
+            },
+        }
+    }
+
+    /// Return the display name for this effort level.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SubagentEffort::Low => "low",
+            SubagentEffort::Medium => "medium",
+            SubagentEffort::High => "high",
+            SubagentEffort::Max => "max",
+        }
+    }
+}
+
 /// Context a [`SubagentModelRouter`] sees when choosing a model.
 #[derive(Debug)]
 pub struct ModelRoutingContext<'a> {
@@ -212,11 +266,74 @@ fn cap_output(text: String) -> (String, String) {
     }
 }
 
+/// Extract actual usage from a child agent's token accounting.
+fn child_usage(child: &Agent) -> Usage {
+    let ta = child.token_accounting();
+    Usage {
+        input_tokens: ta.input_tokens as u32,
+        output_tokens: ta.output_tokens as u32,
+        cache_read_tokens: Some(ta.cache_read_tokens as u32),
+        cache_creation_tokens: Some(ta.cache_creation_tokens as u32),
+    }
+}
+
+/// Extract a partial progress summary from a child agent's history.
+/// Returns the last non-empty assistant message and a list of recent tool calls.
+fn partial_progress_summary(child: &Agent) -> Option<String> {
+    let history = child.history();
+    if history.is_empty() {
+        return None;
+    }
+
+    // Find the last non-empty assistant message
+    let last_assistant = history
+        .iter()
+        .rev()
+        .find(|m| m.role == hyperinfer_core::MessageRole::Assistant && !m.content.trim().is_empty())
+        .map(|m| m.content.trim().to_string());
+
+    // Find recent tool calls (last 5)
+    let recent_tools: Vec<String> = history
+        .iter()
+        .rev()
+        .filter_map(|m| {
+            m.tool_calls
+                .as_ref()
+                .and_then(|tcs| tcs.first())
+                .map(|tc| tc.name.clone())
+        })
+        .take(5)
+        .collect();
+
+    let mut parts = Vec::new();
+    if let Some(msg) = last_assistant {
+        // Cap at ~1500 chars on a char boundary
+        let capped = if msg.chars().count() > 1500 {
+            let cut: String = msg.chars().take(1497).collect();
+            format!("{}...", cut)
+        } else {
+            msg
+        };
+        parts.push(format!("Last assistant message:\n{capped}"));
+    }
+    if !recent_tools.is_empty() {
+        parts.push(format!("Recent tool calls: {}", recent_tools.join(", ")));
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
 fn output_header(
     role: &str,
     profile: SubagentProfile,
+    effort: SubagentEffort,
     model: &str,
-    steps: Option<usize>,
+    steps_used: usize,
+    steps_max: usize,
     usage: &Usage,
 ) -> String {
     let profile = match profile {
@@ -224,10 +341,10 @@ fn output_header(
         SubagentProfile::Worker => "worker",
     };
     format!(
-        "[subagent: {role} | profile: {profile} | model: {model} | steps: {} | tokens: {}/{}]",
-        steps
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "?".to_string()),
+        "[subagent: {role} | profile: {profile} | effort: {} | model: {model} | steps: {}/{} | tokens: {}/{}]",
+        effort.as_str(),
+        steps_used,
+        steps_max,
         usage.input_tokens,
         usage.output_tokens
     )
@@ -277,6 +394,7 @@ async fn run_worktree_worker(
     role: String,
     prompt: String,
     profile: SubagentProfile,
+    effort: SubagentEffort,
     _isolation_str: String,
     model: String,
     child_config: AgentConfig,
@@ -334,6 +452,7 @@ async fn run_worktree_worker(
     child_ctx.protected_paths = vec![wt_path.join(".git"), wt_path.join(".hypercode")];
     child_ctx = child_ctx.with_cancel_token(child_cancel.clone());
 
+    let child_max_steps = child_config.max_steps;
     let mut child = Agent::new_subagent(
         child_config,
         runtime.backend.clone(),
@@ -360,13 +479,24 @@ async fn run_worktree_worker(
             outcome.final_response,
             outcome.total_usage,
         ),
-        Ok(Err(e)) => (0, true, format!("Error: {e}"), Usage::default()),
-        Err(_) => (
-            0,
-            true,
-            format!("Subagent '{role}' timed out after {timeout_secs}s"),
-            Usage::default(),
-        ),
+        Ok(Err(e)) => {
+            let child_usage = child_usage(&child);
+            let steps = child.current_step_index();
+            let mut text = format!("Error: {e}");
+            if let Some(summary) = partial_progress_summary(&child) {
+                text.push_str(&format!("\n\nPartial progress:\n{summary}"));
+            }
+            (steps, true, text, child_usage)
+        }
+        Err(_) => {
+            let child_usage = child_usage(&child);
+            let steps = child.current_step_index();
+            let mut text = format!("Subagent '{role}' timed out after {timeout_secs}s");
+            if let Some(summary) = partial_progress_summary(&child) {
+                text.push_str(&format!("\n\nPartial progress:\n{summary}"));
+            }
+            (steps, true, text, child_usage)
+        }
     };
 
     // Settle the worktree off the async workers; the cancellation
@@ -419,8 +549,10 @@ async fn run_worktree_worker(
     let header = output_header(
         &role,
         profile,
+        effort,
         &model,
-        (!is_error).then_some(steps_taken),
+        steps_taken,
+        child_max_steps,
         &usage,
     );
     let (text, footer) = cap_output(output_text);
@@ -457,7 +589,8 @@ impl Tool for InvokeSubagentTool {
                     "prompt": { "type": "string", "description": "Self-contained task instructions and what the subagent should return." },
                     "profile": { "type": "string", "enum": ["explore", "worker"], "default": "explore", "description": "'explore' is read-only; 'worker' has the full coding toolset." },
                     "isolation": { "type": "string", "enum": ["inherit", "worktree"], "description": "Workspace isolation: defaults to 'inherit' for explore and 'worktree' for worker." },
-                    "max_steps": { "type": "integer", "minimum": 1, "maximum": 40, "description": "Optional step budget (defaults 15 explore / 25 worker; clamped 1..=40)." }
+                    "effort": { "type": "string", "enum": ["low", "medium", "high", "max"], "default": "medium", "description": "Semantic effort level controlling step/timeout budget. Low=quick, Medium=standard, High=extended, Max=very complex." },
+                    "max_steps": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Optional explicit step budget override (clamped 1..=200). Overrides effort preset." }
                 },
                 "required": ["role", "prompt"]
             }),
@@ -533,20 +666,27 @@ impl Tool for InvokeSubagentTool {
             return ToolOutput::error("Cost budget exhausted");
         }
 
-        let (default_steps, timeout_secs) = match profile {
-            SubagentProfile::Explore => (
-                runtime.config.explore_max_steps,
-                runtime.config.explore_timeout_secs,
-            ),
-            SubagentProfile::Worker => (
-                runtime.config.worker_max_steps,
-                runtime.config.worker_timeout_secs,
-            ),
+        // Parse effort level
+        let effort = match args
+            .get("effort")
+            .and_then(|v| v.as_str())
+            .unwrap_or("medium")
+        {
+            "low" => SubagentEffort::Low,
+            "medium" => SubagentEffort::Medium,
+            "high" => SubagentEffort::High,
+            "max" => SubagentEffort::Max,
+            other => return ToolOutput::error(format!("invalid effort: {other}")),
         };
+
+        // Resolve budget from effort level
+        let (default_steps, timeout_secs) = effort.resolve_budget(profile, &runtime.config);
+
+        // Explicit max_steps override (clamped 1..=200)
         let max_steps = args
             .get("max_steps")
             .and_then(|v| v.as_u64())
-            .map(|n| (n as usize).clamp(1, 40))
+            .map(|n| (n as usize).clamp(1, 200))
             .unwrap_or(default_steps);
 
         // One owned permit for the whole call: the worktree branch moves it
@@ -607,6 +747,7 @@ impl Tool for InvokeSubagentTool {
                 role.clone(),
                 prompt.clone(),
                 profile,
+                effort,
                 isolation_str.to_string(),
                 model.clone(),
                 child_config.clone(),
@@ -636,6 +777,7 @@ impl Tool for InvokeSubagentTool {
             SubagentProfile::Explore => ToolRegistry::with_read_only_tools(),
             SubagentProfile::Worker => ToolRegistry::with_default_coding_tools(),
         };
+        let child_max_steps = child_config.max_steps;
         let mut child = Agent::new_subagent(
             child_config,
             runtime.backend.clone(),
@@ -671,13 +813,24 @@ impl Tool for InvokeSubagentTool {
                 outcome.final_response,
                 outcome.total_usage,
             ),
-            Ok(Err(e)) => (0, true, format!("Error: {e}"), Usage::default()),
-            Err(_) => (
-                0,
-                true,
-                format!("Subagent '{role}' timed out after {timeout_secs}s"),
-                Usage::default(),
-            ),
+            Ok(Err(e)) => {
+                let child_usage = child_usage(&child);
+                let steps = child.current_step_index();
+                let mut text = format!("Error: {e}");
+                if let Some(summary) = partial_progress_summary(&child) {
+                    text.push_str(&format!("\n\nPartial progress:\n{summary}"));
+                }
+                (steps, true, text, child_usage)
+            }
+            Err(_) => {
+                let child_usage = child_usage(&child);
+                let steps = child.current_step_index();
+                let mut text = format!("Subagent '{role}' timed out after {timeout_secs}s");
+                if let Some(summary) = partial_progress_summary(&child) {
+                    text.push_str(&format!("\n\nPartial progress:\n{summary}"));
+                }
+                (steps, true, text, child_usage)
+            }
         };
 
         runtime.record_usage(&model, usage.clone());
@@ -697,8 +850,10 @@ impl Tool for InvokeSubagentTool {
         let header = output_header(
             &role,
             profile,
+            effort,
             &model,
-            (!is_error).then_some(steps_taken),
+            steps_taken,
+            child_max_steps,
             &usage,
         );
         let body = format!("{header}\n{text}{footer}");

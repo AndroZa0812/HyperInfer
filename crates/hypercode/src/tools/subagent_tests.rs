@@ -762,6 +762,285 @@ async fn test_inherit_worker_is_sequential() {
     );
 }
 
+// --- HYP-162: effort levels and budget resolution ---
+
+#[test]
+fn test_effort_low_explore() {
+    let effort = SubagentEffort::Low;
+    let config = SubagentConfig::default();
+    let (steps, timeout) = effort.resolve_budget(SubagentProfile::Explore, &config);
+    assert_eq!(steps, 10);
+    assert_eq!(timeout, 90);
+}
+
+#[test]
+fn test_effort_low_worker() {
+    let effort = SubagentEffort::Low;
+    let config = SubagentConfig::default();
+    let (steps, timeout) = effort.resolve_budget(SubagentProfile::Worker, &config);
+    assert_eq!(steps, 15);
+    assert_eq!(timeout, 90);
+}
+
+#[test]
+fn test_effort_medium_uses_config_defaults() {
+    let effort = SubagentEffort::Medium;
+    let config = SubagentConfig::default();
+    let (explore_steps, explore_timeout) = effort.resolve_budget(SubagentProfile::Explore, &config);
+    assert_eq!(explore_steps, config.explore_max_steps);
+    assert_eq!(explore_timeout, config.explore_timeout_secs);
+
+    let (worker_steps, worker_timeout) = effort.resolve_budget(SubagentProfile::Worker, &config);
+    assert_eq!(worker_steps, config.worker_max_steps);
+    assert_eq!(worker_timeout, config.worker_timeout_secs);
+}
+
+#[test]
+fn test_effort_high_explore() {
+    let effort = SubagentEffort::High;
+    let config = SubagentConfig::default();
+    let (steps, timeout) = effort.resolve_budget(SubagentProfile::Explore, &config);
+    assert_eq!(steps, 40);
+    assert_eq!(timeout, 480);
+}
+
+#[test]
+fn test_effort_high_worker() {
+    let effort = SubagentEffort::High;
+    let config = SubagentConfig::default();
+    let (steps, timeout) = effort.resolve_budget(SubagentProfile::Worker, &config);
+    assert_eq!(steps, 60);
+    assert_eq!(timeout, 480);
+}
+
+#[test]
+fn test_effort_max_explore() {
+    let effort = SubagentEffort::Max;
+    let config = SubagentConfig::default();
+    let (steps, timeout) = effort.resolve_budget(SubagentProfile::Explore, &config);
+    assert_eq!(steps, 60);
+    assert_eq!(timeout, 900);
+}
+
+#[test]
+fn test_effort_max_worker() {
+    let effort = SubagentEffort::Max;
+    let config = SubagentConfig::default();
+    let (steps, timeout) = effort.resolve_budget(SubagentProfile::Worker, &config);
+    assert_eq!(steps, 100);
+    assert_eq!(timeout, 900);
+}
+
+#[test]
+fn test_effort_as_str() {
+    assert_eq!(SubagentEffort::Low.as_str(), "low");
+    assert_eq!(SubagentEffort::Medium.as_str(), "medium");
+    assert_eq!(SubagentEffort::High.as_str(), "high");
+    assert_eq!(SubagentEffort::Max.as_str(), "max");
+}
+
+#[test]
+fn test_effort_default_is_medium() {
+    let effort: SubagentEffort = Default::default();
+    assert_eq!(effort, SubagentEffort::Medium);
+}
+
+#[tokio::test]
+async fn test_effort_parameter_parsing() {
+    let backend = Arc::new(ScriptedBackend::new(vec![ScriptedBackend::text("ok")], 0));
+    let ctx = context_with(runtime_with(backend, SubagentConfig::default()));
+
+    // Test low effort
+    let out = InvokeSubagentTool
+        .execute(
+            serde_json::json!({"role": "R", "prompt": "p", "effort": "low"}),
+            &ctx,
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains("effort: low"), "{}", out.content);
+
+    // Test high effort
+    let backend2 = Arc::new(ScriptedBackend::new(vec![ScriptedBackend::text("ok")], 0));
+    let ctx2 = context_with(runtime_with(backend2, SubagentConfig::default()));
+    let out2 = InvokeSubagentTool
+        .execute(
+            serde_json::json!({"role": "R", "prompt": "p", "effort": "high"}),
+            &ctx2,
+        )
+        .await;
+    assert!(!out2.is_error, "{}", out2.content);
+    assert!(out2.content.contains("effort: high"), "{}", out2.content);
+
+    // Test max effort
+    let backend3 = Arc::new(ScriptedBackend::new(vec![ScriptedBackend::text("ok")], 0));
+    let ctx3 = context_with(runtime_with(backend3, SubagentConfig::default()));
+    let out3 = InvokeSubagentTool
+        .execute(
+            serde_json::json!({"role": "R", "prompt": "p", "effort": "max"}),
+            &ctx3,
+        )
+        .await;
+    assert!(!out3.is_error, "{}", out3.content);
+    assert!(out3.content.contains("effort: max"), "{}", out3.content);
+}
+
+#[tokio::test]
+async fn test_invalid_effort_parameter() {
+    let backend = Arc::new(ScriptedBackend::new(vec![ScriptedBackend::text("ok")], 0));
+    let ctx = context_with(runtime_with(backend, SubagentConfig::default()));
+
+    let out = InvokeSubagentTool
+        .execute(
+            serde_json::json!({"role": "R", "prompt": "p", "effort": "extreme"}),
+            &ctx,
+        )
+        .await;
+    assert!(out.is_error);
+    assert!(out.content.contains("invalid effort"), "{}", out.content);
+}
+
+#[tokio::test]
+async fn test_max_steps_override_clamped() {
+    let backend = Arc::new(ScriptedBackend::new(vec![ScriptedBackend::text("ok")], 0));
+    let ctx = context_with(runtime_with(backend, SubagentConfig::default()));
+
+    // Test max_steps override with value > 40 (old max) but <= 200 (new max)
+    let out = InvokeSubagentTool
+        .execute(
+            serde_json::json!({"role": "R", "prompt": "p", "max_steps": 50}),
+            &ctx,
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    // Should show steps: 1/50 (used 1, max 50)
+    assert!(out.content.contains("steps: 1/50"), "{}", out.content);
+}
+
+#[tokio::test]
+async fn test_max_steps_clamped_to_200() {
+    let backend = Arc::new(ScriptedBackend::new(vec![ScriptedBackend::text("ok")], 0));
+    let ctx = context_with(runtime_with(backend, SubagentConfig::default()));
+
+    // Test max_steps > 200 gets clamped to 200
+    let out = InvokeSubagentTool
+        .execute(
+            serde_json::json!({"role": "R", "prompt": "p", "max_steps": 500}),
+            &ctx,
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    // Should show steps: 1/200 (clamped)
+    assert!(out.content.contains("steps: 1/200"), "{}", out.content);
+}
+
+#[tokio::test]
+async fn test_max_steps_clamped_to_1() {
+    let backend = Arc::new(ScriptedBackend::new(vec![ScriptedBackend::text("ok")], 0));
+    let ctx = context_with(runtime_with(backend, SubagentConfig::default()));
+
+    // Test max_steps < 1 gets clamped to 1
+    let out = InvokeSubagentTool
+        .execute(
+            serde_json::json!({"role": "R", "prompt": "p", "max_steps": 0}),
+            &ctx,
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    // Should show steps: 1/1 (clamped)
+    assert!(out.content.contains("steps: 1/1"), "{}", out.content);
+}
+
+#[tokio::test]
+async fn test_max_steps_exceeded_shows_real_steps_and_tokens() {
+    // Child loops on tool calls until max steps is hit
+    let loop_reply =
+        || ScriptedBackend::tool_call("list_files", &serde_json::json!({"path": "."}).to_string());
+    let backend = Arc::new(ScriptedBackend::new(
+        vec![loop_reply(), loop_reply(), loop_reply(), loop_reply()],
+        0,
+    ));
+    let config = SubagentConfig {
+        explore_max_steps: 2,
+        ..Default::default()
+    };
+    let ctx = context_with(runtime_with(backend, config));
+
+    let out = InvokeSubagentTool
+        .execute(
+            serde_json::json!({"role": "Looper", "prompt": "loop"}),
+            &ctx,
+        )
+        .await;
+    assert!(out.is_error);
+    // Should show real steps (not ?) and real tokens (not 0/0)
+    assert!(
+        out.content.contains("steps: 2/2"),
+        "should show real steps used/max: {}",
+        out.content
+    );
+    // Tokens should be non-zero (each tool call uses tokens)
+    assert!(
+        out.content.contains("tokens: 6/4") || out.content.contains("tokens: 9/6"),
+        "should show real tokens (not 0/0): {}",
+        out.content
+    );
+}
+
+#[tokio::test]
+async fn test_max_steps_exceeded_includes_partial_progress() {
+    // Child makes a tool call, then emits an assistant message, then hits max steps
+    let backend = Arc::new(ScriptedBackend::new(
+        vec![
+            ScriptedBackend::tool_call(
+                "read_file",
+                &serde_json::json!({"path": "src/main.rs"}).to_string(),
+            ),
+            ScriptedBackend::text("I've read the file and found the issue. The bug is on line 42."),
+            ScriptedBackend::tool_call(
+                "edit_file",
+                &serde_json::json!({"path": "src/main.rs", "target": "bug", "replacement": "fix"})
+                    .to_string(),
+            ),
+        ],
+        0,
+    ));
+    let config = SubagentConfig {
+        explore_max_steps: 1,
+        ..Default::default()
+    };
+    let ctx = context_with(runtime_with(backend, config));
+
+    let out = InvokeSubagentTool
+        .execute(
+            serde_json::json!({"role": "Debugger", "prompt": "find and fix the bug"}),
+            &ctx,
+        )
+        .await;
+    assert!(
+        out.is_error,
+        "subagent should hit max steps: {}",
+        out.content
+    );
+    // Should include the partial progress summary
+    assert!(
+        out.content.contains("Partial progress:"),
+        "should include partial progress summary: {}",
+        out.content
+    );
+    // Should include recent tool calls
+    assert!(
+        out.content.contains("Recent tool calls:"),
+        "should include recent tool calls: {}",
+        out.content
+    );
+    assert!(
+        out.content.contains("read_file"),
+        "should list tool names: {}",
+        out.content
+    );
+}
+
 // --- Task 6: cost rollup and budget propagation ---
 
 #[tokio::test]
