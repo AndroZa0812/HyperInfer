@@ -161,8 +161,8 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "memory",
         aliases: &[],
-        description: "Manage persistent memory (search, add, show, clear, stats)",
-        usage: "/memory [show|search|add|clear|reindex|stats|help] [args]",
+        description: "Manage persistent memory (search, add, show, clear, stats, setup)",
+        usage: "/memory [show|search|add|clear|reindex|stats|setup|help] [args]",
     },
 ];
 
@@ -1297,6 +1297,7 @@ async fn execute_memory_command(
         "clear" => memory_clear(store, args).await,
         "reindex" => memory_reindex(store).await,
         "stats" => memory_stats(store).await,
+        "setup" => memory_setup(),
         other => format!("Unknown memory subcommand: {}. Use /memory help.", other),
     }
 }
@@ -1309,6 +1310,7 @@ fn memory_help() -> String {
      /memory clear <scope> [--yes] [--history]  Clear memories (requires --yes)\n\
      /memory reindex                     Reindex memories for search\n\
      /memory stats                       Show memory statistics\n\
+     /memory setup                       Show current memory configuration\n\
      /memory help                        Show this help"
         .to_string()
 }
@@ -1517,6 +1519,52 @@ async fn memory_stats(store: &Arc<dyn crate::memory::MemoryStore>) -> String {
         }
         Err(e) => format!("Failed to get memory stats: {}", e),
     }
+}
+
+fn memory_setup() -> String {
+    let settings = ConfigStore::default_location()
+        .map(|store| store.load_settings())
+        .unwrap_or_default();
+    let m = &settings.memory;
+
+    let mut out = "Memory configuration:\n\n".to_string();
+    out.push_str(&format!("  enabled:          {}\n", m.enabled));
+    out.push_str(&format!("  write_approval:   {}\n", m.write_approval));
+    out.push_str(&format!("  tier0_token_cap:  {}\n", m.tier0_token_cap));
+    out.push_str(&format!(
+        "  embedding_model:  {}\n",
+        m.embedding_model.as_deref().unwrap_or("(none)")
+    ));
+    out.push_str(&format!(
+        "  embedding_dimensions: {}\n",
+        m.embedding_dimensions
+            .map_or("(none)".to_string(), |d| d.to_string())
+    ));
+    out.push_str(&format!(
+        "  embedding_max_tokens: {}\n",
+        m.embedding_max_tokens
+            .map_or("(none)".to_string(), |t| t.to_string())
+    ));
+    out.push_str(&format!("  remote_enabled:   {}\n", m.remote_enabled));
+    out.push_str(&format!("  remote_scopes:    {}\n", m.remote_scopes));
+    out.push_str(&format!(
+        "  repo_id:          {}\n",
+        m.repo_id.as_deref().unwrap_or("(auto-detect)")
+    ));
+
+    out.push_str("\nCustomize with:\n");
+    out.push_str("  /config set memory.enabled true|false\n");
+    out.push_str("  /config set memory.write_approval true|false\n");
+    out.push_str("  /config set memory.embedding_model <model-id>\n");
+    out.push_str("  /config set memory.embedding_dimensions <n>\n");
+    out.push_str("  /config set memory.remote_enabled true|false\n");
+    out.push_str("  /config set memory.remote_scopes repo,team\n");
+    out.push_str("  /config set memory.repo_id <owner/repo>\n");
+    out.push_str(
+        "\nNote: Run /memory reindex after changing embedding_model or embedding_dimensions.\n",
+    );
+
+    out
 }
 
 fn parse_memory_scope_arg(args: &[String]) -> Option<crate::memory::MemoryScope> {
@@ -2315,5 +2363,34 @@ mod tests {
             }
             other => panic!("expected Recipe, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_parse_memory_setup() {
+        let parsed = parse_repl_command("/memory setup").unwrap().unwrap();
+        match parsed {
+            ReplCommand::Memory { subcommand, args } => {
+                assert_eq!(subcommand, "setup");
+                assert!(args.is_empty());
+            }
+            other => panic!("expected Memory setup, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_memory_setup_output() {
+        let output = memory_setup();
+        assert!(output.contains("Memory configuration:"));
+        assert!(output.contains("enabled:"));
+        assert!(output.contains("write_approval:"));
+        assert!(output.contains("tier0_token_cap:"));
+        assert!(output.contains("embedding_model:"));
+        assert!(output.contains("embedding_dimensions:"));
+        assert!(output.contains("embedding_max_tokens:"));
+        assert!(output.contains("remote_enabled:"));
+        assert!(output.contains("remote_scopes:"));
+        assert!(output.contains("repo_id:"));
+        assert!(output.contains("/config set memory."));
+        assert!(output.contains("/memory reindex"));
     }
 }
