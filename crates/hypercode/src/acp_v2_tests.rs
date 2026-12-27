@@ -868,9 +868,12 @@ async fn test_session_close_detaches_attached_session() {
 
     let workspace = tempfile::TempDir::new().unwrap();
     let root = workspace.path().to_path_buf();
+    let shared_turn = Arc::new(TurnHandle::new());
+    // Simulate a turn owned by ANOTHER connection on the same shared session.
+    let other_conn_token = shared_turn.begin().expect("begin other turn");
     let source = Arc::new(DummySource {
         session: AttachedSession {
-            turn: Arc::new(TurnHandle::new()),
+            turn: shared_turn.clone(),
             runner: Arc::new(DummyRunner),
         },
     });
@@ -890,6 +893,11 @@ async fn test_session_close_detaches_attached_session() {
         .unwrap();
     let close_reply: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
     assert_eq!(close_reply["result"], json!({}));
+    assert!(
+        !other_conn_token.is_cancelled(),
+        "closing from a second connection must not cancel another connection's turn"
+    );
+    shared_turn.end();
 
     // Subsequent prompt on the closed shared session is rejected on this connection.
     in_tx

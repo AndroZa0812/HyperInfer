@@ -1964,12 +1964,16 @@ impl AcpDispatcher {
             token.cancel();
         }
         if let Some(source) = &self.session_source {
-            self.closed_sessions
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(session_id.to_string());
-            if let Some(attached) = source.resolve(session_id).await {
-                attached.turn.cancel_active();
+            // Only track closure for sessions that actually exist in the shared
+            // source (avoids unbounded growth from nonexistent IDs), and never
+            // cancel the shared `attached.turn` directly because it may belong
+            // to another connection — `connection_turns` above already cancelled
+            // any turn started by this connection.
+            if source.resolve(session_id).await.is_some() {
+                self.closed_sessions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(session_id.to_string());
             }
             return response(id, json!({}));
         }
