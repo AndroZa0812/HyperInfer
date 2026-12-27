@@ -1349,7 +1349,10 @@ async fn test_background_false_forces_sync() {
         vec![ScriptedBackend::text("sync result")],
         50,
     ));
-    let ctx = context_with(runtime_with(backend, SubagentConfig::default()));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut runtime = runtime_with(backend, SubagentConfig::default());
+    runtime.completion_tx = Some(tx);
+    let ctx = context_with(runtime);
 
     let out = InvokeSubagentTool
         .execute(

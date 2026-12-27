@@ -160,12 +160,17 @@ pub struct SubagentRuntime {
     pub max_tokens: Option<u32>,
     /// The parent's approval mode (inherited by `inherit` workers).
     pub parent_approval_mode: ApprovalMode,
+    /// Optional shared live approval-mode slot so background `inherit` workers
+    /// observe mid-session approval mode tightening at every step boundary.
+    pub approval_mode_slot: Option<Arc<std::sync::Mutex<ApprovalMode>>>,
     /// The parent's approval handler (inherited by `inherit` workers).
     pub approval_handler: Arc<dyn ApprovalHandler>,
     /// Where child lifecycle events are emitted.
     pub event_sink: Arc<dyn EventSink>,
     /// Remaining cost budget, when the parent has a cap.
     pub max_cost_usd_remaining: Option<f64>,
+    /// Shared live remaining session cost budget (USD) checked after permit acquisition.
+    pub budget_remaining_slot: Option<Arc<std::sync::Mutex<f64>>>,
     /// Caps concurrent children (`[subagents].max_concurrent`).
     pub semaphore: Arc<tokio::sync::Semaphore>,
     /// Completed-child usage (model + usage), drained by the parent.
@@ -218,9 +223,11 @@ impl SubagentRuntime {
             temperature: None,
             max_tokens: None,
             parent_approval_mode: ApprovalMode::AutoApprove,
+            approval_mode_slot: None,
             approval_handler: Arc::new(crate::agent::AutoApproveHandler),
             event_sink: Arc::new(crate::agent::NoopEventSink),
             max_cost_usd_remaining: None,
+            budget_remaining_slot: None,
             semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             usage: Arc::new(std::sync::Mutex::new(Vec::new())),
             depth,
@@ -476,8 +483,17 @@ async fn run_inline_subagent(
     child.set_event_sink(child_sink);
     if profile == SubagentProfile::Worker {
         // Inherit isolation runs in the LIVE workspace: the child obeys the
-        // parent's approval gate (never auto-approves there).
-        child.set_approval_mode(runtime.parent_approval_mode);
+        // parent's approval gate (never auto-approves there) and tracks live
+        // approval-mode changes via the shared slot when present.
+        let live_mode = runtime
+            .approval_mode_slot
+            .as_ref()
+            .and_then(|s| s.lock().ok().map(|g| *g))
+            .unwrap_or(runtime.parent_approval_mode);
+        child.set_approval_mode(live_mode);
+        if let Some(slot) = &runtime.approval_mode_slot {
+            child = child.with_approval_mode_slot(slot.clone());
+        }
         child =
             child.with_approval_handler(SharedApprovalHandler(runtime.approval_handler.clone()));
     }
@@ -974,7 +990,7 @@ impl Tool for InvokeSubagentTool {
             let child_cancel_clone = bg_cancel.clone();
             let isolation_str_owned = isolation_str.to_string();
 
-            tokio::spawn(async move {
+            let bg_handle = tokio::spawn(async move {
                 // Acquire permit inside the spawned task so invoke_subagent
                 // returns immediately even if the semaphore is full, and honour
                 // cancellation while queued so cancelled children never start.
@@ -1033,6 +1049,40 @@ impl Tool for InvokeSubagentTool {
                     return;
                 }
 
+                // Recheck live session budget after acquiring a permit so queued
+                // children cannot start paid calls after the budget is exhausted.
+                let mut child_config_live = child_config_clone;
+                if let Some(slot) = &runtime_clone.budget_remaining_slot {
+                    if let Ok(rem) = slot.lock() {
+                        if *rem <= 0.0 {
+                            drop(permit);
+                            let msg =
+                                "Refusing to start queued subagent: session cost budget exhausted."
+                                    .to_string();
+                            if let Ok(mut reg) = runtime_clone.subagent_registry.write() {
+                                reg.record_error(&subagent_id_clone, msg.clone());
+                                reg.complete(&subagent_id_clone, 0, true);
+                            }
+                            if let Some(tx) = &runtime_clone.completion_tx {
+                                let _ = tx.send(crate::subagent_registry::SubagentCompletion {
+                                    id: subagent_id_clone,
+                                    role: role_clone,
+                                    profile,
+                                    model: model_clone,
+                                    steps_taken: 0,
+                                    is_error: true,
+                                    cancelled: false,
+                                    output: msg,
+                                    worktree_branch: None,
+                                    usage: Usage::default(),
+                                });
+                            }
+                            return;
+                        }
+                        child_config_live.max_cost_usd = Some(*rem);
+                    }
+                }
+
                 let run = if profile == SubagentProfile::Worker
                     && isolation == SubagentIsolation::Worktree
                 {
@@ -1046,7 +1096,7 @@ impl Tool for InvokeSubagentTool {
                         effort,
                         isolation_str_owned.clone(),
                         model_clone.clone(),
-                        child_config_clone.clone(),
+                        child_config_live,
                         timeout_secs,
                         permit,
                     )
@@ -1064,7 +1114,7 @@ impl Tool for InvokeSubagentTool {
                         effort,
                         &isolation_str_owned,
                         &model_clone,
-                        &child_config_clone,
+                        &child_config_live,
                         timeout_secs,
                         child_cancel_clone.clone(),
                     )
@@ -1088,6 +1138,9 @@ impl Tool for InvokeSubagentTool {
                     let _ = tx.send(completion);
                 }
             });
+            if let Ok(mut reg) = runtime.subagent_registry.write() {
+                reg.register_task_handle(bg_handle);
+            }
 
             let profile_str = match profile {
                 SubagentProfile::Explore => "explore",

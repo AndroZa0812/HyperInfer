@@ -498,6 +498,8 @@ pub struct Agent {
     /// Session-wide subagent concurrency semaphore shared across turns so
     /// background children count against `max_concurrent` on subsequent turns.
     subagent_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Shared remaining session cost budget (USD) when `max_cost_usd` is configured.
+    subagent_budget_slot: Option<Arc<std::sync::Mutex<f64>>>,
     /// Async subagent completion channel (sender side).
     subagent_completion_tx:
         Option<tokio::sync::mpsc::UnboundedSender<crate::subagent_registry::SubagentCompletion>>,
@@ -537,6 +539,9 @@ impl Agent {
         let checkpoints =
             CheckpointManager::new(&tool_ctx.workspace_root, uuid::Uuid::new_v4().to_string());
         let max_concurrent = config.subagents.clone().clamped().max_concurrent;
+        let subagent_budget_slot = config
+            .max_cost_usd
+            .map(|cap| Arc::new(std::sync::Mutex::new(cap)));
         Self {
             config,
             backend,
@@ -561,6 +566,7 @@ impl Agent {
             memory_store: None,
             subagent_registry: Arc::new(std::sync::RwLock::new(SubagentRegistry::new())),
             subagent_semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
+            subagent_budget_slot,
             subagent_completion_tx: None,
             subagent_completion_rx: None,
         }
@@ -601,6 +607,9 @@ impl Agent {
         }
         let checkpoints = CheckpointManager::disabled(&tool_ctx.workspace_root);
         let max_concurrent = config.subagents.clone().clamped().max_concurrent;
+        let subagent_budget_slot = config
+            .max_cost_usd
+            .map(|cap| Arc::new(std::sync::Mutex::new(cap)));
         Self {
             config,
             backend,
@@ -625,6 +634,7 @@ impl Agent {
             memory_store: None,
             subagent_registry: Arc::new(std::sync::RwLock::new(SubagentRegistry::new())),
             subagent_semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
+            subagent_budget_slot,
             subagent_completion_tx: None,
             subagent_completion_rx: None,
         }
@@ -1523,7 +1533,13 @@ impl Agent {
         if self.subagent_depth == 0 {
             let subagents = self.config.subagents.clone().clamped();
             let remaining_budget = self.config.max_cost_usd.map(|cap| {
-                (cap - self.token_accounting.total_cost_usd(&self.config.model)).max(0.0)
+                let rem = (cap - self.token_accounting.total_cost_usd(&self.config.model)).max(0.0);
+                if let Some(slot) = &self.subagent_budget_slot {
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = rem;
+                    }
+                }
+                rem
             });
             let router: std::sync::Arc<dyn crate::tools::subagent::SubagentModelRouter> =
                 std::sync::Arc::new(crate::tools::subagent::ConfigModelRouter {
@@ -1540,9 +1556,11 @@ impl Agent {
                     temperature: self.config.temperature,
                     max_tokens: self.config.max_tokens,
                     parent_approval_mode: self.approval_mode(),
+                    approval_mode_slot: self.approval_mode_slot.clone(),
                     approval_handler: self.approval_handler.clone(),
                     event_sink: self.event_sink.clone(),
                     max_cost_usd_remaining: remaining_budget,
+                    budget_remaining_slot: self.subagent_budget_slot.clone(),
                     semaphore: self.subagent_semaphore.clone(),
                     usage: self.subagent_usage.clone(),
                     depth: self.subagent_depth,

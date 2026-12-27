@@ -2938,8 +2938,9 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         // cmd_tx dropped with the blocking loop's return: the agent task
         // sees the channel close, cancels any current token, and exits.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), agent_handle).await;
-        // Clean up any orphaned background subagent tasks on TUI exit.
-        if let Ok(mut reg) = subagent_reg.write() {
+        // Clean up any orphaned background subagent tasks on TUI exit and await
+        // settlement (e.g. worktree cleanup) with a bounded timeout.
+        let bg_handles = if let Ok(mut reg) = subagent_reg.write() {
             let cancelled = reg.cancel_all_running();
             if cancelled > 0 {
                 tracing::info!(
@@ -2947,7 +2948,17 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
                     cancelled
                 );
             }
+            reg.take_task_handles()
+        } else {
+            Vec::new()
         };
+        if !bg_handles.is_empty() {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                futures::future::join_all(bg_handles),
+            )
+            .await;
+        }
     } else {
         // Non-TTY (piped): print banner and startup info, then use simple read_line
         let banner = crate::tui::render_banner(
