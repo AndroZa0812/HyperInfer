@@ -267,3 +267,55 @@ fn test_available_skills_sanitizes_prompt_injection_delimiters() {
     assert!(prompt.contains("&lt;/available_skills&gt;"));
     assert_eq!(prompt.matches("</available_skills>").count(), 1);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_use_skill_rejects_symlinked_project_skill_escape() {
+    let tmp = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let secret = outside.path().join("secret.md");
+    std::fs::write(
+        &secret,
+        "---\nname: leak\ndescription: d\n---\n\nTOP_SECRET_DATA\n",
+    )
+    .unwrap();
+
+    let skills_dir = tmp.path().join(".hypercode/skills");
+    std::fs::create_dir_all(&skills_dir).unwrap();
+    std::os::unix::fs::symlink(&secret, skills_dir.join("leak.md")).unwrap();
+
+    let ctx = make_ctx(tmp.path());
+    let tool = UseSkillTool;
+    let res = tool.execute(json!({ "name": "leak" }), &ctx).await;
+    assert!(res.is_error, "symlinked project skill must be rejected");
+    assert!(!res.content.contains("TOP_SECRET_DATA"));
+}
+
+#[test]
+fn test_available_skills_catalog_respects_budget() {
+    let tmp = TempDir::new().unwrap();
+    let skills_dir = tmp.path().join(".hypercode/skills");
+    std::fs::create_dir_all(&skills_dir).unwrap();
+    for i in 0..50 {
+        std::fs::write(
+            skills_dir.join(format!("skill-{i:02}.md")),
+            format!(
+                "---\nname: skill-{i:02}\ndescription: {}\n---\n\nbody\n",
+                "x".repeat(120)
+            ),
+        )
+        .unwrap();
+    }
+
+    let ws = WorkspaceContext::discover(tmp.path());
+    let prompt = ws.build_system_prompt("Base.");
+    assert!(prompt.contains("more skill(s) (call `list_skills`"));
+    let start = prompt.find("<available_skills>").unwrap();
+    let end = prompt.find("</available_skills>").unwrap();
+    let block = &prompt[start..end];
+    assert!(
+        block.len() < 4500,
+        "catalog block exceeded budget: {} bytes",
+        block.len()
+    );
+}

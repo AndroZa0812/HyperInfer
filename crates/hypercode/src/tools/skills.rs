@@ -73,13 +73,17 @@ fn ensure_real_staging_dir(workspace_root: &Path) -> Result<std::path::PathBuf, 
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&cur).map_err(|err| {
-                    format!(
-                        "Failed to create staging directory {}: {}",
-                        cur.display(),
-                        err
-                    )
-                })?;
+                if let Err(err) = std::fs::create_dir(&cur) {
+                    if err.kind() != std::io::ErrorKind::AlreadyExists
+                        || !std::fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir())
+                    {
+                        return Err(format!(
+                            "Failed to create staging directory {}: {}",
+                            cur.display(),
+                            err
+                        ));
+                    }
+                }
             }
             Err(e) => {
                 return Err(format!("Failed to inspect {}: {}", cur.display(), e));
@@ -100,25 +104,45 @@ fn ensure_real_staging_dir(workspace_root: &Path) -> Result<std::path::PathBuf, 
     Ok(canonical_dir)
 }
 
-/// Atomically create a brand-new file (`O_CREAT | O_EXCL` on Unix via `create_new`),
-/// refusing both accidental overwrites and symlink following at the target path.
+/// Atomically publish a brand-new skill file without exposing partial writes or
+/// overwriting an existing file/symlink: writes to a unique temp file in the
+/// destination directory, flushes it, links it into `target` (`hard_link` fails
+/// atomically with `AlreadyExists` without overwriting), and removes the temp file.
 fn write_new_file(target: &Path, content: &str) -> Result<(), String> {
-    let mut file = std::fs::OpenOptions::new()
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("Target path has no parent directory: {}", target.display()))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".skill-tmp-{}-{}.tmp", std::process::id(), nanos));
+
+    let write_res = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(target)
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                format!(
-                    "Skill file already exists at {} (refusing to overwrite)",
-                    target.display()
-                )
-            } else {
-                format!("Failed to create {}: {}", target.display(), e)
-            }
-        })?;
-    file.write_all(content.as_bytes())
-        .map_err(|e| format!("Failed to write {}: {}", target.display(), e))
+        .open(&tmp_path)
+        .and_then(|mut file| {
+            file.write_all(content.as_bytes())?;
+            file.flush()
+        });
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write temporary skill file: {}", e));
+    }
+
+    let publish_res = std::fs::hard_link(&tmp_path, target);
+    let _ = std::fs::remove_file(&tmp_path);
+    publish_res.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "Skill file already exists at {} (refusing to overwrite)",
+                target.display()
+            )
+        } else {
+            format!("Failed to publish {}: {}", target.display(), e)
+        }
+    })
 }
 
 #[derive(Deserialize)]
@@ -167,6 +191,34 @@ impl Tool for UseSkillTool {
         }
         match crate::conventions::load_skill(&ctx.workspace_root, name) {
             Some(skill) => {
+                // Enforce source-specific containment before returning skill body:
+                // built-in skills use the sentinel path "built-in"; on-disk skills
+                // must not be symlinks and must resolve inside their allowed root.
+                let is_virtual_builtin = skill.path == Path::new("built-in")
+                    && crate::conventions::builtin_skill_descriptors()
+                        .iter()
+                        .any(|b| b.name == skill.name);
+                if !is_virtual_builtin {
+                    if is_symlink(&skill.path) {
+                        return ToolOutput::error(format!(
+                            "Refusing to load symlinked skill file: {}",
+                            skill.path.display()
+                        ));
+                    }
+                    let is_project_path = skill.path.starts_with(&ctx.workspace_root);
+                    let confined = if is_project_path {
+                        ensure_inside_root(&skill.path, &ctx.workspace_root).is_ok()
+                    } else {
+                        crate::conventions::user_skills_dir()
+                            .is_some_and(|u| ensure_inside_root(&skill.path, &u).is_ok())
+                    };
+                    if !confined {
+                        return ToolOutput::error(format!(
+                            "Refusing to load skill outside allowed directory: {}",
+                            skill.path.display()
+                        ));
+                    }
+                }
                 let mut out = format!(
                     "# Skill: {} ({})\n\n{}",
                     skill.name,
