@@ -48,15 +48,30 @@ Verify with `/skills`.
 
 ## 3. MCP servers (.cursor/mcp.json)
 
-Same `{"mcpServers": {...}}` shape HyperCode uses:
+Cursor uses `{"mcpServers": { "<name>": { ... } }}`, whereas HyperCode
+uses `{"catalog_mode": true, "servers": [...]}` with explicit
+`transport.type` (`stdio`, `streamable_http`, `sse`, or `gateway`) and
+`"auto_load": true` for non-blocking parallel startup:
 
-```
-cp .cursor/mcp.json .hypercode/mcp.json
+```json
+{
+  "catalog_mode": true,
+  "servers": [
+    {
+      "name": "example",
+      "transport": { "type": "stdio", "command": "npx", "args": ["-y", "pkg"], "env": {} },
+      "enabled": true,
+      "auto_load": true
+    }
+  ]
+}
 ```
 
-Verify with `/mcp`. User-scope servers (Cursor global config) go to
-`~/.hypercode/mcp.json`; project entries override same-named user
-entries.
+- User-scope servers (and any servers with API keys/tokens) go in
+  `~/.hypercode/mcp.json`; project entries in `.hypercode/mcp.json`
+  override same-named user entries.
+- Load `$add-mcp` for full HTTP/SSE examples, then verify with
+  `/mcp reload` and `/mcp`.
 
 ## 4. Wrap-up
 
