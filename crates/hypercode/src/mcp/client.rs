@@ -252,8 +252,12 @@ impl McpManager {
     /// Returns the number of servers in the reloaded config.
     pub async fn reload_from_disk(&self) -> usize {
         let new_config = McpFileConfig::load_for_workspace(&self.workspace_root);
-        let new_names: HashSet<String> =
-            new_config.servers.iter().map(|s| s.name.clone()).collect();
+        let enabled_names: HashSet<String> = new_config
+            .servers
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.name.clone())
+            .collect();
         let count = new_config.servers.len();
         {
             let mut config = self.config.write().await;
@@ -262,7 +266,7 @@ impl McpManager {
         self.runtime
             .write()
             .await
-            .retain(|name, _| new_names.contains(name));
+            .retain(|name, _| enabled_names.contains(name));
         self.mark_dirty();
         count
     }
