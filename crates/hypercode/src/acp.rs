@@ -78,6 +78,11 @@ impl AcpOutbound {
             .map_err(|e| format!("outbound closed: {e}"))
     }
 
+    /// Whether the underlying transport writer has closed.
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     /// Non-blocking send for the event-sink path: a slow client must never
     /// stall the agent loop. If the channel is full or closed, the chunk is
     /// dropped (the client simply misses it).
@@ -1097,9 +1102,11 @@ impl AcpDispatcher {
                 None,
             ));
         }
+        let strict_envelope =
+            self.is_v2() || msg.get("method").and_then(Value::as_str) == Some("initialize");
         if msg.get("method").is_some()
             && (msg.get("id") == Some(&Value::Null)
-                || (self.is_v2()
+                || (strict_envelope
                     && (msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
                         || !matches!(
                             msg.get("id"),
@@ -1555,11 +1562,13 @@ impl AcpDispatcher {
         if !persisted_record.model.is_empty() {
             agent.set_model(persisted_record.model.clone());
         }
-        if let Some(ui_json) = &persisted_record.ui_state_json {
-            if let Ok(state) = serde_json::from_str::<Value>(ui_json) {
-                if let Some(mode_str) = state.get("approval_mode").and_then(|v| v.as_str()) {
-                    if let Some(mode) = parse_approval_mode_id(mode_str) {
-                        agent.set_approval_mode(mode);
+        if self.is_v2() {
+            if let Some(ui_json) = &persisted_record.ui_state_json {
+                if let Ok(state) = serde_json::from_str::<Value>(ui_json) {
+                    if let Some(mode_str) = state.get("approval_mode").and_then(|v| v.as_str()) {
+                        if let Some(mode) = parse_approval_mode_id(mode_str) {
+                            agent.set_approval_mode(mode);
+                        }
                     }
                 }
             }
@@ -1939,6 +1948,14 @@ impl AcpDispatcher {
             .get(session_id)
             .cloned();
         if let Some(session) = session {
+            // Clear any steering queued before cancellation atomically with
+            // cancelling the active token so only prompts submitted AFTER
+            // `session/cancel` can start a fresh turn.
+            let mut queue = session
+                .steer_queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            queue.clear();
             session.turn.cancel_active();
         }
     }
@@ -2157,6 +2174,8 @@ impl AcpDispatcher {
                 };
                 let mut current_prompt = prompt;
                 let mut current_token = token;
+                let mut accumulated_steps: usize = 0;
+                let mut accumulated_usage = hyperinfer_core::Usage::default();
                 loop {
                     let mut agent = session.agent.lock().await;
                     let mut outcome = agent
@@ -2191,50 +2210,20 @@ impl AcpDispatcher {
                     }
                     drop(agent);
 
-                    // Atomically decide whether to continue with queued prompts
-                    // or release the turn BEFORE emitting `idle`, so `idle`
-                    // always marks a real turn boundary and prompts queued
-                    // after `session/cancel` are never dropped.
-                    enum NextStep {
-                        ContinueSameTurn(String),
-                        StartFreshAfterCancel(String, CancellationToken),
-                        Finish,
-                    }
-                    let next_step = {
-                        let mut queue = session
-                            .steer_queue
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        if !queue.is_empty() && !current_token.is_cancelled() {
-                            let stranded: Vec<String> = queue.drain(..).collect();
-                            NextStep::ContinueSameTurn(stranded.join("\n"))
-                        } else if !queue.is_empty() && current_token.is_cancelled() {
-                            let stranded: Vec<String> = queue.drain(..).collect();
-                            let fresh_token = session.turn.reset_token();
-                            if let Ok(mut map) = connection_turns.lock() {
-                                map.insert(session_id_for_task.clone(), fresh_token.clone());
-                            }
-                            NextStep::StartFreshAfterCancel(stranded.join("\n"), fresh_token)
-                        } else {
-                            if let Ok(mut map) = connection_turns.lock() {
-                                map.remove(&session_id_for_task);
-                            }
-                            guard.active = false;
-                            session.turn.end();
-                            NextStep::Finish
-                        }
-                    };
-
-                    if let NextStep::ContinueSameTurn(next_prompt) = next_step {
-                        current_prompt = next_prompt;
-                        continue;
+                    if let Ok(o) = &mut outcome {
+                        accumulated_steps += o.steps_taken;
+                        accumulated_usage.input_tokens += o.total_usage.input_tokens;
+                        accumulated_usage.output_tokens += o.total_usage.output_tokens;
+                        o.steps_taken = accumulated_steps;
+                        o.total_usage = accumulated_usage.clone();
                     }
 
-                    // Emit terminal notifications with reliable send() so a
-                    // burst of chunks never drops the idle transition.
-                    match &outcome {
-                        Ok(o) => {
-                            let usage_note = notification(
+                    // Pre-build terminal notifications so we can enqueue them
+                    // atomically before releasing `session.turn` (guaranteeing
+                    // `idle` always precedes any subsequent turn's `running`).
+                    let terminal_notes: Vec<String> = match &outcome {
+                        Ok(o) => vec![
+                            notification(
                                 "session/update",
                                 json!({
                                     "sessionId": session_id_for_task,
@@ -2246,9 +2235,9 @@ impl AcpDispatcher {
                                         }
                                     }
                                 }),
-                            );
-                            let _ = outbound.send(usage_note.to_string()).await;
-                            let state_note = notification(
+                            )
+                            .to_string(),
+                            notification(
                                 "session/update",
                                 json!({
                                     "sessionId": session_id_for_task,
@@ -2263,25 +2252,23 @@ impl AcpDispatcher {
                                         }
                                     }
                                 }),
-                            );
-                            let _ = outbound.send(state_note.to_string()).await;
-                        }
-                        Err(crate::agent::AgentError::Cancelled) => {
-                            let state_note = notification(
-                                "session/update",
-                                json!({
-                                    "sessionId": session_id_for_task,
-                                    "update": {
-                                        "sessionUpdate": "state_update",
-                                        "state": "idle",
-                                        "stopReason": "cancelled"
-                                    }
-                                }),
-                            );
-                            let _ = outbound.send(state_note.to_string()).await;
-                        }
+                            )
+                            .to_string(),
+                        ],
+                        Err(crate::agent::AgentError::Cancelled) => vec![notification(
+                            "session/update",
+                            json!({
+                                "sessionId": session_id_for_task,
+                                "update": {
+                                    "sessionUpdate": "state_update",
+                                    "state": "idle",
+                                    "stopReason": "cancelled"
+                                }
+                            }),
+                        )
+                        .to_string()],
                         Err(crate::agent::AgentError::MaxStepsExceeded { .. }) => {
-                            let state_note = notification(
+                            vec![notification(
                                 "session/update",
                                 json!({
                                     "sessionId": session_id_for_task,
@@ -2291,51 +2278,110 @@ impl AcpDispatcher {
                                         "stopReason": "max_turn_requests"
                                     }
                                 }),
-                            );
-                            let _ = outbound.send(state_note.to_string()).await;
+                            )
+                            .to_string()]
                         }
                         Err(crate::agent::AgentError::CostLimitExceeded {
                             current_cost_usd,
                             max_cost_usd,
-                        }) => {
-                            let state_note = notification(
-                                "session/update",
-                                json!({
-                                    "sessionId": session_id_for_task,
-                                    "update": {
-                                        "sessionUpdate": "state_update",
-                                        "state": "idle",
-                                        "stopReason": "error",
-                                        "error": {
-                                            "kind": "cost_limit",
-                                            "message": format!("session cost ${current_cost_usd:.4} reached the ${max_cost_usd:.4} limit"),
-                                            "currentCostUsd": current_cost_usd,
-                                            "maxCostUsd": max_cost_usd
-                                        }
+                        }) => vec![notification(
+                            "session/update",
+                            json!({
+                                "sessionId": session_id_for_task,
+                                "update": {
+                                    "sessionUpdate": "state_update",
+                                    "state": "idle",
+                                    "stopReason": "error",
+                                    "error": {
+                                        "kind": "cost_limit",
+                                        "message": format!("session cost ${current_cost_usd:.4} reached the ${max_cost_usd:.4} limit"),
+                                        "currentCostUsd": current_cost_usd,
+                                        "maxCostUsd": max_cost_usd
                                     }
-                                }),
-                            );
-                            let _ = outbound.send(state_note.to_string()).await;
-                        }
-                        Err(e) => {
-                            let state_note = notification(
-                                "session/update",
-                                json!({
-                                    "sessionId": session_id_for_task,
-                                    "update": {
-                                        "sessionUpdate": "state_update",
-                                        "state": "idle",
-                                        "stopReason": "error",
-                                        "error": {"kind": "model_error", "message": e.to_string()}
-                                    }
-                                }),
-                            );
-                            let _ = outbound.send(state_note.to_string()).await;
-                        }
+                                }
+                            }),
+                        )
+                        .to_string()],
+                        Err(e) => vec![notification(
+                            "session/update",
+                            json!({
+                                "sessionId": session_id_for_task,
+                                "update": {
+                                    "sessionUpdate": "state_update",
+                                    "state": "idle",
+                                    "stopReason": "error",
+                                    "error": {"kind": "model_error", "message": e.to_string()}
+                                }
+                            }),
+                        )
+                        .to_string()],
+                    };
+
+                    // Atomically decide whether to continue with queued prompts
+                    // or release the turn. If the outbound channel is closed
+                    // (connection teardown), never restart a new turn.
+                    enum NextStep {
+                        ContinueSameTurn(String),
+                        StartFreshAfterCancel(String, CancellationToken),
+                        Finish { unsent_notes: Vec<String> },
                     }
+                    let next_step = {
+                        let mut queue = session
+                            .steer_queue
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if outbound.is_closed() {
+                            queue.clear();
+                            if let Ok(mut map) = connection_turns.lock() {
+                                map.remove(&session_id_for_task);
+                            }
+                            guard.active = false;
+                            session.turn.end();
+                            NextStep::Finish {
+                                unsent_notes: Vec::new(),
+                            }
+                        } else if !queue.is_empty() && !current_token.is_cancelled() {
+                            let stranded: Vec<String> = queue.drain(..).collect();
+                            NextStep::ContinueSameTurn(stranded.join("\n"))
+                        } else if !queue.is_empty() && current_token.is_cancelled() {
+                            let stranded: Vec<String> = queue.drain(..).collect();
+                            let fresh_token = session.turn.reset_token();
+                            if let Ok(mut map) = connection_turns.lock() {
+                                map.insert(session_id_for_task.clone(), fresh_token.clone());
+                            }
+                            NextStep::StartFreshAfterCancel(stranded.join("\n"), fresh_token)
+                        } else {
+                            // Enqueue terminal `idle` into the FIFO channel
+                            // BEFORE releasing the turn so a pipelined prompt
+                            // can never enqueue `running` ahead of `idle`.
+                            let mut unsent_notes = Vec::new();
+                            for note in terminal_notes.iter() {
+                                if outbound.try_send(note.clone()).is_err() {
+                                    unsent_notes.push(note.clone());
+                                }
+                            }
+                            if unsent_notes.is_empty() {
+                                if let Ok(mut map) = connection_turns.lock() {
+                                    map.remove(&session_id_for_task);
+                                }
+                                guard.active = false;
+                                session.turn.end();
+                            }
+                            NextStep::Finish { unsent_notes }
+                        }
+                    };
 
                     match next_step {
+                        NextStep::ContinueSameTurn(next_prompt) => {
+                            current_prompt = next_prompt;
+                            continue;
+                        }
                         NextStep::StartFreshAfterCancel(next_prompt, fresh_token) => {
+                            for note in terminal_notes {
+                                let _ = outbound.send(note).await;
+                            }
+                            accumulated_steps = 0;
+                            accumulated_usage = hyperinfer_core::Usage::default();
                             current_prompt = next_prompt;
                             current_token = fresh_token;
                             let running_note = notification(
@@ -2350,7 +2396,25 @@ impl AcpDispatcher {
                             );
                             let _ = outbound.send(running_note.to_string()).await;
                         }
-                        NextStep::Finish | NextStep::ContinueSameTurn(_) => break,
+                        NextStep::Finish { unsent_notes } => {
+                            if !unsent_notes.is_empty() {
+                                // Channel was transiently full: flush reliably
+                                // while still holding the turn, then release.
+                                for note in unsent_notes {
+                                    let _ = outbound.send(note).await;
+                                }
+                                let _queue = session
+                                    .steer_queue
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                if let Ok(mut map) = connection_turns.lock() {
+                                    map.remove(&session_id_for_task);
+                                }
+                                guard.active = false;
+                                session.turn.end();
+                            }
+                            break;
+                        }
                     }
                 }
             });
