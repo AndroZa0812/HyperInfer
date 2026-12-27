@@ -62,7 +62,11 @@ impl SubagentPanelState {
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
-        self.inspector_scroll += lines;
+        self.inspector_scroll = self.inspector_scroll.saturating_add(lines);
+    }
+
+    pub fn scroll_down_clamped(&mut self, lines: usize, max_scroll: usize) {
+        self.inspector_scroll = self.inspector_scroll.saturating_add(lines).min(max_scroll);
     }
 }
 
@@ -239,6 +243,36 @@ pub fn render_subagent_sidebar_lines(
     lines
 }
 
+/// Render a height-limited sidebar window that keeps the selected entry in view
+/// and pins the footer hint at the bottom.
+pub fn render_subagent_sidebar_window(
+    entries: &[SubagentEntry],
+    selected: usize,
+    width: usize,
+    max_rows: usize,
+) -> Vec<String> {
+    let all = render_subagent_sidebar_lines(entries, selected, width);
+    if entries.is_empty() || all.len() <= max_rows || max_rows < 2 {
+        return all;
+    }
+    let footer = all.last().cloned().unwrap_or_default();
+    let rows = &all[..all.len() - 1];
+    let body_budget = max_rows.saturating_sub(1).max(1);
+    let sel = selected.min(rows.len().saturating_sub(1));
+    let start = if sel >= body_budget {
+        (sel + 1)
+            .saturating_sub(body_budget)
+            .min(rows.len().saturating_sub(body_budget))
+    } else {
+        0
+    };
+    let end = (start + body_budget).min(rows.len());
+    let mut out = Vec::with_capacity(body_budget + 1);
+    out.extend_from_slice(&rows[start..end]);
+    out.push(footer);
+    out
+}
+
 fn transcript_item_lines(item: &SubagentTranscriptItem, width: usize) -> Vec<String> {
     match item {
         SubagentTranscriptItem::Prompt { text } => {
@@ -365,6 +399,19 @@ pub fn render_subagent_inspector_lines(entry: &SubagentEntry, width: usize) -> V
     lines.push("  Esc back · ↑↓ scroll".to_string());
 
     lines
+}
+
+/// Compute the maximum valid `inspector_scroll` offset for the given entry and viewport size.
+pub fn inspector_max_scroll(entry: &SubagentEntry, width: usize, max_rows: usize) -> usize {
+    let all = render_subagent_inspector_lines(entry, width);
+    if all.len() <= max_rows || max_rows < 5 {
+        return 0;
+    }
+    let header_len = 8.min(all.len());
+    let footer_len = 2.min(all.len().saturating_sub(header_len));
+    let body_len = all.len().saturating_sub(header_len + footer_len);
+    let body_budget = max_rows.saturating_sub(header_len + footer_len).max(1);
+    body_len.saturating_sub(body_budget)
 }
 
 /// Render a height-limited, scrolled window of the inspector view so Up/Down/PgUp/PgDn

@@ -2357,7 +2357,26 @@ impl TuiViewport {
                     } else {
                         1
                     };
-                    self.subagent_panel.scroll_down(lines);
+                    let max_scroll = self
+                        .subagent_panel
+                        .inspected_id
+                        .as_deref()
+                        .and_then(|id| {
+                            self.subagent_registry
+                                .read()
+                                .ok()
+                                .and_then(|reg| reg.get(id))
+                        })
+                        .map(|entry| {
+                            let max_rows = (self.size.rows as usize).saturating_sub(4).max(10);
+                            crate::tui_subagents::inspector_max_scroll(
+                                &entry,
+                                self.size.cols as usize,
+                                max_rows,
+                            )
+                        })
+                        .unwrap_or(0);
+                    self.subagent_panel.scroll_down_clamped(lines, max_scroll);
                     return EditorAction::Redraw;
                 }
                 _ => {}
@@ -2618,11 +2637,13 @@ impl TuiViewport {
         // Subagent sidebar (when visible but not inspecting).
         else if self.subagent_panel.visible {
             if let Ok(reg) = self.subagent_registry.read() {
-                let entries = reg.list();
-                let sidebar_lines = crate::tui_subagents::render_subagent_sidebar_lines(
-                    &entries,
+                let entries = reg.entries();
+                let max_rows = (self.size.rows as usize / 2).max(4);
+                let sidebar_lines = crate::tui_subagents::render_subagent_sidebar_window(
+                    entries,
                     self.subagent_panel.selected_index,
                     self.size.cols as usize,
+                    max_rows,
                 );
                 out.push('\n');
                 for line in &sidebar_lines {

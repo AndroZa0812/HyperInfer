@@ -375,6 +375,10 @@ fn subagent_setup_failed(
     model: &str,
     message: String,
 ) -> ToolOutput {
+    if let Ok(mut reg) = runtime.subagent_registry.write() {
+        reg.record_error(id, message.clone());
+        reg.complete(id, 0, true);
+    }
     runtime.event_sink.on_event(&AgentEvent::SubagentCompleted {
         id: id.to_string(),
         role: role.to_string(),

@@ -18,7 +18,9 @@
 	let selectedEntry: SubagentEntry | null = $state(null);
 	let loading = $state(false);
 	let error: string | null = $state(null);
-	let pollInterval: ReturnType<typeof setInterval> | null = $state(null);
+	let pollInterval: ReturnType<typeof setInterval> | null = null;
+	let summaryRequestSeq = 0;
+	let summaryInFlight = false;
 	let detailRequestSeq = 0;
 
 	function statusBadgeVariant(status: string): 'success' | 'error' | 'info' | 'neutral' {
@@ -42,25 +44,36 @@
 	}
 
 	async function loadSummaries() {
+		const reqSeq = ++summaryRequestSeq;
+		const reqSessionId = sessionId;
+		summaryInFlight = true;
 		try {
-			summaries = await webApi.listSessionSubagents(sessionId);
+			const result = await webApi.listSessionSubagents(reqSessionId);
+			if (reqSeq !== summaryRequestSeq || reqSessionId !== sessionId || !open) return;
+			summaries = result;
 			error = null;
 		} catch (e) {
+			if (reqSeq !== summaryRequestSeq || reqSessionId !== sessionId || !open) return;
 			error = e instanceof Error ? e.message : String(e);
+		} finally {
+			if (reqSeq === summaryRequestSeq) {
+				summaryInFlight = false;
+			}
 		}
 	}
 
 	async function loadDetail(id: string) {
 		const reqSeq = ++detailRequestSeq;
+		const reqSessionId = sessionId;
 		selectedId = id;
 		loading = true;
 		try {
-			const entry = await webApi.getSessionSubagent(sessionId, id);
-			if (reqSeq !== detailRequestSeq) return;
+			const entry = await webApi.getSessionSubagent(reqSessionId, id);
+			if (reqSeq !== detailRequestSeq || reqSessionId !== sessionId || !open) return;
 			selectedEntry = entry;
 			error = null;
 		} catch (e) {
-			if (reqSeq !== detailRequestSeq) return;
+			if (reqSeq !== detailRequestSeq || reqSessionId !== sessionId || !open) return;
 			error = e instanceof Error ? e.message : String(e);
 		} finally {
 			if (reqSeq === detailRequestSeq) {
@@ -73,8 +86,10 @@
 		stopPolling();
 		pollInterval = setInterval(async () => {
 			if (!open) return;
-			await loadSummaries();
-			if (selectedId && selectedEntry) {
+			if (!summaryInFlight) {
+				await loadSummaries();
+			}
+			if (selectedId && selectedEntry && !loading) {
 				const isRunning = selectedEntry.status.type === 'running';
 				if (isRunning) {
 					await loadDetail(selectedId);
@@ -93,18 +108,24 @@
 	$effect(() => {
 		const _sid = sessionId;
 		if (open) {
+			summaryRequestSeq++;
 			detailRequestSeq++;
+			summaries = [];
 			selectedId = null;
 			selectedEntry = null;
+			error = null;
 			loadSummaries();
 			startPolling();
 		} else {
+			summaryRequestSeq++;
 			detailRequestSeq++;
 			stopPolling();
+			summaries = [];
 			selectedId = null;
 			selectedEntry = null;
 		}
 		return () => {
+			summaryRequestSeq++;
 			detailRequestSeq++;
 			stopPolling();
 		};
