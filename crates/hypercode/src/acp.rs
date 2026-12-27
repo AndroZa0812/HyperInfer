@@ -885,6 +885,28 @@ impl crate::agent::ApprovalHandler for AcpApprovalHandler {
 /// Builds a fresh `Agent` rooted at a workspace path.
 pub type AgentFactory = Arc<dyn Fn(PathBuf) -> Agent + Send + Sync>;
 
+/// One selectable model advertised by ACP v2 `configOptions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpModelOption {
+    /// Wire value passed to `session/set_config_option` and `Agent::set_model`.
+    pub value: String,
+    /// Human-readable display label (e.g. `"glm-5.3 (opencode-go)"`).
+    pub name: String,
+    /// Optional provider/endpoint description (e.g. `"opencode-go"`).
+    pub description: Option<String>,
+}
+
+impl AcpModelOption {
+    pub fn plain(model: impl Into<String>) -> Self {
+        let model = model.into();
+        Self {
+            name: model.clone(),
+            value: model,
+            description: None,
+        }
+    }
+}
+
 /// Routes ACP JSON-RPC messages to session handlers.
 pub struct AcpDispatcher {
     factory: AgentFactory,
@@ -906,7 +928,7 @@ pub struct AcpDispatcher {
     /// Whether the client advertised HyperCode's extension updates.
     client_extensions: Arc<std::sync::atomic::AtomicBool>,
     /// Models advertised to the client (ACP v2).
-    available_models: Vec<String>,
+    available_models: Vec<AcpModelOption>,
     /// Require `initialize` before other methods.
     require_initialize: bool,
     /// Whether `initialize` has succeeded.
@@ -941,6 +963,11 @@ impl AcpDispatcher {
     }
 
     pub fn with_available_models(mut self, models: Vec<String>) -> Self {
+        self.available_models = models.into_iter().map(AcpModelOption::plain).collect();
+        self
+    }
+
+    pub fn with_model_options(mut self, models: Vec<AcpModelOption>) -> Self {
         self.available_models = models;
         self
     }
@@ -968,16 +995,25 @@ impl AcpDispatcher {
         current_model: &str,
         current_mode: crate::agent::ApprovalMode,
     ) -> Value {
-        let mut models: Vec<String> = Vec::new();
-        for m in self
-            .available_models
-            .iter()
-            .chain(std::iter::once(&current_model.to_string()))
-        {
-            if !m.is_empty() && !models.contains(m) {
+        let mut models: Vec<AcpModelOption> = Vec::new();
+        for m in &self.available_models {
+            if !m.value.is_empty() && !models.iter().any(|x| x.value == m.value) {
                 models.push(m.clone());
             }
         }
+        if !current_model.is_empty() && !models.iter().any(|x| x.value == current_model) {
+            models.push(AcpModelOption::plain(current_model));
+        }
+        let model_options: Vec<Value> = models
+            .iter()
+            .map(|m| {
+                let mut obj = json!({ "value": m.value, "name": m.name });
+                if let Some(desc) = &m.description {
+                    obj["description"] = json!(desc);
+                }
+                obj
+            })
+            .collect();
         json!([
             {
                 "id": "model",
@@ -985,7 +1021,7 @@ impl AcpDispatcher {
                 "category": "model",
                 "type": "select",
                 "currentValue": current_model,
-                "options": models.iter().map(|m| json!({ "value": m, "name": m })).collect::<Vec<Value>>()
+                "options": model_options
             },
             {
                 "id": "mode",
@@ -1287,7 +1323,12 @@ impl AcpDispatcher {
             }
         });
         if !self.available_models.is_empty() {
-            result["availableModels"] = json!(self.available_models);
+            let ids: Vec<&str> = self
+                .available_models
+                .iter()
+                .map(|m| m.value.as_str())
+                .collect();
+            result["availableModels"] = json!(ids);
         }
         response(id, result)
     }
