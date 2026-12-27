@@ -2569,16 +2569,35 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
     // failing server prints a warning and never blocks startup.
     if recipe_plan.is_none() {
         let mcp = agent.mcp_manager().clone();
-        // Connect auto_load servers concurrently: a slow stdio server must not
-        // delay TUI startup behind its full timeout.
-        let results = mcp.connect_auto_load().await;
-        for (name, result) in &results {
-            if let Err(e) = result {
-                eprintln!("Warning: MCP server '{}' auto_load failed: {}", name, e);
+        let is_interactive =
+            opts.prompt.is_none() && !opts.a2a_stdio && opts.a2a_port.is_none() && !opts.acp;
+
+        if is_interactive {
+            // Interactive TUI/REPL: spawn each auto_load server in its own
+            // background task so the TUI renders immediately. Tools sync
+            // automatically before the first turn via the dirty flag.
+            let names = mcp.auto_load_server_names().await;
+            for name in names {
+                let mcp = mcp.clone();
+                tokio::spawn(async move {
+                    match mcp.connect_server(&name).await {
+                        Ok(_) => tracing::info!("MCP server '{}' connected", name),
+                        Err(e) => tracing::warn!("MCP server '{}' auto_load failed: {}", name, e),
+                    }
+                });
             }
-        }
-        if !results.is_empty() {
-            agent.sync_mcp_tools().await;
+        } else {
+            // Headless single-shot (-p) mode: await all connections so tools
+            // are ready before the prompt runs.
+            let results = mcp.connect_auto_load().await;
+            for (name, result) in &results {
+                if let Err(e) = result {
+                    eprintln!("Warning: MCP server '{}' auto_load failed: {}", name, e);
+                }
+            }
+            if !results.is_empty() {
+                agent.sync_mcp_tools().await;
+            }
         }
     }
 

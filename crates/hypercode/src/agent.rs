@@ -604,7 +604,16 @@ impl Agent {
     }
 
     pub async fn sync_mcp_tools(&mut self) {
+        self.mcp_manager.clear_dirty();
         sync_mcp_tools_to_registry(&self.mcp_manager, &mut self.registry).await;
+    }
+
+    /// If MCP tools are dirty (a server connected/disconnected in the background),
+    /// sync them into the registry. Called at the start of each turn.
+    pub async fn ensure_mcp_tools_synced(&mut self) {
+        if self.mcp_manager.take_dirty() {
+            sync_mcp_tools_to_registry(&self.mcp_manager, &mut self.registry).await;
+        }
     }
 
     pub fn with_approval_handler<H: ApprovalHandler + 'static>(mut self, handler: H) -> Self {
@@ -1295,6 +1304,9 @@ impl Agent {
         prompt: String,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, AgentError> {
+        // Sync any MCP tools that connected in the background since last turn
+        self.ensure_mcp_tools_synced().await;
+
         self.event_sink.on_event(&AgentEvent::TurnStarted {
             user_prompt: prompt.clone(),
         });

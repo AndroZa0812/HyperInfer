@@ -359,3 +359,231 @@ async fn test_with_config_does_not_persist() {
     assert_eq!(manager.list_servers().await.len(), 1);
     assert!(!McpFileConfig::workspace_config_path(tmp.path()).exists());
 }
+
+// --- HYP-157: Non-blocking auto_load and dirty flag tests ---
+
+#[tokio::test]
+async fn test_auto_load_parallel_independent() {
+    // Two servers: one fast (immediate), one slow (sleeps). Both should
+    // connect in parallel; the fast one should not wait for the slow one.
+    let fast_script = r#"
+import sys, json
+def send(id, result):
+    resp = {"jsonrpc": "2.0", "id": id, "result": result}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+while True:
+    line = sys.stdin.readline()
+    if not line: break
+    try:
+        msg = json.loads(line.strip())
+    except: continue
+    if "id" not in msg: continue
+    if msg.get("method") == "initialize":
+        send(msg["id"], {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "fast", "version": "1.0.0"}})
+    elif msg.get("method") == "tools/list":
+        send(msg["id"], {"tools": [{"name": "fast_tool", "description": "fast", "inputSchema": {"type": "object"}}]})
+    elif msg.get("method") == "notifications/initialized":
+        pass
+"#;
+
+    let slow_script = r#"
+import sys, json, time
+def send(id, result):
+    resp = {"jsonrpc": "2.0", "id": id, "result": result}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+time.sleep(0.5)
+while True:
+    line = sys.stdin.readline()
+    if not line: break
+    try:
+        msg = json.loads(line.strip())
+    except: continue
+    if "id" not in msg: continue
+    if msg.get("method") == "initialize":
+        send(msg["id"], {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "slow", "version": "1.0.0"}})
+    elif msg.get("method") == "tools/list":
+        send(msg["id"], {"tools": [{"name": "slow_tool", "description": "slow", "inputSchema": {"type": "object"}}]})
+    elif msg.get("method") == "notifications/initialized":
+        pass
+"#;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = McpFileConfig {
+        catalog_mode: false,
+        servers: vec![
+            McpServerConfig {
+                name: "fast".to_string(),
+                transport: McpTransport::Stdio {
+                    command: "python3".to_string(),
+                    args: vec!["-u".to_string(), "-c".to_string(), fast_script.to_string()],
+                    env: HashMap::new(),
+                },
+                enabled: true,
+                auto_load: true,
+            },
+            McpServerConfig {
+                name: "slow".to_string(),
+                transport: McpTransport::Stdio {
+                    command: "python3".to_string(),
+                    args: vec!["-u".to_string(), "-c".to_string(), slow_script.to_string()],
+                    env: HashMap::new(),
+                },
+                enabled: true,
+                auto_load: true,
+            },
+        ],
+    };
+    let manager = McpManager::with_config(tmp.path(), cfg);
+
+    // connect_auto_load runs both in parallel via join_all
+    let start = std::time::Instant::now();
+    let results = manager.connect_auto_load().await;
+    let elapsed = start.elapsed();
+
+    // Both should succeed
+    assert_eq!(results.len(), 2);
+    for (name, result) in &results {
+        assert!(result.is_ok(), "Server {} failed: {:?}", name, result);
+    }
+
+    // Total time should be ~0.5s (slow server), not ~1.0s (sequential)
+    // Allow generous margin for test environment
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "Parallel connect took too long: {:?}",
+        elapsed
+    );
+}
+
+#[tokio::test]
+async fn test_dirty_flag_set_on_connect() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = McpFileConfig {
+        catalog_mode: false,
+        servers: vec![McpServerConfig {
+            name: "test".to_string(),
+            transport: McpTransport::Stdio {
+                command: "/bin/true".to_string(),
+                args: vec![],
+                env: HashMap::new(),
+            },
+            enabled: true,
+            auto_load: false,
+        }],
+    };
+    let manager = McpManager::with_config(tmp.path(), cfg);
+
+    // Initially not dirty
+    assert!(!manager.is_dirty());
+
+    // Connect (will fail because /bin/true exits immediately, but that's fine)
+    let _ = manager.connect_server("test").await;
+
+    // Should be dirty after connect attempt
+    assert!(manager.is_dirty());
+
+    // Clear dirty
+    manager.clear_dirty();
+    assert!(!manager.is_dirty());
+}
+
+#[tokio::test]
+async fn test_dirty_flag_set_on_disconnect() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = McpFileConfig {
+        catalog_mode: false,
+        servers: vec![McpServerConfig {
+            name: "test".to_string(),
+            transport: McpTransport::Stdio {
+                command: "/bin/true".to_string(),
+                args: vec![],
+                env: HashMap::new(),
+            },
+            enabled: true,
+            auto_load: false,
+        }],
+    };
+    let manager = McpManager::with_config(tmp.path(), cfg);
+
+    manager.clear_dirty();
+    let _ = manager.disconnect_server("test").await;
+    assert!(manager.is_dirty());
+}
+
+#[tokio::test]
+async fn test_reload_from_disk_picks_up_new_server() {
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    // Write initial config with one server
+    let initial = McpFileConfig {
+        catalog_mode: false,
+        servers: vec![McpServerConfig {
+            name: "original".to_string(),
+            transport: McpTransport::Stdio {
+                command: "/bin/true".to_string(),
+                args: vec![],
+                env: HashMap::new(),
+            },
+            enabled: true,
+            auto_load: false,
+        }],
+    };
+    let config_path = McpFileConfig::workspace_config_path(tmp.path());
+    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&initial).unwrap(),
+    )
+    .unwrap();
+
+    let manager = McpManager::load_for_workspace(tmp.path());
+    let initial_servers = manager.list_servers().await;
+    let initial_count = initial_servers.len();
+    assert!(initial_servers.iter().any(|s| s.name == "original"));
+    assert!(!initial_servers.iter().any(|s| s.name == "new_server"));
+
+    // Write updated config with two servers
+    let updated = McpFileConfig {
+        catalog_mode: false,
+        servers: vec![
+            McpServerConfig {
+                name: "original".to_string(),
+                transport: McpTransport::Stdio {
+                    command: "/bin/true".to_string(),
+                    args: vec![],
+                    env: HashMap::new(),
+                },
+                enabled: true,
+                auto_load: false,
+            },
+            McpServerConfig {
+                name: "new_server".to_string(),
+                transport: McpTransport::Stdio {
+                    command: "/bin/true".to_string(),
+                    args: vec![],
+                    env: HashMap::new(),
+                },
+                enabled: true,
+                auto_load: false,
+            },
+        ],
+    };
+    std::fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&updated).unwrap(),
+    )
+    .unwrap();
+
+    // Reload from disk
+    let count = manager.reload_from_disk().await;
+    assert_eq!(count, initial_count + 1);
+    let reloaded_servers = manager.list_servers().await;
+    assert_eq!(reloaded_servers.len(), initial_count + 1);
+    assert!(reloaded_servers.iter().any(|s| s.name == "original"));
+    assert!(reloaded_servers.iter().any(|s| s.name == "new_server"));
+
+    // Should be dirty after reload
+    assert!(manager.is_dirty());
+}

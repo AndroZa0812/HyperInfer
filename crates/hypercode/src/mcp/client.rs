@@ -6,6 +6,7 @@ use crate::mcp::config_ops::{add_server, remove_server, set_catalog_mode, set_en
 use crate::mcp::tools::McpToolInfo;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -18,6 +19,9 @@ pub struct McpManager {
     loaded_skills: Arc<RwLock<HashSet<String>>>,
     http: reqwest::Client,
     timeout: Duration,
+    /// Set to true whenever a server connects, disconnects, or is reloaded.
+    /// The agent checks this before each turn and syncs tools if dirty.
+    mcp_tools_dirty: Arc<AtomicBool>,
 }
 
 impl McpManager {
@@ -34,6 +38,7 @@ impl McpManager {
             loaded_skills: Arc::new(RwLock::new(HashSet::new())),
             http: reqwest::Client::new(),
             timeout: Duration::from_secs(30),
+            mcp_tools_dirty: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -53,6 +58,7 @@ impl McpManager {
             loaded_skills: Arc::new(RwLock::new(HashSet::new())),
             http: reqwest::Client::new(),
             timeout: Duration::from_secs(30),
+            mcp_tools_dirty: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -60,6 +66,27 @@ impl McpManager {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// Mark the tool registry as needing a sync (called after connect/disconnect/reload).
+    fn mark_dirty(&self) {
+        self.mcp_tools_dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// Check if the tool registry needs syncing.
+    pub fn is_dirty(&self) -> bool {
+        self.mcp_tools_dirty.load(Ordering::SeqCst)
+    }
+
+    /// Clear the dirty flag after syncing.
+    pub fn clear_dirty(&self) {
+        self.mcp_tools_dirty.store(false, Ordering::SeqCst);
+    }
+
+    /// Atomically take and clear the dirty flag so concurrent updates during sync
+    /// are not lost.
+    pub fn take_dirty(&self) -> bool {
+        self.mcp_tools_dirty.swap(false, Ordering::SeqCst)
     }
 
     /// Check if catalog mode is enabled.
@@ -155,7 +182,9 @@ impl McpManager {
             .find(|s| s.name == name)
             .ok_or(format!("Server '{}' not found", name))?
             .clone();
-        connect_server(name, &server, &self.runtime, &self.http, self.timeout).await
+        let result = connect_server(name, &server, &self.runtime, &self.http, self.timeout).await;
+        self.mark_dirty();
+        result
     }
 
     /// Alias for connect_server.
@@ -190,7 +219,9 @@ impl McpManager {
 
     /// Disconnect from an MCP server.
     pub async fn disconnect_server(&self, name: &str) -> Result<(), String> {
-        disconnect_server(name, &self.runtime).await
+        let result = disconnect_server(name, &self.runtime).await;
+        self.mark_dirty();
+        result
     }
 
     /// Alias for disconnect_server.
@@ -215,6 +246,25 @@ impl McpManager {
             }
         }
         results
+    }
+
+    /// Reload the MCP configuration from disk.
+    /// Returns the number of servers in the reloaded config.
+    pub async fn reload_from_disk(&self) -> usize {
+        let new_config = McpFileConfig::load_for_workspace(&self.workspace_root);
+        let new_names: HashSet<String> =
+            new_config.servers.iter().map(|s| s.name.clone()).collect();
+        let count = new_config.servers.len();
+        {
+            let mut config = self.config.write().await;
+            *config = new_config;
+        }
+        self.runtime
+            .write()
+            .await
+            .retain(|name, _| new_names.contains(name));
+        self.mark_dirty();
+        count
     }
 
     /// Call a tool by its namespaced name.
