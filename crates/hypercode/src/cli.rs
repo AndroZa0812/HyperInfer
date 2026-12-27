@@ -2594,8 +2594,11 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
                     .as_deref()
                     .map(|d| d.eq_ignore_ascii_case(&m.provider))
                     .unwrap_or(false);
+                let already_qualified =
+                    m.id.split_once('/')
+                        .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case(&m.provider));
                 let needs_prefix = !m.provider.is_empty()
-                    && !m.id.contains('/')
+                    && !already_qualified
                     && ((is_named_endpoint && !is_default_endpoint)
                         || m.provider.eq_ignore_ascii_case("antigravity"));
                 let value = if needs_prefix {
