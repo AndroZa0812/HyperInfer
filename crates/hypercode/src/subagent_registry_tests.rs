@@ -164,3 +164,57 @@ fn evict_completed_removes_oldest() {
     // child-54 (running) should still be there
     assert!(reg.get("child-54").is_some());
 }
+
+#[test]
+fn cancel_subagent_triggers_token_and_marks_cancelled() {
+    let mut reg = SubagentRegistry::new();
+    reg.register(
+        "child-1".into(),
+        "T".into(),
+        make_profile(),
+        "m".into(),
+        "i".into(),
+    );
+    let token = tokio_util::sync::CancellationToken::new();
+    reg.register_cancel_token("child-1", token.clone());
+
+    let cancelled = reg.cancel_subagent("child-1");
+    assert!(cancelled);
+    assert!(token.is_cancelled());
+
+    let entry = reg.get("child-1").unwrap();
+    assert!(matches!(entry.status, SubagentStatus::Cancelled));
+}
+
+#[test]
+fn cancel_subagent_not_found_returns_false() {
+    let mut reg = SubagentRegistry::new();
+    let cancelled = reg.cancel_subagent("nonexistent");
+    assert!(!cancelled);
+}
+
+#[test]
+fn cancel_all_running_cancels_all() {
+    let mut reg = SubagentRegistry::new();
+    for i in 0..3 {
+        let id = format!("child-{}", i);
+        reg.register(
+            id.clone(),
+            "T".into(),
+            make_profile(),
+            "m".into(),
+            "i".into(),
+        );
+        let token = tokio_util::sync::CancellationToken::new();
+        reg.register_cancel_token(&id, token);
+    }
+
+    let count = reg.cancel_all_running();
+    assert_eq!(count, 3);
+
+    for i in 0..3 {
+        let id = format!("child-{}", i);
+        let entry = reg.get(&id).unwrap();
+        assert!(matches!(entry.status, SubagentStatus::Cancelled));
+    }
+}

@@ -313,6 +313,7 @@ impl ToolRegistry {
     pub fn with_default_agent_tools() -> Self {
         let mut registry = Self::with_default_coding_tools();
         registry.register(crate::tools::subagent::InvokeSubagentTool);
+        registry.register(crate::tools::subagent::ManageSubagentsTool);
         registry
     }
 

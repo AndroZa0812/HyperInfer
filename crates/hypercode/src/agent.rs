@@ -495,6 +495,22 @@ pub struct Agent {
     /// Optional persistent memory store.
     memory_store: Option<Arc<dyn crate::memory::MemoryStore>>,
     subagent_registry: Arc<std::sync::RwLock<SubagentRegistry>>,
+    /// Session-wide subagent concurrency semaphore shared across turns so
+    /// background children count against `max_concurrent` on subsequent turns.
+    subagent_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Shared remaining session cost budget (USD) when `max_cost_usd` is configured.
+    subagent_budget_slot: Option<Arc<std::sync::Mutex<f64>>>,
+    /// Async subagent completion channel (sender side).
+    subagent_completion_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<crate::subagent_registry::SubagentCompletion>>,
+    /// Async subagent completion channel (receiver side, shared via Arc).
+    subagent_completion_rx: Option<
+        Arc<
+            tokio::sync::Mutex<
+                tokio::sync::mpsc::UnboundedReceiver<crate::subagent_registry::SubagentCompletion>,
+            >,
+        >,
+    >,
 }
 
 impl Agent {
@@ -522,6 +538,10 @@ impl Agent {
         };
         let checkpoints =
             CheckpointManager::new(&tool_ctx.workspace_root, uuid::Uuid::new_v4().to_string());
+        let max_concurrent = config.subagents.clone().clamped().max_concurrent;
+        let subagent_budget_slot = config
+            .max_cost_usd
+            .map(|cap| Arc::new(std::sync::Mutex::new(cap)));
         Self {
             config,
             backend,
@@ -545,6 +565,10 @@ impl Agent {
             approval_mode_slot: None,
             memory_store: None,
             subagent_registry: Arc::new(std::sync::RwLock::new(SubagentRegistry::new())),
+            subagent_semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
+            subagent_budget_slot,
+            subagent_completion_tx: None,
+            subagent_completion_rx: None,
         }
     }
 
@@ -582,6 +606,10 @@ impl Agent {
             history.push(ChatMessage::system(config.system_prompt.clone()));
         }
         let checkpoints = CheckpointManager::disabled(&tool_ctx.workspace_root);
+        let max_concurrent = config.subagents.clone().clamped().max_concurrent;
+        let subagent_budget_slot = config
+            .max_cost_usd
+            .map(|cap| Arc::new(std::sync::Mutex::new(cap)));
         Self {
             config,
             backend,
@@ -605,6 +633,10 @@ impl Agent {
             approval_mode_slot: None,
             memory_store: None,
             subagent_registry: Arc::new(std::sync::RwLock::new(SubagentRegistry::new())),
+            subagent_semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
+            subagent_budget_slot,
+            subagent_completion_tx: None,
+            subagent_completion_rx: None,
         }
     }
 
@@ -652,6 +684,37 @@ impl Agent {
 
     pub fn subagent_registry(&self) -> &Arc<std::sync::RwLock<SubagentRegistry>> {
         &self.subagent_registry
+    }
+
+    /// Enable async subagent completions. Creates an unbounded channel and
+    /// returns a clone of the receiver wrapped in Arc<Mutex<>> so interactive
+    /// loops (TUI/Web) can await completions when idle.
+    pub fn enable_async_subagents(
+        &mut self,
+    ) -> Arc<
+        tokio::sync::Mutex<
+            tokio::sync::mpsc::UnboundedReceiver<crate::subagent_registry::SubagentCompletion>,
+        >,
+    > {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.subagent_completion_tx = Some(tx);
+        let rx_arc = Arc::new(tokio::sync::Mutex::new(rx));
+        self.subagent_completion_rx = Some(rx_arc.clone());
+        rx_arc
+    }
+
+    /// Non-blocking drain of any subagent completions that arrived since the
+    /// last call. Returns a Vec of completions (empty if none).
+    pub fn drain_subagent_completions(&self) -> Vec<crate::subagent_registry::SubagentCompletion> {
+        let mut completions = Vec::new();
+        if let Some(rx_arc) = &self.subagent_completion_rx {
+            if let Ok(mut rx) = rx_arc.try_lock() {
+                while let Ok(c) = rx.try_recv() {
+                    completions.push(c);
+                }
+            }
+        }
+        completions
     }
 
     pub fn with_steer_queue(
@@ -1470,7 +1533,13 @@ impl Agent {
         if self.subagent_depth == 0 {
             let subagents = self.config.subagents.clone().clamped();
             let remaining_budget = self.config.max_cost_usd.map(|cap| {
-                (cap - self.token_accounting.total_cost_usd(&self.config.model)).max(0.0)
+                let rem = (cap - self.token_accounting.total_cost_usd(&self.config.model)).max(0.0);
+                if let Some(slot) = &self.subagent_budget_slot {
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = rem;
+                    }
+                }
+                rem
             });
             let router: std::sync::Arc<dyn crate::tools::subagent::SubagentModelRouter> =
                 std::sync::Arc::new(crate::tools::subagent::ConfigModelRouter {
@@ -1487,16 +1556,17 @@ impl Agent {
                     temperature: self.config.temperature,
                     max_tokens: self.config.max_tokens,
                     parent_approval_mode: self.approval_mode(),
+                    approval_mode_slot: self.approval_mode_slot.clone(),
                     approval_handler: self.approval_handler.clone(),
                     event_sink: self.event_sink.clone(),
                     max_cost_usd_remaining: remaining_budget,
-                    semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
-                        subagents.max_concurrent,
-                    )),
+                    budget_remaining_slot: self.subagent_budget_slot.clone(),
+                    semaphore: self.subagent_semaphore.clone(),
                     usage: self.subagent_usage.clone(),
                     depth: self.subagent_depth,
                     max_depth: 1,
                     subagent_registry: self.subagent_registry.clone(),
+                    completion_tx: self.subagent_completion_tx.clone(),
                 },
             ));
         }
@@ -1520,6 +1590,13 @@ impl Agent {
                 self.history.push(ChatMessage::user(text));
                 self.event_sink
                     .on_event(&AgentEvent::SteerApplied { text: event_text });
+            }
+
+            // Drain any subagent completions that arrived mid-turn and inject
+            // them as user messages so the model sees finished subagent results.
+            for completion in self.drain_subagent_completions() {
+                let msg = crate::subagent_registry::format_completion_message(&completion);
+                self.history.push(ChatMessage::user(msg));
             }
 
             // Local cost guard: check before every LLM call
@@ -2850,10 +2927,11 @@ mod tests {
     fn test_agent_registry_contains_subagent_tool() {
         let registry = ToolRegistry::with_default_agent_tools();
         assert!(registry.get("invoke_subagent").is_some());
+        assert!(registry.get("manage_subagents").is_some());
         assert_eq!(
             registry.definitions().len(),
-            7,
-            "6 base tools + invoke_subagent"
+            8,
+            "6 base tools + invoke_subagent + manage_subagents"
         );
     }
 
