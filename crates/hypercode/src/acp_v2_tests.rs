@@ -407,9 +407,23 @@ async fn test_v2_non_blocking_session_prompt_and_steering() {
         let msg = h.reply().await;
         if let Some(update) = msg.get("params").and_then(|p| p.get("update")) {
             match update["sessionUpdate"].as_str() {
-                Some("usage_update") => saw_usage = true,
+                Some("usage_update") => {
+                    assert!(
+                        update["used"].as_u64().unwrap_or(0) > 0,
+                        "usage_update.used: {msg}"
+                    );
+                    assert!(
+                        update["size"].as_u64().unwrap_or(0) > 0,
+                        "usage_update.size: {msg}"
+                    );
+                    saw_usage = true;
+                }
                 Some("state_update") if update["state"] == "idle" => {
                     assert_eq!(update["stopReason"], "end_turn", "terminal state: {msg}");
+                    assert!(
+                        update["usage"]["totalTokens"].as_u64().unwrap_or(0) > 0,
+                        "state_update.usage.totalTokens required by ACP v2: {msg}"
+                    );
                     saw_idle = true;
                 }
                 _ => {}
@@ -760,4 +774,54 @@ async fn test_v2_session_list_and_resume_with_replay_complete() {
         resumed2.get("result").is_some(),
         "replayFrom resume: {resumed2}"
     );
+}
+
+#[tokio::test]
+async fn test_v2_session_close_cancels_and_removes_session() {
+    let mut h = start(150, false, vec![]).await;
+    let init = h.initialize(json!(2)).await;
+    assert_eq!(init["result"]["protocolVersion"], 2);
+    assert!(init["result"]["agentCapabilities"]["sessionCapabilities"]
+        .get("close")
+        .is_some());
+
+    h.send(request(
+        json!(2),
+        "session/new",
+        json!({"cwd": h.root().to_string_lossy()}),
+    ))
+    .await;
+    let (_notes, created) = h.collect().await;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+
+    h.send(request(
+        json!(3),
+        "session/prompt",
+        json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "work"}]}),
+    ))
+    .await;
+    let (_notes, prompted) = h.collect().await;
+    assert!(prompted["result"]["messageId"].is_string());
+
+    h.send(request(
+        json!(4),
+        "session/close",
+        json!({"sessionId": session_id}),
+    ))
+    .await;
+    let closed = h.next_response().await;
+    assert_eq!(closed["result"], json!({}), "session/close: {closed}");
+
+    // Subsequent prompt on the closed session returns SESSION_NOT_FOUND (-32002).
+    h.send(request(
+        json!(5),
+        "session/prompt",
+        json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "after close"}]}),
+    ))
+    .await;
+    let after = h.next_response().await;
+    assert_eq!(after["error"]["code"], errors::SESSION_NOT_FOUND);
 }
