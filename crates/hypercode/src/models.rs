@@ -26,81 +26,94 @@ pub async fn discover_models(
     discover_models_from_config(&effective).await
 }
 
-/// Discover models from a specific effective config.
+/// Discover models from a specific effective config (5s per-source timeout).
 pub async fn discover_models_from_config(
     effective: &EffectiveRuntimeConfig,
 ) -> Result<Vec<DiscoveredModel>, String> {
-    // Build a fresh provider registry for discovery
+    discover_models_from_config_with_timeout(effective, std::time::Duration::from_secs(5)).await
+}
+
+/// Discover models from all configured providers and named endpoints in
+/// parallel, bounding each source individually by `per_source_timeout` so a
+/// slow or offline endpoint never discards results from healthy ones.
+pub async fn discover_models_from_config_with_timeout(
+    effective: &EffectiveRuntimeConfig,
+    per_source_timeout: std::time::Duration,
+) -> Result<Vec<DiscoveredModel>, String> {
     let registry = Arc::new(ProviderRegistry::new());
     init_default_registry(&registry);
 
-    let mut all_models = Vec::new();
+    type DiscoveryFuture = std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = (String, Result<Vec<DiscoveredModel>, String>)> + Send,
+        >,
+    >;
+    let mut tasks: Vec<DiscoveryFuture> = Vec::new();
 
-    // Discover from OpenAI
-    if let Some(api_key) = &effective.credentials.openai_api_key {
-        if let Some(provider) = registry.get("openai") {
-            match provider.list_models(api_key).await {
-                Ok(models) => all_models.extend(models),
-                Err(e) => eprintln!("Warning: failed to discover OpenAI models: {}", e),
+    for (provider_name, api_key) in [
+        ("openai", &effective.credentials.openai_api_key),
+        ("anthropic", &effective.credentials.anthropic_api_key),
+        ("gemini", &effective.credentials.gemini_api_key),
+        ("antigravity", &effective.credentials.antigravity_api_key),
+    ] {
+        if let Some(api_key) = api_key {
+            if let Some(provider) = registry.get(provider_name) {
+                let api_key = api_key.clone();
+                let label = provider_name.to_string();
+                tasks.push(Box::pin(async move {
+                    let res = match tokio::time::timeout(
+                        per_source_timeout,
+                        provider.list_models(&api_key),
+                    )
+                    .await
+                    {
+                        Ok(Ok(models)) => Ok(models),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err(format!("timed out after {:?}", per_source_timeout)),
+                    };
+                    (label, res)
+                }));
             }
         }
     }
 
-    // Discover from Anthropic
-    if let Some(api_key) = &effective.credentials.anthropic_api_key {
-        if let Some(provider) = registry.get("anthropic") {
-            match provider.list_models(api_key).await {
-                Ok(models) => all_models.extend(models),
-                Err(e) => eprintln!("Warning: failed to discover Anthropic models: {}", e),
-            }
-        }
-    }
-
-    // Discover from Gemini
-    if let Some(api_key) = &effective.credentials.gemini_api_key {
-        if let Some(provider) = registry.get("gemini") {
-            match provider.list_models(api_key).await {
-                Ok(models) => all_models.extend(models),
-                Err(e) => eprintln!("Warning: failed to discover Gemini models: {}", e),
-            }
-        }
-    }
-
-    // Discover from Antigravity
-    if let Some(api_key) = &effective.credentials.antigravity_api_key {
-        if let Some(provider) = registry.get("antigravity") {
-            match provider.list_models(api_key).await {
-                Ok(models) => all_models.extend(models),
-                Err(e) => eprintln!("Warning: failed to discover Antigravity models: {}", e),
-            }
-        }
-    }
-
-    // Discover from every named endpoint (labels = endpoint names).
     for endpoint in &effective.endpoints {
+        let base_url = endpoint.base_url.clone();
         let api_key = endpoint
             .api_key
             .clone()
             .unwrap_or_else(|| format!("endpoint:{}", endpoint.name));
+        let name = endpoint.name.clone();
         let headers: Vec<(String, String)> = endpoint
             .headers
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        match discover_endpoint_models_with_headers(
-            &endpoint.base_url,
-            Some(&api_key),
-            &endpoint.name,
-            std::time::Duration::from_secs(5),
-            &headers,
-        )
-        .await
-        {
+        tasks.push(Box::pin(async move {
+            let res = match tokio::time::timeout(
+                per_source_timeout,
+                discover_endpoint_models_with_headers(
+                    &base_url,
+                    Some(&api_key),
+                    &name,
+                    per_source_timeout,
+                    &headers,
+                ),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(format!("timed out after {:?}", per_source_timeout)),
+            };
+            (format!("'{}' endpoint", name), res)
+        }));
+    }
+
+    let mut all_models = Vec::new();
+    for (label, result) in futures::future::join_all(tasks).await {
+        match result {
             Ok(models) => all_models.extend(models),
-            Err(e) => eprintln!(
-                "Warning: failed to discover '{}' endpoint models: {}",
-                endpoint.name, e
-            ),
+            Err(e) => eprintln!("Warning: failed to discover {} models: {}", label, e),
         }
     }
 

@@ -2580,12 +2580,12 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
                 available_models.push(m.clone());
             }
         }
-        // Best-effort bounded model discovery so ACP v2 clients (e.g. T3 Code)
-        // receive every model from configured local/cloud endpoints in their
-        // model picker without stalling startup when an endpoint is offline.
-        if let Ok(Ok(discovered)) = tokio::time::timeout(
+        // Best-effort parallel model discovery with a per-source 3s timeout so
+        // ACP v2 clients (e.g. T3 Code) receive every model from healthy
+        // endpoints without discarding results when another endpoint is offline.
+        if let Ok(discovered) = crate::models::discover_models_from_config_with_timeout(
+            &eff,
             std::time::Duration::from_secs(3),
-            crate::models::discover_models_from_config(&eff),
         )
         .await
         {
