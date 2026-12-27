@@ -921,6 +921,10 @@ pub struct AcpDispatcher {
     permission_timeout: Duration,
     /// Shared session lookup (web mode); None keeps the private map.
     session_source: Option<Arc<dyn SessionSource>>,
+    /// Session IDs closed by this connection in `session_source` mode so
+    /// subsequent requests on the same connection treat them as closed until
+    /// explicitly re-loaded.
+    closed_sessions: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Whether the client advertised HyperCode's extension updates.
     client_extensions: Arc<std::sync::atomic::AtomicBool>,
     /// Models advertised to the client (ACP v2).
@@ -949,6 +953,7 @@ impl AcpDispatcher {
             next_permission_id: Arc::new(std::sync::atomic::AtomicI64::new(1)),
             permission_timeout: Duration::from_secs(600),
             session_source: None,
+            closed_sessions: Arc::new(Mutex::new(std::collections::HashSet::new())),
             client_extensions: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             available_models: Vec::new(),
             require_initialize: false,
@@ -1220,6 +1225,10 @@ impl AcpDispatcher {
                 self.handle_session_prompt(id, params, outbound, is_request, connection_turns)
                     .await
             }
+            "session/close" => Some(
+                self.handle_session_close(id, params, connection_turns)
+                    .await,
+            ),
             // session/cancel is a NOTIFICATION: no response is written.
             "session/cancel" => {
                 self.handle_session_cancel(params).await;
@@ -1300,7 +1309,7 @@ impl AcpDispatcher {
         self.initialized.store(true, Ordering::SeqCst);
         let mut capabilities = json!({"loadSession": self.store.is_some()});
         if negotiated >= ACP_PROTOCOL_VERSION_V2 {
-            capabilities["sessionCapabilities"] = json!({"list": {}, "resume": {}});
+            capabilities["sessionCapabilities"] = json!({"list": {}, "resume": {}, "close": {}});
         }
         if extensions && negotiated == ACP_PROTOCOL_VERSION {
             capabilities["_meta"] = json!({"hypercode": {"extensions": [EXTENSION_UPDATE_METHOD]}});
@@ -1337,6 +1346,10 @@ impl AcpDispatcher {
         if let Some(source) = &self.session_source {
             return match source.create(&cwd).await {
                 Ok((session_id, _attached)) => {
+                    self.closed_sessions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&session_id);
                     if self.is_v2() {
                         response(
                             id,
@@ -1495,6 +1508,10 @@ impl AcpDispatcher {
                             None,
                         ));
                     };
+                    self.closed_sessions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&session_id);
                     let mut replayed = 0usize;
                     for msg in history {
                         let kind = match msg.role {
@@ -1971,12 +1988,66 @@ impl AcpDispatcher {
         response(id, json!({ "sessions": sessions }))
     }
 
+    async fn handle_session_close(
+        &self,
+        id: Value,
+        params: Value,
+        connection_turns: &Arc<Mutex<HashMap<String, CancellationToken>>>,
+    ) -> Value {
+        let Some(session_id) = params.get("sessionId").and_then(|v| v.as_str()) else {
+            return error_response(id, errors::INVALID_PARAMS, "missing sessionId", None);
+        };
+        if let Some(token) = connection_turns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_id)
+        {
+            token.cancel();
+        }
+        if let Some(source) = &self.session_source {
+            // Only track closure for sessions that actually exist in the shared
+            // source (avoids unbounded growth from nonexistent IDs), and never
+            // cancel the shared `attached.turn` directly because it may belong
+            // to another connection — `connection_turns` above already cancelled
+            // any turn started by this connection.
+            if source.resolve(session_id).await.is_some() {
+                self.closed_sessions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(session_id.to_string());
+            }
+            return response(id, json!({}));
+        }
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_id);
+        if let Some(session) = session {
+            let mut queue = session
+                .steer_queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            queue.clear();
+            session.turn.cancel_active();
+        }
+        response(id, json!({}))
+    }
+
     async fn handle_session_cancel(&self, params: Value) {
         let Some(session_id) = params.get("sessionId").and_then(|v| v.as_str()) else {
             return;
         };
         // Shared-source mode (web): the turn handle lives in the web map.
         if let Some(source) = &self.session_source {
+            if self
+                .closed_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(session_id)
+            {
+                return;
+            }
             if let Some(attached) = source.resolve(session_id).await {
                 attached.turn.cancel_active();
             }
@@ -2023,6 +2094,19 @@ impl AcpDispatcher {
 
         // Shared-source mode (web): the live session comes from the web map.
         if let Some(source) = &self.session_source {
+            if self
+                .closed_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&session_id)
+            {
+                return Some(error_response(
+                    id,
+                    self.unknown_session_code(),
+                    &format!("session '{session_id}' not found"),
+                    None,
+                ));
+            }
             let Some(attached) = source.resolve(&session_id).await else {
                 return Some(error_response(
                     id,
@@ -2249,6 +2333,9 @@ impl AcpDispatcher {
                             Err(e) => outcome = Err(e),
                         }
                     }
+                    let session_model = agent.model().to_string();
+                    let context_used =
+                        crate::context::estimate_messages_tokens(agent.history()) as u64;
                     drop(agent);
 
                     if let Ok(o) = &mut outcome {
@@ -2259,43 +2346,48 @@ impl AcpDispatcher {
                         o.total_usage = accumulated_usage.clone();
                     }
 
-                    // Pre-build terminal notifications so we can enqueue them
-                    // atomically before releasing `session.turn` (guaranteeing
-                    // `idle` always precedes any subsequent turn's `running`).
+                    // Pre-build terminal notifications matching ACP v2 schema
+                    // (`Usage.totalTokens`, `usage_update.{used,size}`, and
+                    // `state_update.error.{code,message}`) so we can enqueue
+                    // them atomically before releasing `session.turn`.
+                    let context_size =
+                        crate::context::model_context_profile(&session_model).context_window;
                     let terminal_notes: Vec<String> = match &outcome {
-                        Ok(o) => vec![
-                            notification(
-                                "session/update",
-                                json!({
-                                    "sessionId": session_id_for_task,
-                                    "update": {
-                                        "sessionUpdate": "usage_update",
-                                        "usage": {
-                                            "inputTokens": o.total_usage.input_tokens,
-                                            "outputTokens": o.total_usage.output_tokens
+                        Ok(o) => {
+                            let total_tokens =
+                                o.total_usage.input_tokens + o.total_usage.output_tokens;
+                            vec![
+                                notification(
+                                    "session/update",
+                                    json!({
+                                        "sessionId": session_id_for_task,
+                                        "update": {
+                                            "sessionUpdate": "usage_update",
+                                            "used": context_used,
+                                            "size": context_size
                                         }
-                                    }
-                                }),
-                            )
-                            .to_string(),
-                            notification(
-                                "session/update",
-                                json!({
-                                    "sessionId": session_id_for_task,
-                                    "update": {
-                                        "sessionUpdate": "state_update",
-                                        "state": "idle",
-                                        "stopReason": "end_turn",
-                                        "stepsTaken": o.steps_taken,
-                                        "usage": {
-                                            "inputTokens": o.total_usage.input_tokens,
-                                            "outputTokens": o.total_usage.output_tokens
+                                    }),
+                                )
+                                .to_string(),
+                                notification(
+                                    "session/update",
+                                    json!({
+                                        "sessionId": session_id_for_task,
+                                        "update": {
+                                            "sessionUpdate": "state_update",
+                                            "state": "idle",
+                                            "stopReason": "end_turn",
+                                            "usage": {
+                                                "totalTokens": total_tokens,
+                                                "inputTokens": o.total_usage.input_tokens,
+                                                "outputTokens": o.total_usage.output_tokens
+                                            }
                                         }
-                                    }
-                                }),
-                            )
-                            .to_string(),
-                        ],
+                                    }),
+                                )
+                                .to_string(),
+                            ]
+                        }
                         Err(crate::agent::AgentError::Cancelled) => vec![notification(
                             "session/update",
                             json!({
@@ -2334,10 +2426,13 @@ impl AcpDispatcher {
                                     "state": "idle",
                                     "stopReason": "error",
                                     "error": {
-                                        "kind": "cost_limit",
+                                        "code": errors::INTERNAL_ERROR,
                                         "message": format!("session cost ${current_cost_usd:.4} reached the ${max_cost_usd:.4} limit"),
-                                        "currentCostUsd": current_cost_usd,
-                                        "maxCostUsd": max_cost_usd
+                                        "data": {
+                                            "kind": "cost_limit",
+                                            "currentCostUsd": current_cost_usd,
+                                            "maxCostUsd": max_cost_usd
+                                        }
                                     }
                                 }
                             }),
@@ -2351,7 +2446,11 @@ impl AcpDispatcher {
                                     "sessionUpdate": "state_update",
                                     "state": "idle",
                                     "stopReason": "error",
-                                    "error": {"kind": "model_error", "message": e.to_string()}
+                                    "error": {
+                                        "code": errors::INTERNAL_ERROR,
+                                        "message": e.to_string(),
+                                        "data": {"kind": "model_error"}
+                                    }
                                 }
                             }),
                         )

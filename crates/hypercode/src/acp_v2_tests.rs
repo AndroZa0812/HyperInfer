@@ -407,9 +407,23 @@ async fn test_v2_non_blocking_session_prompt_and_steering() {
         let msg = h.reply().await;
         if let Some(update) = msg.get("params").and_then(|p| p.get("update")) {
             match update["sessionUpdate"].as_str() {
-                Some("usage_update") => saw_usage = true,
+                Some("usage_update") => {
+                    assert!(
+                        update["used"].as_u64().unwrap_or(0) > 0,
+                        "usage_update.used: {msg}"
+                    );
+                    assert!(
+                        update["size"].as_u64().unwrap_or(0) > 0,
+                        "usage_update.size: {msg}"
+                    );
+                    saw_usage = true;
+                }
                 Some("state_update") if update["state"] == "idle" => {
                     assert_eq!(update["stopReason"], "end_turn", "terminal state: {msg}");
+                    assert!(
+                        update["usage"]["totalTokens"].as_u64().unwrap_or(0) > 0,
+                        "state_update.usage.totalTokens required by ACP v2: {msg}"
+                    );
                     saw_idle = true;
                 }
                 _ => {}
@@ -850,4 +864,154 @@ async fn test_v2_model_options_include_provider_labels_and_descriptions() {
             }
         ])
     );
+}
+
+#[tokio::test]
+async fn test_v2_session_close_cancels_and_removes_session() {
+    let mut h = start(150, false, vec![]).await;
+    let init = h.initialize(json!(2)).await;
+    assert_eq!(init["result"]["protocolVersion"], 2);
+    assert!(init["result"]["agentCapabilities"]["sessionCapabilities"]
+        .get("close")
+        .is_some());
+
+    h.send(request(
+        json!(2),
+        "session/new",
+        json!({"cwd": h.root().to_string_lossy()}),
+    ))
+    .await;
+    let (_notes, created) = h.collect().await;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+
+    h.send(request(
+        json!(3),
+        "session/prompt",
+        json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "work"}]}),
+    ))
+    .await;
+    let (_notes, prompted) = h.collect().await;
+    assert!(prompted["result"]["messageId"].is_string());
+
+    h.send(request(
+        json!(4),
+        "session/close",
+        json!({"sessionId": session_id}),
+    ))
+    .await;
+    let closed = h.next_response().await;
+    assert_eq!(closed["result"], json!({}), "session/close: {closed}");
+
+    // Subsequent prompt on the closed session returns SESSION_NOT_FOUND (-32002).
+    h.send(request(
+        json!(5),
+        "session/prompt",
+        json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "after close"}]}),
+    ))
+    .await;
+    let after = h.next_response().await;
+    assert_eq!(after["error"]["code"], errors::SESSION_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_session_close_detaches_attached_session() {
+    struct DummyRunner;
+    #[async_trait]
+    impl AttachedTurn for DummyRunner {
+        async fn run_turn_with_io(
+            &self,
+            _prompt: String,
+            _token: tokio_util::sync::CancellationToken,
+            _sink: Arc<dyn crate::agent::EventSink>,
+            _handler: Arc<dyn crate::agent::ApprovalHandler>,
+        ) -> Result<crate::agent::TurnOutcome, crate::agent::AgentError> {
+            Ok(crate::agent::TurnOutcome {
+                final_response: "ok".into(),
+                steps_taken: 1,
+                tool_calls_executed: 0,
+                total_usage: Usage::default(),
+                gate_results: Vec::new(),
+            })
+        }
+    }
+    struct DummySource {
+        session: AttachedSession,
+    }
+    #[async_trait]
+    impl SessionSource for DummySource {
+        async fn resolve(&self, id: &str) -> Option<AttachedSession> {
+            (id == "shared-1").then(|| self.session.clone())
+        }
+        async fn create(
+            &self,
+            _cwd: &std::path::Path,
+        ) -> Result<(String, AttachedSession), String> {
+            Ok(("shared-1".into(), self.session.clone()))
+        }
+        async fn load(&self, id: &str, _cwd: &std::path::Path) -> Result<AttachedSession, String> {
+            self.resolve(id).await.ok_or_else(|| "not found".into())
+        }
+    }
+
+    let workspace = tempfile::TempDir::new().unwrap();
+    let root = workspace.path().to_path_buf();
+    let shared_turn = Arc::new(TurnHandle::new());
+    // Simulate a turn owned by ANOTHER connection on the same shared session.
+    let other_conn_token = shared_turn.begin().expect("begin other turn");
+    let source = Arc::new(DummySource {
+        session: AttachedSession {
+            turn: shared_turn.clone(),
+            runner: Arc::new(DummyRunner),
+        },
+    });
+    let dispatcher = Arc::new(AcpDispatcher::from_source(source, root.clone()));
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut inbound = ChannelInbound { rx: in_rx };
+        dispatcher
+            .serve(&mut inbound, AcpOutbound::new(out_tx))
+            .await;
+    });
+
+    in_tx
+        .send(request(json!(1), "session/close", json!({"sessionId": "shared-1"})).to_string())
+        .await
+        .unwrap();
+    let close_reply: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+    assert_eq!(close_reply["result"], json!({}));
+    assert!(
+        !other_conn_token.is_cancelled(),
+        "closing from a second connection must not cancel another connection's turn"
+    );
+
+    // Sending session/cancel after close on this detached connection must also
+    // not cancel another connection's turn.
+    in_tx
+        .send(notification("session/cancel", json!({"sessionId": "shared-1"})).to_string())
+        .await
+        .unwrap();
+
+    // Subsequent prompt on the closed shared session is rejected on this connection.
+    in_tx
+        .send(
+            request(
+                json!(2),
+                "session/prompt",
+                json!({"sessionId": "shared-1", "prompt": [{"type": "text", "text": "hi"}]}),
+            )
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let prompt_reply: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+    assert_eq!(prompt_reply["error"]["code"], errors::INVALID_PARAMS);
+    assert!(
+        !other_conn_token.is_cancelled(),
+        "session/cancel after close must not cancel another connection's turn"
+    );
+    shared_turn.end();
 }
