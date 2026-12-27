@@ -231,7 +231,8 @@ impl crate::agent::EventSink for AcpEventSink {
                         .map(|r| {
                             json!({
                                 "content": r.name,
-                                "status": if r.passed { "completed" } else { "failed" }
+                                "priority": "medium",
+                                "status": if r.passed { "completed" } else { "pending" }
                             })
                         })
                         .collect();
@@ -520,6 +521,16 @@ impl TurnHandle {
         {
             token.cancel();
         }
+    }
+
+    /// Replace the active turn's cancellation token with a fresh uncancelled
+    /// token while keeping the session busy (used when transitioning directly
+    /// into a follow-up prompt queued after cancellation).
+    pub fn reset_token(&self) -> CancellationToken {
+        let mut guard = self.cancel.lock().unwrap_or_else(|p| p.into_inner());
+        let token = CancellationToken::new();
+        *guard = Some(token.clone());
+        token
     }
 
     /// Release the turn: clear the token and the busy claim.
@@ -1155,9 +1166,11 @@ impl AcpDispatcher {
             "initialize" => Some(self.handle_initialize(id, params)),
             "session/new" => Some(self.handle_session_new(id, params, outbound).await),
             "session/load" => self.handle_session_load(id, params, outbound, false).await,
-            "session/resume" => self.handle_session_load(id, params, outbound, true).await,
-            "session/list" => Some(self.handle_session_list(id, params)),
-            "session/set_config_option" => {
+            "session/resume" if self.is_v2() => {
+                self.handle_session_load(id, params, outbound, true).await
+            }
+            "session/list" if self.is_v2() => Some(self.handle_session_list(id, params)),
+            "session/set_config_option" if self.is_v2() => {
                 Some(self.handle_set_config_option(id, params, outbound).await)
             }
             "session/prompt" => {
@@ -1526,6 +1539,15 @@ impl AcpDispatcher {
                 ))
             }
         };
+
+        if self.is_v2() && self.confine_cwd(&persisted_record.workspace).is_err() {
+            return Some(error_response(
+                id,
+                errors::INVALID_PARAMS,
+                "saved session workspace is not allowed",
+                None,
+            ));
+        }
 
         // Replaying to the CLIENT is not enough: the agent itself must carry
         // the restored conversation or the next prompt starts from nothing.
@@ -2117,10 +2139,13 @@ impl AcpDispatcher {
                 impl Drop for TurnGuard {
                     fn drop(&mut self) {
                         if self.active {
+                            // Remove the connection registration BEFORE releasing
+                            // the turn so a new turn's token can never be deleted
+                            // by an exiting guard.
+                            if let Ok(mut map) = self.connection_turns.lock() {
+                                map.remove(&self.session_id);
+                            }
                             self.session.turn.end();
-                        }
-                        if let Ok(mut map) = self.connection_turns.lock() {
-                            map.remove(&self.session_id);
                         }
                     }
                 }
@@ -2131,7 +2156,7 @@ impl AcpDispatcher {
                     active: true,
                 };
                 let mut current_prompt = prompt;
-                let current_token = token;
+                let mut current_token = token;
                 loop {
                     let mut agent = session.agent.lock().await;
                     let mut outcome = agent
@@ -2165,6 +2190,46 @@ impl AcpDispatcher {
                         }
                     }
                     drop(agent);
+
+                    // Atomically decide whether to continue with queued prompts
+                    // or release the turn BEFORE emitting `idle`, so `idle`
+                    // always marks a real turn boundary and prompts queued
+                    // after `session/cancel` are never dropped.
+                    enum NextStep {
+                        ContinueSameTurn(String),
+                        StartFreshAfterCancel(String, CancellationToken),
+                        Finish,
+                    }
+                    let next_step = {
+                        let mut queue = session
+                            .steer_queue
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if !queue.is_empty() && !current_token.is_cancelled() {
+                            let stranded: Vec<String> = queue.drain(..).collect();
+                            NextStep::ContinueSameTurn(stranded.join("\n"))
+                        } else if !queue.is_empty() && current_token.is_cancelled() {
+                            let stranded: Vec<String> = queue.drain(..).collect();
+                            let fresh_token = session.turn.reset_token();
+                            if let Ok(mut map) = connection_turns.lock() {
+                                map.insert(session_id_for_task.clone(), fresh_token.clone());
+                            }
+                            NextStep::StartFreshAfterCancel(stranded.join("\n"), fresh_token)
+                        } else {
+                            if let Ok(mut map) = connection_turns.lock() {
+                                map.remove(&session_id_for_task);
+                            }
+                            guard.active = false;
+                            session.turn.end();
+                            NextStep::Finish
+                        }
+                    };
+
+                    if let NextStep::ContinueSameTurn(next_prompt) = next_step {
+                        current_prompt = next_prompt;
+                        continue;
+                    }
+
                     // Emit terminal notifications with reliable send() so a
                     // burst of chunks never drops the idle transition.
                     match &outcome {
@@ -2269,39 +2334,24 @@ impl AcpDispatcher {
                         }
                     }
 
-                    // Atomically check `steer_queue` and release the turn under
-                    // the same mutex used by `handle_session_prompt` so no
-                    // steering prompt can ever be lost between drain and end().
-                    let next_prompt = {
-                        let mut queue = session
-                            .steer_queue
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        if queue.is_empty() || current_token.is_cancelled() {
-                            queue.clear();
-                            guard.active = false;
-                            session.turn.end();
-                            None
-                        } else {
-                            let stranded: Vec<String> = queue.drain(..).collect();
-                            Some(stranded.join("\n"))
+                    match next_step {
+                        NextStep::StartFreshAfterCancel(next_prompt, fresh_token) => {
+                            current_prompt = next_prompt;
+                            current_token = fresh_token;
+                            let running_note = notification(
+                                "session/update",
+                                json!({
+                                    "sessionId": session_id_for_task,
+                                    "update": {
+                                        "sessionUpdate": "state_update",
+                                        "state": "running"
+                                    }
+                                }),
+                            );
+                            let _ = outbound.send(running_note.to_string()).await;
                         }
-                    };
-                    let Some(next_prompt) = next_prompt else {
-                        break;
-                    };
-                    current_prompt = next_prompt;
-                    let running_note = notification(
-                        "session/update",
-                        json!({
-                            "sessionId": session_id_for_task,
-                            "update": {
-                                "sessionUpdate": "state_update",
-                                "state": "running"
-                            }
-                        }),
-                    );
-                    let _ = outbound.send(running_note.to_string()).await;
+                        NextStep::Finish | NextStep::ContinueSameTurn(_) => break,
+                    }
                 }
             });
             return Some(response(id, json!({"messageId": message_id})));
