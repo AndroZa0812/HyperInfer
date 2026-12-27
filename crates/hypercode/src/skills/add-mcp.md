@@ -18,8 +18,8 @@ HyperCode merges two JSON config files on startup and on `/mcp reload`:
 
 Inspect what is already configured before editing:
 
-- Run `/mcp` (or `/mcp list`) to see active servers, transports, connection status, and tool counts.
-- Read `~/.hypercode/mcp.json` and `.hypercode/mcp.json` if present so you preserve existing entries.
+- Run `/mcp` (or `/mcp list` / `/mcp inspect <server>`) to view active servers, transports, connection status, masked credentials, and tool counts.
+- **Do not read raw `~/.hypercode/mcp.json` verbatim into assistant context** when it may contain live bearer tokens or API keys — inspect only redacted views (server names, transport types, flags) and preserve untouched entries when editing.
 
 ## 2. Exact `mcp.json` Schema
 
@@ -70,7 +70,7 @@ HyperCode uses a `servers` array (not `mcpServers`):
 ## 3. Safe Secret Handling
 
 - **Never commit tokens or API keys** into a repository's `.hypercode/mcp.json`.
-- Put personal credentials (`Authorization` headers, API keys in `env`) in **`~/.hypercode/mcp.json`** (HyperCode creates it with `0600` permissions on Unix).
+- Put personal credentials (`Authorization` headers, API keys in `env`) in **`~/.hypercode/mcp.json`**. On Unix, create it with `0600` permissions (or run `chmod 600 ~/.hypercode/mcp.json` before adding credentials) so a default `022` umask never leaves tokens world-readable; verify edits preserve `0600`.
 - If a workspace `.hypercode/mcp.json` is committed to git, omit secret values or keep only unauthenticated/local server definitions there.
 
 ## 4. Reload & Verify Connectivity

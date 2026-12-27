@@ -234,10 +234,12 @@ fn read_skill_dir(dir: &Path) -> Vec<SkillDescriptor> {
     }
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
-            let sub = entry.path();
-            if sub.is_dir() {
+            // Reject symlinked skill subdirectories and symlinked `SKILL.md`
+            // files so a checked-out repo cannot read arbitrary host files.
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                let sub = entry.path();
                 let skill_md = sub.join("SKILL.md");
-                if skill_md.is_file() {
+                if std::fs::symlink_metadata(&skill_md).is_ok_and(|m| m.is_file()) {
                     let fallback = sub
                         .file_name()
                         .map(|s| s.to_string_lossy().to_string())
