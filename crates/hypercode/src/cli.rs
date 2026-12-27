@@ -1871,8 +1871,13 @@ async fn run_agent_task(mut args: AgentTaskArgs) {
                             .collect();
                         let combined = messages.join("\n\n");
                         if consecutive_reactive_turns >= MAX_CONSECUTIVE_REACTIVE_TURNS {
+                            // Defer results to the next user turn via steer_queue so
+                            // the model still sees them without starting another auto turn.
+                            if let Ok(mut q) = args.steer_queue.lock() {
+                                q.push_back(combined.clone());
+                            }
                             let notice = format!(
-                                "Background subagent results arrived ({} completion(s)), but the reactive follow-up limit ({}) was reached. Waiting for user input.\n{}",
+                                "Background subagent results arrived ({} completion(s)), but the reactive follow-up limit ({}) was reached. Deferred to your next prompt.\n{}",
                                 completions.len(),
                                 MAX_CONSECUTIVE_REACTIVE_TURNS,
                                 combined
@@ -2955,7 +2960,16 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         }
         // cmd_tx dropped with the blocking loop's return: the agent task
         // sees the channel close, cancels any current token, and exits.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), agent_handle).await;
+        // If it doesn't exit within 5s, abort and await it before snapshotting
+        // background worker handles so no new worker can be registered after.
+        let mut agent_handle = agent_handle;
+        if tokio::time::timeout(std::time::Duration::from_secs(5), &mut agent_handle)
+            .await
+            .is_err()
+        {
+            agent_handle.abort();
+            let _ = agent_handle.await;
+        }
         // Clean up any orphaned background subagent tasks on TUI exit and await
         // settlement (e.g. worktree cleanup) with a bounded timeout.
         let bg_handles = if let Ok(mut reg) = subagent_reg.write() {

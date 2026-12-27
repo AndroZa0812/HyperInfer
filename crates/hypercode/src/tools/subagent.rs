@@ -1000,8 +1000,14 @@ impl Tool for InvokeSubagentTool {
 
         let child_cancel = ctx.cancel_token.child_token();
 
-        // Background mode: spawn the child and return immediately.
-        if background && runtime.completion_tx.is_some() {
+        // Background mode: reject explicit `background: true` when no completion
+        // channel is wired rather than silently blocking synchronously.
+        if background && runtime.completion_tx.is_none() {
+            return ToolOutput::error(
+                "Background subagents are unavailable in this session; pass background: false to run synchronously.",
+            );
+        }
+        if background {
             // Bound total active + queued background invocations so repeated
             // delegation cannot accumulate unbounded pending tasks.
             let max_pending = runtime.config.max_concurrent.saturating_mul(4).max(8);
