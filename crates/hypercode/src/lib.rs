@@ -149,6 +149,10 @@ mod a2a_tests;
 mod acp_tests;
 
 #[cfg(test)]
+#[path = "acp_v2_tests.rs"]
+mod acp_v2_tests;
+
+#[cfg(test)]
 mod hooks_tests;
 
 #[cfg(test)]

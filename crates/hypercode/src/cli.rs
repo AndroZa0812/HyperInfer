@@ -281,6 +281,7 @@ pub struct CliOptions {
     pub web_token: Option<String>,
     pub web_no_open: bool,
     pub show_help: bool,
+    pub show_version: bool,
     pub use_rtk: bool,
     pub config_command: Option<ConfigCommand>,
     pub models: bool,
@@ -320,6 +321,7 @@ impl Default for CliOptions {
             web_token: std::env::var("HYPERCODE_WEB_TOKEN").ok(),
             web_no_open: false,
             show_help: false,
+            show_version: false,
             use_rtk,
             config_command: None,
             models: false,
@@ -364,6 +366,9 @@ impl CliOptions {
             match arg.as_str() {
                 "-h" | "--help" => {
                     opts.show_help = true;
+                }
+                "-V" | "--version" => {
+                    opts.show_version = true;
                 }
                 "-m" | "--model" | "--architect-model" => {
                     i += 1;
@@ -920,6 +925,7 @@ OPTIONS:
         --worktree [NAME]        Create isolated git worktree (default: auto-generated name)
         --max-cost-usd <USD>     Maximum total cost in USD before stopping
     -h, --help                   Show this help message
+    -V, --version                Print version information and exit
 
 CONFIG SUBCOMMANDS:
     hypercode config list        List all settings and provider keys (redacted)
@@ -2349,6 +2355,11 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         return Ok(());
     }
 
+    if opts.show_version {
+        println!("hypercode {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     // Handle config subcommand before building any LLM client
     if let Some(ref cmd) = opts.config_command {
         let store = ConfigStore::default_location()?;
@@ -2535,6 +2546,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         let acp_tool_ctx = tool_ctx.clone();
         let acp_root = ws_context.workspace_root.clone();
         let factory_root = acp_root.clone();
+        let factory_config = agent_config.clone();
         let factory = Arc::new(move |cwd: PathBuf| {
             // Keep the CLI's configured context (sandbox runner, LSP, output
             // filters) and only re-root it at the (confined) session cwd.
@@ -2549,7 +2561,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
             }
             let ws = WorkspaceContext::discover(&cwd);
             Agent::new(
-                agent_config.clone(),
+                factory_config.clone(),
                 client.clone(),
                 ToolRegistry::with_default_agent_tools(),
                 child_ctx,
@@ -2557,7 +2569,20 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
             .with_discovered_context(&ws)
         });
         let store = SessionStore::open_default().ok().map(Arc::new);
-        let dispatcher = AcpDispatcher::new(factory, store, ws_context.workspace_root.clone());
+        let mut available_models = vec![agent_config.model.clone()];
+        if let Some(m) = &agent_config.editor_model {
+            if !m.is_empty() && !available_models.contains(m) {
+                available_models.push(m.clone());
+            }
+        }
+        if let Some(m) = &agent_config.compaction_model {
+            if !m.is_empty() && !available_models.contains(m) {
+                available_models.push(m.clone());
+            }
+        }
+        let dispatcher = AcpDispatcher::new(factory, store, ws_context.workspace_root.clone())
+            .with_available_models(available_models)
+            .with_require_initialize(true);
         let mut inbound = StdioInbound::new();
         let (outbound, writer) = spawn_stdio_writer();
         dispatcher.serve(&mut inbound, outbound).await;
@@ -3271,6 +3296,20 @@ mod tests {
     fn test_parse_resume_with_id() {
         let opts = CliOptions::parse_from(["--resume", "abc123"]).unwrap();
         assert_eq!(opts.resume, Some("abc123".to_string()));
+    }
+
+    #[test]
+    fn test_parse_version_flag() {
+        let opts = CliOptions::parse_from(["--version"]).unwrap();
+        assert!(opts.show_version);
+        let opts_short = CliOptions::parse_from(["-V"]).unwrap();
+        assert!(opts_short.show_version);
+        let opts_update = CliOptions::parse_from(["update", "--version", "0.3.0"]).unwrap();
+        assert!(!opts_update.show_version);
+        assert_eq!(
+            opts_update.update_command.unwrap().version.as_deref(),
+            Some("0.3.0")
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@ use hyperinfer_core::{MessageRole, ToolCall};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
@@ -25,6 +25,9 @@ use tokio_util::sync::CancellationToken;
 
 /// ACP protocol version this server speaks.
 pub const ACP_PROTOCOL_VERSION: i64 = 1;
+
+/// ACP protocol version 2 (negotiated when the client requests >= 2).
+pub const ACP_PROTOCOL_VERSION_V2: i64 = 2;
 
 /// JSON-RPC error codes used by the dispatcher.
 pub mod errors {
@@ -40,6 +43,10 @@ pub mod errors {
     pub const INTERNAL_ERROR: i64 = -32603;
     /// A session already has a running turn.
     pub const SERVER_ERROR_BUSY: i64 = -32000;
+    /// Unknown session (ACP v2).
+    pub const SESSION_NOT_FOUND: i64 = -32002;
+    /// Unsupported protocol version.
+    pub const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 }
 
 /// Inbound half of an ACP transport: one raw JSON-RPC message at a time.
@@ -71,6 +78,11 @@ impl AcpOutbound {
             .map_err(|e| format!("outbound closed: {e}"))
     }
 
+    /// Whether the underlying transport writer has closed.
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     /// Non-blocking send for the event-sink path: a slow client must never
     /// stall the agent loop. If the channel is full or closed, the chunk is
     /// dropped (the client simply misses it).
@@ -91,6 +103,8 @@ pub struct AcpEventSink {
     session_id: String,
     /// Whether the client advertised HyperCode's extension updates.
     extensions: bool,
+    /// Negotiated ACP protocol version (1 = legacy, >= 2 = native v2 events).
+    protocol_version: i64,
     /// Tool-call ids already announced: a denied call emits ToolExecuted
     /// without ToolStarted, and ACP tool_call_update may only update an
     /// existing tool call.
@@ -99,10 +113,20 @@ pub struct AcpEventSink {
 
 impl AcpEventSink {
     pub fn new(outbound: AcpOutbound, session_id: String, extensions: bool) -> Self {
+        Self::new_versioned(outbound, session_id, extensions, ACP_PROTOCOL_VERSION)
+    }
+
+    pub fn new_versioned(
+        outbound: AcpOutbound,
+        session_id: String,
+        extensions: bool,
+        protocol_version: i64,
+    ) -> Self {
         Self {
             outbound,
             session_id,
             extensions,
+            protocol_version,
             started: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
@@ -125,6 +149,165 @@ pub fn extension_notification(session_id: &str, event: &crate::web::WebStreamEve
 
 impl crate::agent::EventSink for AcpEventSink {
     fn on_event(&self, event: &crate::agent::AgentEvent) {
+        if self.protocol_version >= ACP_PROTOCOL_VERSION_V2 {
+            match event {
+                crate::agent::AgentEvent::SubagentStarted {
+                    id,
+                    role,
+                    profile,
+                    model,
+                    isolation,
+                } => {
+                    let msg = notification(
+                        "session/update",
+                        json!({
+                            "sessionId": self.session_id,
+                            "update": {
+                                "sessionUpdate": "subagent_update",
+                                "subagentId": id,
+                                "role": role,
+                                "profile": format!("{profile:?}").to_lowercase(),
+                                "model": model,
+                                "isolation": isolation,
+                                "status": "running"
+                            }
+                        }),
+                    );
+                    let _ = self.outbound.try_send(msg.to_string());
+                    return;
+                }
+                crate::agent::AgentEvent::SubagentCompleted {
+                    id,
+                    role,
+                    profile,
+                    model,
+                    steps_taken,
+                    usage,
+                    is_error,
+                    worktree_branch,
+                } => {
+                    let msg = notification(
+                        "session/update",
+                        json!({
+                            "sessionId": self.session_id,
+                            "update": {
+                                "sessionUpdate": "subagent_update",
+                                "subagentId": id,
+                                "role": role,
+                                "profile": format!("{profile:?}").to_lowercase(),
+                                "model": model,
+                                "status": if *is_error { "failed" } else { "completed" },
+                                "stepsTaken": steps_taken,
+                                "usage": {
+                                    "inputTokens": usage.input_tokens,
+                                    "outputTokens": usage.output_tokens
+                                },
+                                "worktreeBranch": worktree_branch
+                            }
+                        }),
+                    );
+                    let _ = self.outbound.try_send(msg.to_string());
+                    return;
+                }
+                crate::agent::AgentEvent::ContextCompacted {
+                    tokens_before,
+                    tokens_after,
+                } => {
+                    let msg = notification(
+                        "session/update",
+                        json!({
+                            "sessionId": self.session_id,
+                            "update": {
+                                "sessionUpdate": "compaction",
+                                "tokensBefore": tokens_before,
+                                "tokensAfter": tokens_after
+                            }
+                        }),
+                    );
+                    let _ = self.outbound.try_send(msg.to_string());
+                    return;
+                }
+                crate::agent::AgentEvent::VerificationGatesCompleted {
+                    results,
+                    all_passed,
+                } => {
+                    let entries: Vec<Value> = results
+                        .iter()
+                        .map(|r| {
+                            json!({
+                                "content": r.name,
+                                "priority": "medium",
+                                "status": if r.passed { "completed" } else { "pending" }
+                            })
+                        })
+                        .collect();
+                    let msg = notification(
+                        "session/update",
+                        json!({
+                            "sessionId": self.session_id,
+                            "update": {
+                                "sessionUpdate": "plan",
+                                "allPassed": all_passed,
+                                "entries": entries
+                            }
+                        }),
+                    );
+                    let _ = self.outbound.try_send(msg.to_string());
+                    return;
+                }
+                crate::agent::AgentEvent::PhaseChanged { phase, detail } => {
+                    let msg = notification(
+                        "session/update",
+                        json!({
+                            "sessionId": self.session_id,
+                            "update": {
+                                "sessionUpdate": "session_notice",
+                                "kind": "phase_changed",
+                                "phase": format!("{phase:?}"),
+                                "detail": detail
+                            }
+                        }),
+                    );
+                    let _ = self.outbound.try_send(msg.to_string());
+                    return;
+                }
+                crate::agent::AgentEvent::SteerApplied { text } => {
+                    let msg = notification(
+                        "session/update",
+                        json!({
+                            "sessionId": self.session_id,
+                            "update": {
+                                "sessionUpdate": "session_notice",
+                                "kind": "steer_applied",
+                                "message": text
+                            }
+                        }),
+                    );
+                    let _ = self.outbound.try_send(msg.to_string());
+                    return;
+                }
+                crate::agent::AgentEvent::CostLimitExceeded {
+                    current_cost_usd,
+                    max_cost_usd,
+                } => {
+                    let msg = notification(
+                        "session/update",
+                        json!({
+                            "sessionId": self.session_id,
+                            "update": {
+                                "sessionUpdate": "session_notice",
+                                "kind": "cost_limit",
+                                "currentCostUsd": current_cost_usd,
+                                "maxCostUsd": max_cost_usd
+                            }
+                        }),
+                    );
+                    let _ = self.outbound.try_send(msg.to_string());
+                    return;
+                }
+                _ => {}
+            }
+        }
         match event {
             crate::agent::AgentEvent::AssistantDelta { text } => {
                 let msg = chunk_notification(&self.session_id, "agent_message_chunk", text);
@@ -231,7 +414,7 @@ impl crate::agent::EventSink for AcpEventSink {
                 }
             }
             _ => {
-                if self.extensions {
+                if self.extensions && self.protocol_version < ACP_PROTOCOL_VERSION_V2 {
                     if let Some(ev) = crate::web::web_event(event) {
                         let _ = self
                             .outbound
@@ -343,6 +526,16 @@ impl TurnHandle {
         {
             token.cancel();
         }
+    }
+
+    /// Replace the active turn's cancellation token with a fresh uncancelled
+    /// token while keeping the session busy (used when transitioning directly
+    /// into a follow-up prompt queued after cancellation).
+    pub fn reset_token(&self) -> CancellationToken {
+        let mut guard = self.cancel.lock().unwrap_or_else(|p| p.into_inner());
+        let token = CancellationToken::new();
+        *guard = Some(token.clone());
+        token
     }
 
     /// Release the turn: clear the token and the busy claim.
@@ -483,6 +676,103 @@ pub struct AcpSession {
     pub agent: tokio::sync::Mutex<Agent>,
     /// Cancellation and busy state, reachable without the agent lock.
     pub turn: TurnHandle,
+    /// Session `_meta` patch state (ACP v2).
+    pub meta: Mutex<serde_json::Map<String, Value>>,
+    /// Queued steering prompts for a running turn (ACP v2).
+    pub steer_queue: Arc<Mutex<std::collections::VecDeque<String>>>,
+    /// Workspace root the session was created/loaded with.
+    pub cwd: PathBuf,
+}
+
+/// The six approval modes advertised in ACP v2 `configOptions` / `modes`:
+/// `(id, name, description)`.
+const APPROVAL_MODE_CATALOG: &[(&str, &str, &str)] = &[
+    (
+        "auto",
+        "Auto Approve",
+        "Approve all tool calls without prompting",
+    ),
+    (
+        "smart",
+        "Smart Sandbox",
+        "Auto-approve read-only and sandboxed tools; prompt for mutations",
+    ),
+    (
+        "mutations",
+        "Approve Mutations",
+        "Prompt before mutating tools",
+    ),
+    ("all", "Approve All", "Prompt before every tool call"),
+    (
+        "plan",
+        "Plan",
+        "Read-only planning; mutating tools are blocked",
+    ),
+    (
+        "chat",
+        "Chat Only",
+        "Text-only responses; no tools are sent",
+    ),
+];
+
+/// Parse an ACP v2 approval-mode id (case-insensitive) into an `ApprovalMode`.
+pub(crate) fn parse_approval_mode_id(value: &str) -> Option<crate::agent::ApprovalMode> {
+    use crate::agent::ApprovalMode;
+    match value.to_ascii_lowercase().as_str() {
+        "auto" => Some(ApprovalMode::AutoApprove),
+        "smart" => Some(ApprovalMode::SmartSandbox),
+        "mutations" => Some(ApprovalMode::ApproveMutations),
+        "all" => Some(ApprovalMode::ApproveAll),
+        "plan" => Some(ApprovalMode::Plan),
+        "chat" => Some(ApprovalMode::ChatOnly),
+        _ => None,
+    }
+}
+
+/// Build an `available_commands_update` notification for `session_id`:
+/// slash commands from `SLASH_COMMANDS` plus skills discovered under `cwd`.
+pub(crate) fn available_commands_notification(session_id: &str, cwd: &Path) -> Value {
+    let mut commands: Vec<Value> = Vec::new();
+    for spec in crate::commands::SLASH_COMMANDS {
+        let mut entry = json!({
+            "name": spec.name.trim_start_matches('/'),
+            "description": spec.description,
+        });
+        if !spec.usage.is_empty() {
+            entry["input"] = json!({ "hint": spec.usage });
+        }
+        commands.push(entry);
+    }
+    for skill in crate::conventions::list_skills(cwd) {
+        commands.push(json!({
+            "name": format!("${}", skill.skill.name),
+            "description": skill.skill.description,
+            "_meta": { "kind": "skill" }
+        }));
+    }
+    notification(
+        "session/update",
+        json!({
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": commands
+            }
+        }),
+    )
+}
+
+/// Apply a `_meta` patch: `null` values remove keys, non-null values insert/overwrite.
+pub(crate) fn apply_meta_patch(target: &mut serde_json::Map<String, Value>, patch: &Value) {
+    if let Some(obj) = patch.as_object() {
+        for (key, value) in obj {
+            if value.is_null() {
+                target.remove(key);
+            } else {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+    }
 }
 
 /// ACP permission request handler: sends `session/request_permission` to the
@@ -611,6 +901,14 @@ pub struct AcpDispatcher {
     session_source: Option<Arc<dyn SessionSource>>,
     /// Whether the client advertised HyperCode's extension updates.
     client_extensions: Arc<std::sync::atomic::AtomicBool>,
+    /// Models advertised to the client (ACP v2).
+    available_models: Vec<String>,
+    /// Require `initialize` before other methods.
+    require_initialize: bool,
+    /// Whether `initialize` has succeeded.
+    initialized: Arc<AtomicBool>,
+    /// Negotiated protocol version (1 by default for legacy callers).
+    negotiated_version: Arc<AtomicI64>,
 }
 
 impl AcpDispatcher {
@@ -630,7 +928,79 @@ impl AcpDispatcher {
             permission_timeout: Duration::from_secs(600),
             session_source: None,
             client_extensions: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            available_models: Vec::new(),
+            require_initialize: false,
+            initialized: Arc::new(AtomicBool::new(false)),
+            negotiated_version: Arc::new(AtomicI64::new(ACP_PROTOCOL_VERSION)),
         }
+    }
+
+    pub fn with_available_models(mut self, models: Vec<String>) -> Self {
+        self.available_models = models;
+        self
+    }
+
+    pub fn with_require_initialize(mut self, require: bool) -> Self {
+        self.require_initialize = require;
+        self
+    }
+
+    fn is_v2(&self) -> bool {
+        self.negotiated_version.load(Ordering::SeqCst) >= ACP_PROTOCOL_VERSION_V2
+    }
+
+    fn unknown_session_code(&self) -> i64 {
+        if self.is_v2() {
+            errors::SESSION_NOT_FOUND
+        } else {
+            errors::INVALID_PARAMS
+        }
+    }
+
+    /// ACP v2 `configOptions` for the model and approval mode.
+    fn build_config_options(
+        &self,
+        current_model: &str,
+        current_mode: crate::agent::ApprovalMode,
+    ) -> Value {
+        let mut models: Vec<String> = Vec::new();
+        for m in self
+            .available_models
+            .iter()
+            .chain(std::iter::once(&current_model.to_string()))
+        {
+            if !m.is_empty() && !models.contains(m) {
+                models.push(m.clone());
+            }
+        }
+        json!([
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": current_model,
+                "options": models.iter().map(|m| json!({ "value": m, "name": m })).collect::<Vec<Value>>()
+            },
+            {
+                "id": "mode",
+                "name": "Approval Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": crate::config::approval_mode_to_str(current_mode),
+                "options": APPROVAL_MODE_CATALOG.iter().map(|(id, name, _)| json!({ "value": id, "name": name })).collect::<Vec<Value>>()
+            }
+        ])
+    }
+
+    /// ACP v2 `modes` object for the current approval mode.
+    fn build_modes(current_mode: crate::agent::ApprovalMode) -> Value {
+        json!({
+            "currentModeId": crate::config::approval_mode_to_str(current_mode),
+            "availableModes": APPROVAL_MODE_CATALOG.iter().map(|(id, name, description)| {
+                json!({ "id": id, "name": name, "description": description })
+            }).collect::<Vec<Value>>()
+        })
     }
 
     #[cfg(test)]
@@ -724,6 +1094,32 @@ impl AcpDispatcher {
                 ))
             }
         };
+        if msg.is_array() {
+            return Some(error_response(
+                Value::Null,
+                errors::INVALID_REQUEST,
+                "batch requests are not supported",
+                None,
+            ));
+        }
+        let strict_envelope =
+            self.is_v2() || msg.get("method").and_then(Value::as_str) == Some("initialize");
+        if msg.get("method").is_some()
+            && (msg.get("id") == Some(&Value::Null)
+                || (strict_envelope
+                    && (msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+                        || !matches!(
+                            msg.get("id"),
+                            None | Some(Value::String(_) | Value::Number(_))
+                        ))))
+        {
+            return Some(error_response(
+                Value::Null,
+                errors::INVALID_REQUEST,
+                "invalid request envelope",
+                None,
+            ));
+        }
         let method = match msg.get("method").and_then(|m| m.as_str()) {
             Some(m) => m.to_string(),
             None => {
@@ -757,12 +1153,33 @@ impl AcpDispatcher {
         // JSON-RPC: notifications (no id) never receive a response.
         let is_request = msg.get("id").is_some();
         let id = msg.get("id").cloned().unwrap_or(Value::Null);
+        if self.require_initialize
+            && !self.initialized.load(Ordering::SeqCst)
+            && method != "initialize"
+        {
+            if is_request {
+                return Some(error_response(
+                    id,
+                    errors::INVALID_REQUEST,
+                    "server not initialized",
+                    None,
+                ));
+            }
+            return None;
+        }
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
         let reply = match method.as_str() {
             "initialize" => Some(self.handle_initialize(id, params)),
             "session/new" => Some(self.handle_session_new(id, params, outbound).await),
-            "session/load" => self.handle_session_load(id, params, outbound).await,
+            "session/load" => self.handle_session_load(id, params, outbound, false).await,
+            "session/resume" if self.is_v2() => {
+                self.handle_session_load(id, params, outbound, true).await
+            }
+            "session/list" if self.is_v2() => Some(self.handle_session_list(id, params)),
+            "session/set_config_option" if self.is_v2() => {
+                Some(self.handle_set_config_option(id, params, outbound).await)
+            }
             "session/prompt" => {
                 self.handle_session_prompt(id, params, outbound, is_request, connection_turns)
                     .await
@@ -798,19 +1215,72 @@ impl AcpDispatcher {
                     .any(|v| v.as_str() == Some(EXTENSION_UPDATE_METHOD))
             })
             .unwrap_or(false);
+        let negotiated: i64 = match params.get("protocolVersion") {
+            None | Some(Value::Null) => ACP_PROTOCOL_VERSION,
+            Some(Value::Number(n)) => match n.as_i64() {
+                Some(v) if v >= ACP_PROTOCOL_VERSION_V2 => ACP_PROTOCOL_VERSION_V2,
+                Some(1) => ACP_PROTOCOL_VERSION,
+                _ => {
+                    return error_response(
+                        id,
+                        errors::UNSUPPORTED_PROTOCOL_VERSION,
+                        "unsupported protocol version",
+                        Some(json!({"supportedVersions": [1, 2]})),
+                    )
+                }
+            },
+            Some(Value::String(s)) => match s.parse::<i64>() {
+                Ok(v) if v >= ACP_PROTOCOL_VERSION_V2 => ACP_PROTOCOL_VERSION_V2,
+                Ok(1) => ACP_PROTOCOL_VERSION,
+                _ => {
+                    return error_response(
+                        id,
+                        errors::UNSUPPORTED_PROTOCOL_VERSION,
+                        "unsupported protocol version",
+                        Some(json!({"supportedVersions": [1, 2]})),
+                    )
+                }
+            },
+            Some(_) => {
+                return error_response(
+                    id,
+                    errors::UNSUPPORTED_PROTOCOL_VERSION,
+                    "unsupported protocol version",
+                    Some(json!({"supportedVersions": [1, 2]})),
+                )
+            }
+        };
+        // Source-backed dispatchers (WebSocket /api/acp) only implement v1
+        // semantics today; cap negotiation at v1 so clients never negotiate v2
+        // features (steering, configOptions, session/list) that aren't wired.
+        let negotiated = if self.session_source.is_some() {
+            ACP_PROTOCOL_VERSION
+        } else {
+            negotiated
+        };
         self.client_extensions
             .store(extensions, std::sync::atomic::Ordering::Relaxed);
+        self.negotiated_version.store(negotiated, Ordering::SeqCst);
+        self.initialized.store(true, Ordering::SeqCst);
         let mut capabilities = json!({"loadSession": self.store.is_some()});
-        if extensions {
+        if negotiated >= ACP_PROTOCOL_VERSION_V2 {
+            capabilities["sessionCapabilities"] = json!({"list": {}, "resume": {}});
+        }
+        if extensions && negotiated == ACP_PROTOCOL_VERSION {
             capabilities["_meta"] = json!({"hypercode": {"extensions": [EXTENSION_UPDATE_METHOD]}});
         }
-        response(
-            id,
-            json!({
-                "protocolVersion": ACP_PROTOCOL_VERSION,
-                "agentCapabilities": capabilities
-            }),
-        )
+        let mut result = json!({
+            "protocolVersion": negotiated,
+            "agentCapabilities": capabilities,
+            "agentInfo": {
+                "name": "hypercode",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        });
+        if !self.available_models.is_empty() {
+            result["availableModels"] = json!(self.available_models);
+        }
+        response(id, result)
     }
 
     async fn handle_session_new(&self, id: Value, params: Value, outbound: &AcpOutbound) -> Value {
@@ -825,11 +1295,29 @@ impl AcpDispatcher {
         };
         if let Some(source) = &self.session_source {
             return match source.create(&cwd).await {
-                Ok((session_id, _attached)) => response(id, json!({"sessionId": session_id})),
+                Ok((session_id, _attached)) => {
+                    if self.is_v2() {
+                        response(
+                            id,
+                            json!({
+                                "sessionId": session_id,
+                                "configOptions": self.build_config_options(
+                                    "",
+                                    crate::agent::ApprovalMode::SmartSandbox
+                                ),
+                                "modes": Self::build_modes(crate::agent::ApprovalMode::SmartSandbox)
+                            }),
+                        )
+                    } else {
+                        response(id, json!({"sessionId": session_id}))
+                    }
+                }
                 Err(e) => error_response(id, errors::INTERNAL_ERROR, &e, None),
             };
         }
         let mut agent = (self.factory)(cwd.clone());
+        let current_model = agent.model().to_string();
+        let current_mode = agent.approval_mode();
         let session_id = uuid::Uuid::new_v4().to_string();
         // Persist the session so it stays resumable (CLI and ACP alike).
         if let Some(store) = &self.store {
@@ -837,7 +1325,7 @@ impl AcpDispatcher {
             let record = crate::session::PersistedSession {
                 id: session_id.clone(),
                 title: "ACP session".to_string(),
-                model: String::new(),
+                model: current_model.clone(),
                 workspace: cwd.display().to_string(),
                 status: crate::session::SessionStatus::Active,
                 pending_approval: None,
@@ -848,12 +1336,16 @@ impl AcpDispatcher {
             let _ = store.upsert_session(&record);
             agent.set_session_store(Some(store.clone()), Some(session_id.clone()));
         }
+        let steer_queue: Arc<Mutex<std::collections::VecDeque<String>>> =
+            Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        agent = agent.with_steer_queue(steer_queue.clone());
         // Attach the event sink so streaming updates reach the client.
-        agent.set_event_sink(AcpEventSink::new(
+        agent.set_event_sink(AcpEventSink::new_versioned(
             outbound.clone(),
             session_id.clone(),
             self.client_extensions
                 .load(std::sync::atomic::Ordering::Relaxed),
+            self.negotiated_version.load(Ordering::SeqCst),
         ));
         // Attach the approval handler so permission requests reach the client.
         agent.set_approval_handler(AcpApprovalHandler::new(
@@ -863,15 +1355,35 @@ impl AcpDispatcher {
             self.next_permission_id.clone(),
             self.permission_timeout,
         ));
+        let mut meta = serde_json::Map::new();
+        if let Some(patch) = params.get("_meta") {
+            apply_meta_patch(&mut meta, patch);
+        }
         let session = Arc::new(AcpSession {
             agent: tokio::sync::Mutex::new(agent),
             turn: TurnHandle::new(),
+            meta: Mutex::new(meta),
+            steer_queue,
+            cwd: cwd.clone(),
         });
         self.sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(session_id.clone(), session);
-        response(id, json!({"sessionId": session_id}))
+        if self.is_v2() {
+            let note = available_commands_notification(&session_id, &cwd);
+            let _ = outbound.try_send(note.to_string());
+            response(
+                id,
+                json!({
+                    "sessionId": session_id,
+                    "configOptions": self.build_config_options(&current_model, current_mode),
+                    "modes": Self::build_modes(current_mode)
+                }),
+            )
+        } else {
+            response(id, json!({"sessionId": session_id}))
+        }
     }
 
     async fn handle_session_load(
@@ -879,6 +1391,7 @@ impl AcpDispatcher {
         id: Value,
         params: Value,
         outbound: &AcpOutbound,
+        is_resume: bool,
     ) -> Option<Value> {
         let session_id = match params.get("sessionId").and_then(|v| v.as_str()) {
             Some(s) => s.to_string(),
@@ -891,8 +1404,34 @@ impl AcpDispatcher {
                 ))
             }
         };
-        let cwd = match params.get("cwd").and_then(|v| v.as_str()) {
-            Some(c) => c,
+        let replay_from = params
+            .get("replayFrom")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let explicit_cwd = params.get("cwd").and_then(|v| v.as_str());
+        let cwd = match explicit_cwd {
+            Some(c) => match self.confine_cwd(c) {
+                Ok(p) => p,
+                Err(msg) => return Some(error_response(id, errors::INVALID_PARAMS, &msg, None)),
+            },
+            None if is_resume => {
+                // session/resume: cwd is optional; use the persisted session's
+                // workspace (or the server workspace root if none exists) and
+                // fail closed if that workspace is missing or no longer allowed.
+                let persisted_ws = self
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.get_session(&session_id).ok().flatten())
+                    .map(|record| record.workspace);
+                let candidate =
+                    persisted_ws.unwrap_or_else(|| self.workspace_root.display().to_string());
+                match self.confine_cwd(&candidate) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        return Some(error_response(id, errors::INVALID_PARAMS, &msg, None))
+                    }
+                }
+            }
             None => {
                 return Some(error_response(
                     id,
@@ -901,10 +1440,6 @@ impl AcpDispatcher {
                     None,
                 ))
             }
-        };
-        let cwd = match self.confine_cwd(cwd) {
-            Ok(p) => p,
-            Err(msg) => return Some(error_response(id, errors::INVALID_PARAMS, &msg, None)),
         };
         if let Some(source) = &self.session_source {
             return match source.load(&session_id, &cwd).await {
@@ -919,6 +1454,7 @@ impl AcpDispatcher {
                             None,
                         ));
                     };
+                    let mut replayed = 0usize;
                     for msg in history {
                         let kind = match msg.role {
                             MessageRole::User => "user_message_chunk",
@@ -927,14 +1463,41 @@ impl AcpDispatcher {
                             }
                             _ => continue,
                         };
+                        if replayed < replay_from {
+                            replayed += 1;
+                            continue;
+                        }
+                        replayed += 1;
                         let note = chunk_notification(&session_id, kind, &msg.content);
                         if outbound.send(note.to_string()).await.is_err() {
                             return None;
                         }
                     }
-                    Some(response(id, json!({})))
+                    if self.is_v2() {
+                        let note = notification(
+                            "session/update",
+                            json!({
+                                "sessionId": session_id,
+                                "update": { "sessionUpdate": "replay_complete" }
+                            }),
+                        );
+                        if outbound.send(note.to_string()).await.is_err() {
+                            return None;
+                        }
+                        let note = available_commands_notification(&session_id, &cwd);
+                        let _ = outbound.try_send(note.to_string());
+                        Some(response(
+                            id,
+                            json!({
+                                "configOptions": self.build_config_options("", crate::agent::ApprovalMode::SmartSandbox),
+                                "modes": Self::build_modes(crate::agent::ApprovalMode::SmartSandbox)
+                            }),
+                        ))
+                    } else {
+                        Some(response(id, json!({})))
+                    }
                 }
-                Err(e) => Some(error_response(id, errors::INVALID_PARAMS, &e, None)),
+                Err(e) => Some(error_response(id, self.unknown_session_code(), &e, None)),
             };
         }
 
@@ -964,12 +1527,12 @@ impl AcpDispatcher {
                 ))
             }
         };
-        match store.get_session(&session_id) {
-            Ok(Some(_)) => {}
+        let persisted_record = match store.get_session(&session_id) {
+            Ok(Some(rec)) => rec,
             Ok(None) => {
                 return Some(error_response(
                     id,
-                    errors::INVALID_PARAMS,
+                    self.unknown_session_code(),
                     &format!("session '{session_id}' not found"),
                     None,
                 ))
@@ -982,18 +1545,45 @@ impl AcpDispatcher {
                     None,
                 ))
             }
+        };
+
+        if self.is_v2() && self.confine_cwd(&persisted_record.workspace).is_err() {
+            return Some(error_response(
+                id,
+                errors::INVALID_PARAMS,
+                "saved session workspace is not allowed",
+                None,
+            ));
         }
 
         // Replaying to the CLIENT is not enough: the agent itself must carry
         // the restored conversation or the next prompt starts from nothing.
-        let mut agent = (self.factory)(cwd);
+        let mut agent = (self.factory)(cwd.clone());
+        if !persisted_record.model.is_empty() {
+            agent.set_model(persisted_record.model.clone());
+        }
+        if self.is_v2() {
+            if let Some(ui_json) = &persisted_record.ui_state_json {
+                if let Ok(state) = serde_json::from_str::<Value>(ui_json) {
+                    if let Some(mode_str) = state.get("approval_mode").and_then(|v| v.as_str()) {
+                        if let Some(mode) = parse_approval_mode_id(mode_str) {
+                            agent.set_approval_mode(mode);
+                        }
+                    }
+                }
+            }
+        }
         agent.set_session_store(Some(store.clone()), Some(session_id.clone()));
+        let steer_queue: Arc<Mutex<std::collections::VecDeque<String>>> =
+            Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        agent = agent.with_steer_queue(steer_queue.clone());
         // Attach the event sink so streaming updates reach the client.
-        agent.set_event_sink(AcpEventSink::new(
+        agent.set_event_sink(AcpEventSink::new_versioned(
             outbound.clone(),
             session_id.clone(),
             self.client_extensions
                 .load(std::sync::atomic::Ordering::Relaxed),
+            self.negotiated_version.load(Ordering::SeqCst),
         ));
         // Attach the approval handler so permission requests reach the client.
         agent.set_approval_handler(AcpApprovalHandler::new(
@@ -1028,11 +1618,21 @@ impl AcpDispatcher {
                     ));
                 }
             }
+            let mut meta = sessions
+                .get(&session_id)
+                .and_then(|existing| existing.meta.lock().ok().map(|m| m.clone()))
+                .unwrap_or_default();
+            if let Some(patch) = params.get("_meta") {
+                apply_meta_patch(&mut meta, patch);
+            }
             sessions.insert(
                 session_id.clone(),
                 Arc::new(AcpSession {
                     agent: tokio::sync::Mutex::new(agent),
                     turn: TurnHandle::new(),
+                    meta: Mutex::new(meta),
+                    steer_queue,
+                    cwd: cwd.clone(),
                 }),
             );
         }
@@ -1044,6 +1644,7 @@ impl AcpDispatcher {
         match store.list_steps(&session_id) {
             Ok(steps) => {
                 if let Some(step) = steps.last() {
+                    let mut replayed = 0usize;
                     for msg in &step.messages {
                         let kind = match msg.role {
                             MessageRole::User => "user_message_chunk",
@@ -1052,6 +1653,11 @@ impl AcpDispatcher {
                             }
                             _ => continue,
                         };
+                        if replayed < replay_from {
+                            replayed += 1;
+                            continue;
+                        }
+                        replayed += 1;
                         let note = chunk_notification(&session_id, kind, &msg.content);
                         if outbound.send(note.to_string()).await.is_err() {
                             return None; // the client went away
@@ -1068,7 +1674,260 @@ impl AcpDispatcher {
                 ))
             }
         }
-        Some(response(id, json!({})))
+        if self.is_v2() {
+            let note = notification(
+                "session/update",
+                json!({
+                    "sessionId": session_id,
+                    "update": { "sessionUpdate": "replay_complete" }
+                }),
+            );
+            if outbound.send(note.to_string()).await.is_err() {
+                return None;
+            }
+            let note = available_commands_notification(&session_id, &cwd);
+            let _ = outbound.try_send(note.to_string());
+            // Read the live agent's model/mode for the v2 response.
+            let (config_options, modes) = {
+                let session = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&session_id)
+                    .cloned();
+                match session {
+                    Some(session) => match session.agent.try_lock() {
+                        Ok(agent) => (
+                            self.build_config_options(agent.model(), agent.approval_mode()),
+                            Self::build_modes(agent.approval_mode()),
+                        ),
+                        Err(_) => (
+                            self.build_config_options("", crate::agent::ApprovalMode::SmartSandbox),
+                            Self::build_modes(crate::agent::ApprovalMode::SmartSandbox),
+                        ),
+                    },
+                    None => (
+                        self.build_config_options("", crate::agent::ApprovalMode::SmartSandbox),
+                        Self::build_modes(crate::agent::ApprovalMode::SmartSandbox),
+                    ),
+                }
+            };
+            Some(response(
+                id,
+                json!({ "configOptions": config_options, "modes": modes }),
+            ))
+        } else {
+            Some(response(id, json!({})))
+        }
+    }
+
+    async fn handle_set_config_option(
+        &self,
+        id: Value,
+        params: Value,
+        outbound: &AcpOutbound,
+    ) -> Value {
+        let session_id = match params.get("sessionId").and_then(|v| v.as_str()) {
+            Some(s) => s.to_string(),
+            None => return error_response(id, errors::INVALID_PARAMS, "missing sessionId", None),
+        };
+        let config_id = match params.get("configId").and_then(|v| v.as_str()) {
+            Some(s) => s.to_string(),
+            None => return error_response(id, errors::INVALID_PARAMS, "missing configId", None),
+        };
+        let value = match params.get("value").and_then(|v| v.as_str()) {
+            Some(s) => s.to_string(),
+            None => return error_response(id, errors::INVALID_PARAMS, "missing value", None),
+        };
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&session_id)
+            .cloned();
+        let Some(session) = session else {
+            return error_response(
+                id,
+                self.unknown_session_code(),
+                &format!("session '{session_id}' not found"),
+                None,
+            );
+        };
+        let mut agent = match session.agent.try_lock() {
+            Ok(agent) => agent,
+            Err(_) => {
+                return error_response(id, errors::SERVER_ERROR_BUSY, "session is busy", None)
+            }
+        };
+        match config_id.as_str() {
+            "model" => {
+                if value.trim().is_empty() {
+                    return error_response(id, errors::INVALID_PARAMS, "empty model", None);
+                }
+                agent.set_model(value);
+            }
+            "mode" => match parse_approval_mode_id(&value) {
+                Some(mode) => agent.set_approval_mode(mode),
+                None => {
+                    return error_response(
+                        id,
+                        errors::INVALID_PARAMS,
+                        &format!("unknown approval mode: {value}"),
+                        None,
+                    )
+                }
+            },
+            other => {
+                return error_response(
+                    id,
+                    errors::INVALID_PARAMS,
+                    &format!("unknown configId: {other}"),
+                    None,
+                )
+            }
+        }
+        if let Some(patch) = params.get("_meta") {
+            if let Ok(mut meta) = session.meta.lock() {
+                apply_meta_patch(&mut meta, patch);
+            }
+        }
+        let updated_model = agent.model().to_string();
+        let updated_mode = agent.approval_mode();
+        let config_options = self.build_config_options(&updated_model, updated_mode);
+        let modes = Self::build_modes(updated_mode);
+        drop(agent);
+        // Persist updated model and approval_mode so session/resume restores them.
+        if let Some(store) = &self.store {
+            if let Ok(Some(mut record)) = store.get_session(&session_id) {
+                record.model = updated_model;
+                let mut ui_state = record
+                    .ui_state_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<serde_json::Map<String, Value>>(s).ok())
+                    .unwrap_or_default();
+                ui_state.insert(
+                    "approval_mode".to_string(),
+                    Value::String(crate::config::approval_mode_to_str(updated_mode).to_string()),
+                );
+                record.ui_state_json = Some(Value::Object(ui_state).to_string());
+                record.updated_at = chrono::Utc::now();
+                let _ = store.upsert_session(&record);
+            }
+        }
+        let note = notification(
+            "session/update",
+            json!({
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": config_options
+                }
+            }),
+        );
+        let _ = outbound.try_send(note.to_string());
+        response(
+            id,
+            json!({ "configOptions": config_options, "modes": modes }),
+        )
+    }
+
+    fn handle_session_list(&self, id: Value, params: Value) -> Value {
+        let cwd_filter = match params.get("cwd").and_then(|v| v.as_str()) {
+            Some(raw) => match self.confine_cwd(raw) {
+                Ok(p) => Some(p.display().to_string()),
+                Err(msg) => return error_response(id, errors::INVALID_PARAMS, &msg, None),
+            },
+            None => None,
+        };
+        let allowed_roots: Vec<PathBuf> = self
+            .workspace_root
+            .canonicalize()
+            .map(|root| {
+                let mut roots = vec![root.clone()];
+                roots.extend(registered_worktrees(&root));
+                roots
+            })
+            .unwrap_or_default();
+        let is_allowed_workspace = |ws: &str| -> bool {
+            if allowed_roots.is_empty() {
+                return false;
+            }
+            let p = Path::new(ws);
+            let canonical = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            allowed_roots.iter().any(|r| r == &canonical)
+        };
+        let limit = params
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize);
+        let mut sessions: Vec<Value> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(store) = &self.store {
+            if let Ok(entries) = store.list_sessions(cwd_filter.as_deref(), None) {
+                for entry in entries {
+                    if cwd_filter.is_none() && !is_allowed_workspace(&entry.workspace) {
+                        continue;
+                    }
+                    seen.insert(entry.id.clone());
+                    let mut obj = json!({
+                        "sessionId": entry.id,
+                        "cwd": entry.workspace,
+                        "title": entry.title,
+                        "updatedAt": entry.updated_at.to_rfc3339()
+                    });
+                    if let Some(session) = self
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&entry.id)
+                    {
+                        if let Ok(meta) = session.meta.lock() {
+                            if !meta.is_empty() {
+                                obj["_meta"] = Value::Object(meta.clone());
+                            }
+                        }
+                    }
+                    sessions.push(obj);
+                }
+            }
+        }
+        // Active in-memory sessions not already listed (e.g. no store).
+        let snapshot: Vec<(String, Arc<AcpSession>)> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (session_id, session) in snapshot {
+            if seen.contains(&session_id) {
+                continue;
+            }
+            let ws = session.cwd.display().to_string();
+            if let Some(filter) = &cwd_filter {
+                if ws != *filter {
+                    continue;
+                }
+            } else if !is_allowed_workspace(&ws) {
+                continue;
+            }
+            let mut obj = json!({
+                "sessionId": session_id,
+                "cwd": ws,
+                "title": "ACP session",
+                "updatedAt": chrono::Utc::now().to_rfc3339()
+            });
+            if let Ok(meta) = session.meta.lock() {
+                if !meta.is_empty() {
+                    obj["_meta"] = Value::Object(meta.clone());
+                }
+            }
+            sessions.push(obj);
+        }
+        if let Some(limit) = limit {
+            sessions.truncate(limit);
+        }
+        response(id, json!({ "sessions": sessions }))
     }
 
     async fn handle_session_cancel(&self, params: Value) {
@@ -1089,6 +1948,14 @@ impl AcpDispatcher {
             .get(session_id)
             .cloned();
         if let Some(session) = session {
+            // Clear any steering queued before cancellation atomically with
+            // cancelling the active token so only prompts submitted AFTER
+            // `session/cancel` can start a fresh turn.
+            let mut queue = session
+                .steer_queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            queue.clear();
             session.turn.cancel_active();
         }
     }
@@ -1118,7 +1985,7 @@ impl AcpDispatcher {
             let Some(attached) = source.resolve(&session_id).await else {
                 return Some(error_response(
                     id,
-                    errors::INVALID_PARAMS,
+                    self.unknown_session_code(),
                     &format!("session '{session_id}' not found"),
                     None,
                 ));
@@ -1145,11 +2012,12 @@ impl AcpDispatcher {
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(session_id.clone(), token.clone());
             let outbound = outbound.clone();
-            let sink = Arc::new(AcpEventSink::new(
+            let sink = Arc::new(AcpEventSink::new_versioned(
                 outbound.clone(),
                 session_id.clone(),
                 self.client_extensions
                     .load(std::sync::atomic::Ordering::Relaxed),
+                self.negotiated_version.load(Ordering::SeqCst),
             ));
             let handler = Arc::new(AcpApprovalHandler::new(
                 outbound.clone(),
@@ -1201,7 +2069,7 @@ impl AcpDispatcher {
         let Some(session) = session else {
             return Some(error_response(
                 id,
-                errors::INVALID_PARAMS,
+                self.unknown_session_code(),
                 &format!("session '{session_id}' not found"),
                 None,
             ));
@@ -1215,6 +2083,342 @@ impl AcpDispatcher {
                 "empty prompt",
                 None,
             ));
+        }
+
+        if let Some(patch) = params.get("_meta") {
+            if let Ok(mut meta) = session.meta.lock() {
+                apply_meta_patch(&mut meta, patch);
+            }
+        }
+
+        if self.is_v2() {
+            let message_id = format!("msg_{}", uuid::Uuid::new_v4());
+            // Serialize busy check + steer enqueue under `steer_queue` mutex so
+            // a steer can never land between the worker's final drain and
+            // `turn.end()`.
+            let claimed_token = {
+                let mut queue = session
+                    .steer_queue
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                match session.turn.begin() {
+                    Some(token) => Some(token),
+                    None => {
+                        queue.push_back(prompt.clone());
+                        None
+                    }
+                }
+            };
+            let Some(token) = claimed_token else {
+                // A turn is already running: steered atomically above.
+                let note = notification(
+                    "session/update",
+                    json!({
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "messageId": message_id,
+                            "content": {"type": "text", "text": prompt}
+                        }
+                    }),
+                );
+                let _ = outbound.try_send(note.to_string());
+                return Some(response(id, json!({"messageId": message_id})));
+            };
+            // Track this turn's token so connection close cancels it cleanly.
+            connection_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session_id.clone(), token.clone());
+            // Idle: announce running, then spawn the turn and return at once.
+            let note = notification(
+                "session/update",
+                json!({
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "state_update",
+                        "state": "running",
+                        "messageId": message_id
+                    }
+                }),
+            );
+            let _ = outbound.try_send(note.to_string());
+            let outbound = outbound.clone();
+            let session_id_for_task = session_id.clone();
+            let connection_turns = connection_turns.clone();
+            tokio::spawn(async move {
+                struct TurnGuard {
+                    session: Arc<AcpSession>,
+                    connection_turns: Arc<Mutex<HashMap<String, CancellationToken>>>,
+                    session_id: String,
+                    active: bool,
+                }
+                impl Drop for TurnGuard {
+                    fn drop(&mut self) {
+                        if self.active {
+                            // Remove the connection registration BEFORE releasing
+                            // the turn so a new turn's token can never be deleted
+                            // by an exiting guard.
+                            if let Ok(mut map) = self.connection_turns.lock() {
+                                map.remove(&self.session_id);
+                            }
+                            self.session.turn.end();
+                        }
+                    }
+                }
+                let mut guard = TurnGuard {
+                    session: session.clone(),
+                    connection_turns: connection_turns.clone(),
+                    session_id: session_id_for_task.clone(),
+                    active: true,
+                };
+                let mut current_prompt = prompt;
+                let mut current_token = token;
+                let mut accumulated_steps: usize = 0;
+                let mut accumulated_usage = hyperinfer_core::Usage::default();
+                loop {
+                    let mut agent = session.agent.lock().await;
+                    let mut outcome = agent
+                        .run_turn_with_cancel(current_prompt, current_token.clone())
+                        .await;
+                    // Drain any steering that arrived as the turn ended.
+                    while outcome.is_ok() && !current_token.is_cancelled() {
+                        let queued: Vec<String> = session
+                            .steer_queue
+                            .lock()
+                            .map(|mut q| q.drain(..).collect())
+                            .unwrap_or_default();
+                        if queued.is_empty() {
+                            break;
+                        }
+                        let follow_up = queued.join("\n");
+                        match agent
+                            .run_turn_with_cancel(follow_up, current_token.clone())
+                            .await
+                        {
+                            Ok(follow) => {
+                                if let Ok(first) = &mut outcome {
+                                    first.steps_taken += follow.steps_taken;
+                                    first.total_usage.input_tokens +=
+                                        follow.total_usage.input_tokens;
+                                    first.total_usage.output_tokens +=
+                                        follow.total_usage.output_tokens;
+                                }
+                            }
+                            Err(e) => outcome = Err(e),
+                        }
+                    }
+                    drop(agent);
+
+                    if let Ok(o) = &mut outcome {
+                        accumulated_steps += o.steps_taken;
+                        accumulated_usage.input_tokens += o.total_usage.input_tokens;
+                        accumulated_usage.output_tokens += o.total_usage.output_tokens;
+                        o.steps_taken = accumulated_steps;
+                        o.total_usage = accumulated_usage.clone();
+                    }
+
+                    // Pre-build terminal notifications so we can enqueue them
+                    // atomically before releasing `session.turn` (guaranteeing
+                    // `idle` always precedes any subsequent turn's `running`).
+                    let terminal_notes: Vec<String> = match &outcome {
+                        Ok(o) => vec![
+                            notification(
+                                "session/update",
+                                json!({
+                                    "sessionId": session_id_for_task,
+                                    "update": {
+                                        "sessionUpdate": "usage_update",
+                                        "usage": {
+                                            "inputTokens": o.total_usage.input_tokens,
+                                            "outputTokens": o.total_usage.output_tokens
+                                        }
+                                    }
+                                }),
+                            )
+                            .to_string(),
+                            notification(
+                                "session/update",
+                                json!({
+                                    "sessionId": session_id_for_task,
+                                    "update": {
+                                        "sessionUpdate": "state_update",
+                                        "state": "idle",
+                                        "stopReason": "end_turn",
+                                        "stepsTaken": o.steps_taken,
+                                        "usage": {
+                                            "inputTokens": o.total_usage.input_tokens,
+                                            "outputTokens": o.total_usage.output_tokens
+                                        }
+                                    }
+                                }),
+                            )
+                            .to_string(),
+                        ],
+                        Err(crate::agent::AgentError::Cancelled) => vec![notification(
+                            "session/update",
+                            json!({
+                                "sessionId": session_id_for_task,
+                                "update": {
+                                    "sessionUpdate": "state_update",
+                                    "state": "idle",
+                                    "stopReason": "cancelled"
+                                }
+                            }),
+                        )
+                        .to_string()],
+                        Err(crate::agent::AgentError::MaxStepsExceeded { .. }) => {
+                            vec![notification(
+                                "session/update",
+                                json!({
+                                    "sessionId": session_id_for_task,
+                                    "update": {
+                                        "sessionUpdate": "state_update",
+                                        "state": "idle",
+                                        "stopReason": "max_turn_requests"
+                                    }
+                                }),
+                            )
+                            .to_string()]
+                        }
+                        Err(crate::agent::AgentError::CostLimitExceeded {
+                            current_cost_usd,
+                            max_cost_usd,
+                        }) => vec![notification(
+                            "session/update",
+                            json!({
+                                "sessionId": session_id_for_task,
+                                "update": {
+                                    "sessionUpdate": "state_update",
+                                    "state": "idle",
+                                    "stopReason": "error",
+                                    "error": {
+                                        "kind": "cost_limit",
+                                        "message": format!("session cost ${current_cost_usd:.4} reached the ${max_cost_usd:.4} limit"),
+                                        "currentCostUsd": current_cost_usd,
+                                        "maxCostUsd": max_cost_usd
+                                    }
+                                }
+                            }),
+                        )
+                        .to_string()],
+                        Err(e) => vec![notification(
+                            "session/update",
+                            json!({
+                                "sessionId": session_id_for_task,
+                                "update": {
+                                    "sessionUpdate": "state_update",
+                                    "state": "idle",
+                                    "stopReason": "error",
+                                    "error": {"kind": "model_error", "message": e.to_string()}
+                                }
+                            }),
+                        )
+                        .to_string()],
+                    };
+
+                    // Atomically decide whether to continue with queued prompts
+                    // or release the turn. If the outbound channel is closed
+                    // (connection teardown), never restart a new turn.
+                    enum NextStep {
+                        ContinueSameTurn(String),
+                        StartFreshAfterCancel(String, CancellationToken),
+                        Finish { unsent_notes: Vec<String> },
+                    }
+                    let next_step = {
+                        let mut queue = session
+                            .steer_queue
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if outbound.is_closed() {
+                            queue.clear();
+                            if let Ok(mut map) = connection_turns.lock() {
+                                map.remove(&session_id_for_task);
+                            }
+                            guard.active = false;
+                            session.turn.end();
+                            NextStep::Finish {
+                                unsent_notes: Vec::new(),
+                            }
+                        } else if !queue.is_empty() && !current_token.is_cancelled() {
+                            let stranded: Vec<String> = queue.drain(..).collect();
+                            NextStep::ContinueSameTurn(stranded.join("\n"))
+                        } else if !queue.is_empty() && current_token.is_cancelled() {
+                            let stranded: Vec<String> = queue.drain(..).collect();
+                            let fresh_token = session.turn.reset_token();
+                            if let Ok(mut map) = connection_turns.lock() {
+                                map.insert(session_id_for_task.clone(), fresh_token.clone());
+                            }
+                            NextStep::StartFreshAfterCancel(stranded.join("\n"), fresh_token)
+                        } else {
+                            // Enqueue terminal `idle` into the FIFO channel
+                            // BEFORE releasing the turn so a pipelined prompt
+                            // can never enqueue `running` ahead of `idle`.
+                            let mut unsent_notes = Vec::new();
+                            for note in terminal_notes.iter() {
+                                if outbound.try_send(note.clone()).is_err() {
+                                    unsent_notes.push(note.clone());
+                                }
+                            }
+                            if unsent_notes.is_empty() {
+                                if let Ok(mut map) = connection_turns.lock() {
+                                    map.remove(&session_id_for_task);
+                                }
+                                guard.active = false;
+                                session.turn.end();
+                            }
+                            NextStep::Finish { unsent_notes }
+                        }
+                    };
+
+                    match next_step {
+                        NextStep::ContinueSameTurn(next_prompt) => {
+                            current_prompt = next_prompt;
+                            continue;
+                        }
+                        NextStep::StartFreshAfterCancel(next_prompt, fresh_token) => {
+                            for note in terminal_notes {
+                                let _ = outbound.send(note).await;
+                            }
+                            accumulated_steps = 0;
+                            accumulated_usage = hyperinfer_core::Usage::default();
+                            current_prompt = next_prompt;
+                            current_token = fresh_token;
+                            let running_note = notification(
+                                "session/update",
+                                json!({
+                                    "sessionId": session_id_for_task,
+                                    "update": {
+                                        "sessionUpdate": "state_update",
+                                        "state": "running"
+                                    }
+                                }),
+                            );
+                            let _ = outbound.send(running_note.to_string()).await;
+                        }
+                        NextStep::Finish { unsent_notes } => {
+                            if !unsent_notes.is_empty() {
+                                // Channel was transiently full: flush reliably
+                                // while still holding the turn, then release.
+                                for note in unsent_notes {
+                                    let _ = outbound.send(note).await;
+                                }
+                                let _queue = session
+                                    .steer_queue
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                if let Ok(mut map) = connection_turns.lock() {
+                                    map.remove(&session_id_for_task);
+                                }
+                                guard.active = false;
+                                session.turn.end();
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+            return Some(response(id, json!({"messageId": message_id})));
         }
 
         // Atomic busy claim; the token is fresh for every turn.
