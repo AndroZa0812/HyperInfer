@@ -149,6 +149,11 @@ pub static BUILTIN_SKILLS: &[BuiltinSkill] = &[
         description: "Author custom HyperCode skills, workflows, hooks, and gates",
         raw: include_str!("skills/create-hypercode-skill.md"),
     },
+    BuiltinSkill {
+        name: "add-mcp",
+        description: "Add, configure, and troubleshoot stdio and HTTP/SSE MCP servers in HyperCode (~/.hypercode/mcp.json and .hypercode/mcp.json)",
+        raw: include_str!("skills/add-mcp.md"),
+    },
 ];
 
 /// Descriptors for every built-in skill, in registry order.
@@ -207,28 +212,54 @@ pub fn user_skills_dir() -> Option<PathBuf> {
     user_hypercode_root().map(|root| root.join("skills"))
 }
 
-/// Read every skill file in a directory (sorted, frontmatter-parsed).
+/// Read every skill in a directory (sorted, frontmatter-parsed).
+///
+/// Supports both flat `<name>.md` files and Agent Skills / Antigravity / Claude
+/// Code directory layouts (`<name>/SKILL.md`).
 fn read_skill_dir(dir: &Path) -> Vec<SkillDescriptor> {
     let mut skills = Vec::new();
-    if dir.is_dir() {
-        let mut files = list_dir_files(dir);
-        files.sort();
-        for path in files {
-            if let Some(raw) = read_file_if_exists(&path) {
-                let fm = parse_frontmatter(&raw);
-                let name = fm.fields.get("name").cloned().unwrap_or_else(|| {
-                    path.file_stem()
+    if !dir.is_dir() {
+        return skills;
+    }
+
+    // Collect candidate (skill_file_path, fallback_name) pairs from flat files
+    // and `<subdir>/SKILL.md` directories, sorted deterministically.
+    let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+    for path in list_dir_files(dir) {
+        let fallback = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        candidates.push((path, fallback));
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let sub = entry.path();
+            if sub.is_dir() {
+                let skill_md = sub.join("SKILL.md");
+                if skill_md.is_file() {
+                    let fallback = sub
+                        .file_name()
                         .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default()
-                });
-                let description = fm.fields.get("description").cloned().unwrap_or_default();
-                skills.push(SkillDescriptor {
-                    name,
-                    description,
-                    path: path.clone(),
-                    body: fm.body,
-                });
+                        .unwrap_or_default();
+                    candidates.push((skill_md, fallback));
+                }
             }
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (path, fallback_name) in candidates {
+        if let Some(raw) = read_file_if_exists(&path) {
+            let fm = parse_frontmatter(&raw);
+            let name = fm.fields.get("name").cloned().unwrap_or(fallback_name);
+            let description = fm.fields.get("description").cloned().unwrap_or_default();
+            skills.push(SkillDescriptor {
+                name,
+                description,
+                path,
+                body: fm.body,
+            });
         }
     }
     skills
@@ -834,5 +865,40 @@ mod tests {
         assert!(listings
             .iter()
             .any(|l| l.skill.name == "create-hypercode-skill"));
+        assert!(listings
+            .iter()
+            .any(|l| l.skill.name == "add-mcp" && l.source == SkillSource::Builtin));
+    }
+
+    #[test]
+    fn test_read_skill_dir_supports_skill_md_subdirectories() {
+        let tmp = TempDir::new().unwrap();
+        let skills_dir = tmp.path().join(".hypercode/skills");
+        let nested = skills_dir.join("code-review");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(
+            nested.join("SKILL.md"),
+            "---\nname: code-review\ndescription: Thorough code review checklist\n---\n\nReview body.",
+        )
+        .unwrap();
+        // Fallback name from directory when frontmatter omits `name`.
+        let fallback_dir = skills_dir.join("dir-fallback");
+        fs::create_dir_all(&fallback_dir).unwrap();
+        fs::write(fallback_dir.join("SKILL.md"), "# Plain body").unwrap();
+        // Flat file alongside directory skills.
+        fs::write(
+            skills_dir.join("flat-skill.md"),
+            "---\nname: flat-skill\ndescription: Flat\n---\n\nFlat body.",
+        )
+        .unwrap();
+
+        let discovered = read_skill_dir(&skills_dir);
+        let names: Vec<&str> = discovered.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"code-review"), "names: {names:?}");
+        assert!(names.contains(&"dir-fallback"), "names: {names:?}");
+        assert!(names.contains(&"flat-skill"), "names: {names:?}");
+        let cr = discovered.iter().find(|s| s.name == "code-review").unwrap();
+        assert_eq!(cr.description, "Thorough code review checklist");
+        assert!(cr.body.contains("Review body."));
     }
 }

@@ -30,16 +30,18 @@ show the instructions are loaded.
 
 ## 2. Skills (.claude/skills/)
 
-Claude Code skills are markdown with frontmatter — the same shape
-HyperCode uses. For each `.claude/skills/<name>.md`:
+Claude Code skills are markdown with frontmatter — either flat
+`<name>.md` files or `<name>/SKILL.md` directories. HyperCode supports
+both layouts directly:
 
 ```
 mkdir -p .hypercode/skills
-cp .claude/skills/*.md .hypercode/skills/
+cp -r .claude/skills/* .hypercode/skills/
 ```
 
 - Keep the `name:` and `description:` frontmatter fields as-is; if a
-  file has no frontmatter, add it (the file stem is used as fallback).
+  file has no frontmatter, add it (the file stem or directory name is
+  used as fallback).
 - Body stays unchanged — it is plain markdown instructions.
 - Verify with `/skills`: migrated skills appear as `[project]` entries.
 - User-level skills (`~/.claude/skills/`) go to `~/.hypercode/skills/`
@@ -58,16 +60,31 @@ Claude Code commands (`/<name>.md` files) have no direct 1:1 target:
 
 ## 4. MCP servers (.mcp.json)
 
-`{"mcpServers": {...}}` carries over unchanged — project scope:
+Claude Code uses `{"mcpServers": { "<name>": { ... } }}`, whereas
+HyperCode uses a `servers` array in `{"catalog_mode": true, "servers": [...]}`
+(supporting `stdio`, `streamable_http`, `sse`, and `gateway` transports
+with `"auto_load": true` for parallel background startup):
 
-```
-mkdir -p .hypercode
-cp .mcp.json .hypercode/mcp.json
+```json
+{
+  "catalog_mode": true,
+  "servers": [
+    {
+      "name": "example",
+      "transport": { "type": "stdio", "command": "npx", "args": ["-y", "pkg"], "env": {} },
+      "enabled": true,
+      "auto_load": true
+    }
+  ]
+}
 ```
 
-User scope (`~/.claude.json` mcpServers) → `~/.hypercode/mcp.json`.
-Workspace entries override user entries with the same server name.
-Verify with `/mcp`.
+- Put personal/authenticated servers (`~/.claude.json` `mcpServers`) in
+  `~/.hypercode/mcp.json` (never commit secrets into `.hypercode/mcp.json`).
+- Project-scoped servers go in `.hypercode/mcp.json` (overrides
+  same-named user entries).
+- Load `$add-mcp` for full `streamable_http`/`sse` examples, then run
+  `/mcp reload` and `/mcp` to verify.
 
 ## 5. Hooks (settings.json hooks)
 

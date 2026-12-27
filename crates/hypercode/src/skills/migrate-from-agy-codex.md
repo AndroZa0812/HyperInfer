@@ -10,15 +10,22 @@ conventions. Apply only the sections for the tool you are leaving.
 
 ## 1. Antigravity (agy)
 
-- **Skills** — Antigravity keeps skills in
-  `~/.gemini/config/skills/` and `~/.agents/skills/` as markdown with
-  frontmatter; HyperCode uses the same shape:
-  - User-level (all projects): copy files to `~/.hypercode/skills/`.
+- **Skills** — Antigravity stores skills as `<name>/SKILL.md`
+  directories in `~/.gemini/config/skills/` and `~/.agents/skills/`.
+  HyperCode supports **both** `<name>/SKILL.md` directories and flat
+  `<name>.md` files natively:
+  - User-level (all projects): copy skill folders (or `.md` files) to
+    `~/.hypercode/skills/` (e.g. `cp -r ~/.gemini/config/skills/code-review ~/.hypercode/skills/`).
   - Project-level: copy to `.hypercode/skills/` in the repository.
-- **MCPs** — Antigravity stores server configs alongside its skill
-  dirs; export them as `{"mcpServers": {...}}` JSON into
-  `.hypercode/mcp.json` (project) or `~/.hypercode/mcp.json` (user).
-- Verify with `/skills` and `/mcp`.
+- **MCPs** — Antigravity stores MCP server configs in
+  `~/.gemini/antigravity/mcp_config.json` (`{"mcpServers": {...}}`).
+  HyperCode uses `{"catalog_mode": true, "servers": [...]}` in
+  `~/.hypercode/mcp.json` (user, recommended for servers with tokens)
+  or `.hypercode/mcp.json` (project). Convert each server entry into a
+  `servers` array item (supporting `stdio`, `streamable_http`, `sse`,
+  and `gateway` transports with `"auto_load": true` for non-blocking
+  parallel startup) — load `$add-mcp` for the full schema and examples.
+- Verify with `/skills` and `/mcp reload` followed by `/mcp`.
 
 ## 2. Codex
 
@@ -42,7 +49,9 @@ conventions. Apply only the sections for the tool you are leaving.
 - **.windsurf/workflows/** — each stepwise prompt becomes a
   `.hypercode/skills/<name>.md` (or a parameterized
   `.hypercode/workflows/<name>.toml` if it takes inputs).
-- **MCP servers** from Windsurf settings → `.hypercode/mcp.json`.
+- **MCP servers** from Windsurf settings → convert to HyperCode's
+  `{"catalog_mode": true, "servers": [...]}` format in
+  `~/.hypercode/mcp.json` or `.hypercode/mcp.json` (see `$add-mcp`).
 
 ## 4. OpenCode
 
@@ -61,14 +70,16 @@ allowed_tools:
 <agent system prompt>
 ```
 
-- Custom commands/skills → `.hypercode/skills/*.md`.
-- MCP servers from `opencode.json` → `.hypercode/mcp.json`.
+- Custom commands/skills → `.hypercode/skills/*.md` (or `<name>/SKILL.md`).
+- MCP servers from `opencode.json` → convert to HyperCode's
+  `{"catalog_mode": true, "servers": [...]}` format in
+  `~/.hypercode/mcp.json` or `.hypercode/mcp.json` (see `$add-mcp`).
 
 ## 5. Wrap-up (all tools)
 
 1. `/skills` — everything migrated appears, tagged `[project]` or
    `[user]`.
-2. `/mcp` — servers connect and tools list.
+2. `/mcp reload` then `/mcp` — servers connect in parallel and tools list.
 3. `/docs` — instructions are loaded into the system prompt.
 4. Remove the old config directories only after verifying each list.
 5. Deduplicate: if several tools defined near-identical rules, keep one
