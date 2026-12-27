@@ -190,6 +190,29 @@ impl WorkspaceContext {
             _ => {}
         }
 
+        let available_skills = crate::conventions::list_skills(&self.workspace_root);
+        if !available_skills.is_empty() {
+            out.push_str("\n## Available Skills\n");
+            out.push_str("If a skill matches the user's task, or the user explicitly references `$<name>`, call `use_skill` with that skill name BEFORE proceeding.\n");
+            out.push_str("<available_skills>\n");
+            for listing in &available_skills {
+                let source = match listing.source {
+                    crate::conventions::SkillSource::Project => "project",
+                    crate::conventions::SkillSource::User => "user",
+                    crate::conventions::SkillSource::Builtin => "built-in",
+                };
+                if listing.skill.description.is_empty() {
+                    out.push_str(&format!("- `{}` [{}]\n", listing.skill.name, source));
+                } else {
+                    out.push_str(&format!(
+                        "- `{}` [{}]: {}\n",
+                        listing.skill.name, source, listing.skill.description
+                    ));
+                }
+            }
+            out.push_str("</available_skills>\n");
+        }
+
         out
     }
 }
