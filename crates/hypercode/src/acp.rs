@@ -899,6 +899,10 @@ pub struct AcpDispatcher {
     permission_timeout: Duration,
     /// Shared session lookup (web mode); None keeps the private map.
     session_source: Option<Arc<dyn SessionSource>>,
+    /// Session IDs closed by this connection in `session_source` mode so
+    /// subsequent requests on the same connection treat them as closed until
+    /// explicitly re-loaded.
+    closed_sessions: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Whether the client advertised HyperCode's extension updates.
     client_extensions: Arc<std::sync::atomic::AtomicBool>,
     /// Models advertised to the client (ACP v2).
@@ -927,6 +931,7 @@ impl AcpDispatcher {
             next_permission_id: Arc::new(std::sync::atomic::AtomicI64::new(1)),
             permission_timeout: Duration::from_secs(600),
             session_source: None,
+            closed_sessions: Arc::new(Mutex::new(std::collections::HashSet::new())),
             client_extensions: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             available_models: Vec::new(),
             require_initialize: false,
@@ -1300,6 +1305,10 @@ impl AcpDispatcher {
         if let Some(source) = &self.session_source {
             return match source.create(&cwd).await {
                 Ok((session_id, _attached)) => {
+                    self.closed_sessions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&session_id);
                     if self.is_v2() {
                         response(
                             id,
@@ -1448,6 +1457,10 @@ impl AcpDispatcher {
         if let Some(source) = &self.session_source {
             return match source.load(&session_id, &cwd).await {
                 Ok(attached) => {
+                    self.closed_sessions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&session_id);
                     // Replay the live conversation before the response so a
                     // reconnecting client can resync.
                     let Some(history) = attached.runner.history().await else {
@@ -1951,6 +1964,10 @@ impl AcpDispatcher {
             token.cancel();
         }
         if let Some(source) = &self.session_source {
+            self.closed_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session_id.to_string());
             if let Some(attached) = source.resolve(session_id).await {
                 attached.turn.cancel_active();
             }
@@ -2024,6 +2041,19 @@ impl AcpDispatcher {
 
         // Shared-source mode (web): the live session comes from the web map.
         if let Some(source) = &self.session_source {
+            if self
+                .closed_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&session_id)
+            {
+                return Some(error_response(
+                    id,
+                    self.unknown_session_code(),
+                    &format!("session '{session_id}' not found"),
+                    None,
+                ));
+            }
             let Some(attached) = source.resolve(&session_id).await else {
                 return Some(error_response(
                     id,
@@ -2251,6 +2281,8 @@ impl AcpDispatcher {
                         }
                     }
                     let session_model = agent.model().to_string();
+                    let context_used =
+                        crate::context::estimate_messages_tokens(agent.history()) as u64;
                     drop(agent);
 
                     if let Ok(o) = &mut outcome {
@@ -2278,7 +2310,7 @@ impl AcpDispatcher {
                                         "sessionId": session_id_for_task,
                                         "update": {
                                             "sessionUpdate": "usage_update",
-                                            "used": total_tokens,
+                                            "used": context_used,
                                             "size": context_size
                                         }
                                     }),

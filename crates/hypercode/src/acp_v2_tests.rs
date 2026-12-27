@@ -825,3 +825,84 @@ async fn test_v2_session_close_cancels_and_removes_session() {
     let after = h.next_response().await;
     assert_eq!(after["error"]["code"], errors::SESSION_NOT_FOUND);
 }
+
+#[tokio::test]
+async fn test_session_close_detaches_attached_session() {
+    struct DummyRunner;
+    #[async_trait]
+    impl AttachedTurn for DummyRunner {
+        async fn run_turn_with_io(
+            &self,
+            _prompt: String,
+            _token: tokio_util::sync::CancellationToken,
+            _sink: Arc<dyn crate::agent::EventSink>,
+            _handler: Arc<dyn crate::agent::ApprovalHandler>,
+        ) -> Result<crate::agent::TurnOutcome, crate::agent::AgentError> {
+            Ok(crate::agent::TurnOutcome {
+                final_response: "ok".into(),
+                steps_taken: 1,
+                tool_calls_executed: 0,
+                total_usage: Usage::default(),
+                gate_results: Vec::new(),
+            })
+        }
+    }
+    struct DummySource {
+        session: AttachedSession,
+    }
+    #[async_trait]
+    impl SessionSource for DummySource {
+        async fn resolve(&self, id: &str) -> Option<AttachedSession> {
+            (id == "shared-1").then(|| self.session.clone())
+        }
+        async fn create(
+            &self,
+            _cwd: &std::path::Path,
+        ) -> Result<(String, AttachedSession), String> {
+            Ok(("shared-1".into(), self.session.clone()))
+        }
+        async fn load(&self, id: &str, _cwd: &std::path::Path) -> Result<AttachedSession, String> {
+            self.resolve(id).await.ok_or_else(|| "not found".into())
+        }
+    }
+
+    let workspace = tempfile::TempDir::new().unwrap();
+    let root = workspace.path().to_path_buf();
+    let source = Arc::new(DummySource {
+        session: AttachedSession {
+            turn: Arc::new(TurnHandle::new()),
+            runner: Arc::new(DummyRunner),
+        },
+    });
+    let dispatcher = Arc::new(AcpDispatcher::from_source(source, root.clone()));
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut inbound = ChannelInbound { rx: in_rx };
+        dispatcher
+            .serve(&mut inbound, AcpOutbound::new(out_tx))
+            .await;
+    });
+
+    in_tx
+        .send(request(json!(1), "session/close", json!({"sessionId": "shared-1"})).to_string())
+        .await
+        .unwrap();
+    let close_reply: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+    assert_eq!(close_reply["result"], json!({}));
+
+    // Subsequent prompt on the closed shared session is rejected on this connection.
+    in_tx
+        .send(
+            request(
+                json!(2),
+                "session/prompt",
+                json!({"sessionId": "shared-1", "prompt": [{"type": "text", "text": "hi"}]}),
+            )
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let prompt_reply: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+    assert_eq!(prompt_reply["error"]["code"], errors::INVALID_PARAMS);
+}
