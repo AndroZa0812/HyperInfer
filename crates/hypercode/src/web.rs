@@ -565,6 +565,12 @@ pub(crate) struct WebSession {
 }
 
 impl WebSession {
+    pub(crate) fn subagent_registry(
+        &self,
+    ) -> &Arc<std::sync::RwLock<crate::subagent_registry::SubagentRegistry>> {
+        self.agent.subagent_registry()
+    }
+
     fn build_session_detail(&self, pending_approvals: Vec<PendingApprovalInfo>) -> SessionDetail {
         let mut messages = self.messages.clone();
         let mut branch_infos = Vec::new();
@@ -973,6 +979,14 @@ impl WebServer {
             .route("/api/workflows", get(list_workflows_handler))
             .route("/api/workflows/{name}/run", post(run_workflow_handler))
             .route("/api/acp", get(acp_websocket_handler))
+            .route(
+                "/api/sessions/{id}/subagents",
+                get(crate::web_subagents::list_session_subagents_handler),
+            )
+            .route(
+                "/api/sessions/{id}/subagents/{subagent_id}",
+                get(crate::web_subagents::get_session_subagent_handler),
+            )
             .layer(middleware::from_fn_with_state(
                 self.state.clone(),
                 web_auth_middleware,

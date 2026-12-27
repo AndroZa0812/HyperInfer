@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use crate::agent::{AgentEvent, AgentPhase, ApprovalMode};
 use crate::line_editor::{EditorAction, LineEditor};
+use crate::subagent_registry::SubagentRegistry;
+use crate::tui_subagents::SubagentPanelState;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::sync::Arc;
 
 use crate::commands::filter_commands;
 
@@ -290,7 +293,7 @@ pub fn str_display_width(s: &str) -> usize {
 
 /// Truncate a string so its display width fits within `width`,
 /// appending `…` when characters were cut.
-fn truncate_to_width(s: &str, width: usize) -> String {
+pub fn truncate_to_width(s: &str, width: usize) -> String {
     if str_display_width(s) <= width {
         return s.to_string();
     }
@@ -1163,6 +1166,10 @@ pub struct TuiViewport {
     wrapped_cache: std::cell::RefCell<Option<(u16, u64, Vec<String>)>>,
     /// Current banner animation frame (0..=FINAL_BANNER_FRAME).
     pub banner_anim_frame: usize,
+    /// Subagent panel state (sidebar + inspector).
+    pub subagent_panel: SubagentPanelState,
+    /// Shared subagent registry for live status updates.
+    subagent_registry: Arc<std::sync::RwLock<SubagentRegistry>>,
 }
 
 impl TuiViewport {
@@ -1207,7 +1214,18 @@ impl TuiViewport {
             transcript_version: 0,
             wrapped_cache: std::cell::RefCell::new(None),
             banner_anim_frame: crate::tui_banner::FINAL_BANNER_FRAME,
+            subagent_panel: SubagentPanelState::new(),
+            subagent_registry: Arc::new(std::sync::RwLock::new(SubagentRegistry::new())),
         }
+    }
+
+    /// Set the shared subagent registry for live status updates.
+    pub fn with_subagent_registry(
+        mut self,
+        registry: Arc<std::sync::RwLock<SubagentRegistry>>,
+    ) -> Self {
+        self.subagent_registry = registry;
+        self
     }
 
     fn touch_transcript(&mut self) {
@@ -1501,6 +1519,15 @@ impl TuiViewport {
             if !segments.is_empty() {
                 let colored = format!("\x1b[36m{}\x1b[0m", segments.join(" · "));
                 lines.extend(wrap_ansi_line(&colored, self.size.cols as usize));
+            }
+        }
+
+        // Subagent running count badge.
+        if let Ok(reg) = self.subagent_registry.read() {
+            let running = reg.running_count();
+            if running > 0 {
+                let badge = format!("\x1b[35m│ subagents: {} running · Ctrl+B\x1b[0m", running);
+                lines.push(badge);
             }
         }
 
@@ -2302,6 +2329,63 @@ impl TuiViewport {
             }
         }
 
+        // Ctrl+B toggles the subagent sidebar (always available).
+        if key.code == KeyCode::Char('b') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.subagent_panel.toggle();
+            return EditorAction::Redraw;
+        }
+
+        // Subagent inspector scroll/navigation takes priority when open.
+        if self.subagent_panel.inspected_id.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.subagent_panel.close_inspector();
+                    return EditorAction::Redraw;
+                }
+                KeyCode::Up | KeyCode::PageUp => {
+                    let lines = if key.code == KeyCode::PageUp {
+                        self.available_transcript_rows().saturating_sub(1).max(1)
+                    } else {
+                        1
+                    };
+                    self.subagent_panel.scroll_up(lines);
+                    return EditorAction::Redraw;
+                }
+                KeyCode::Down | KeyCode::PageDown => {
+                    let lines = if key.code == KeyCode::PageDown {
+                        self.available_transcript_rows().saturating_sub(1).max(1)
+                    } else {
+                        1
+                    };
+                    self.subagent_panel.scroll_down(lines);
+                    return EditorAction::Redraw;
+                }
+                _ => {}
+            }
+        }
+
+        // Subagent sidebar navigation when visible and not inspecting.
+        if self.subagent_panel.visible && self.subagent_panel.inspected_id.is_none() {
+            let entries = self.subagent_registry.read().unwrap().list();
+            if !entries.is_empty() {
+                match key.code {
+                    KeyCode::Up if self.input_buffer.is_empty() => {
+                        self.subagent_panel.select_prev(entries.len());
+                        return EditorAction::Redraw;
+                    }
+                    KeyCode::Down if self.input_buffer.is_empty() => {
+                        self.subagent_panel.select_next(entries.len());
+                        return EditorAction::Redraw;
+                    }
+                    KeyCode::Enter if self.input_buffer.is_empty() => {
+                        self.subagent_panel.open_selected(&entries);
+                        return EditorAction::Redraw;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         // Esc cancels the running turn (tool, stream, or subagent wait). Open
         // overlays (palette, popup, completions) consume Esc above, so this
         // only fires when nothing else is open.
@@ -2510,6 +2594,39 @@ impl TuiViewport {
                 out.push('\n');
             }
             out.push_str(line);
+        }
+
+        // Subagent inspector (full view when drilling in).
+        if let Some(ref inspected_id) = self.subagent_panel.inspected_id {
+            if let Ok(reg) = self.subagent_registry.read() {
+                if let Some(entry) = reg.get(inspected_id) {
+                    let inspector_lines = crate::tui_subagents::render_subagent_inspector_lines(
+                        &entry,
+                        self.size.cols as usize,
+                    );
+                    out.push('\n');
+                    for line in &inspector_lines {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        // Subagent sidebar (when visible but not inspecting).
+        else if self.subagent_panel.visible {
+            if let Ok(reg) = self.subagent_registry.read() {
+                let entries = reg.list();
+                let sidebar_lines = crate::tui_subagents::render_subagent_sidebar_lines(
+                    &entries,
+                    self.subagent_panel.selected_index,
+                    self.size.cols as usize,
+                );
+                out.push('\n');
+                for line in &sidebar_lines {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
         }
 
         // Selection panel beneath the status strip.
@@ -5893,5 +6010,31 @@ mod tests {
             wrapped[steer_idx - 1].contains("─"),
             "separator line should appear before steer entry"
         );
+    }
+
+    #[test]
+    fn test_esc_closes_inspector_without_cancelling_turn() {
+        let mut vp = TuiViewport::new("test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_turn_running(true);
+        vp.subagent_panel.inspected_id = Some("sub-1".to_string());
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(action, EditorAction::Redraw);
+        assert!(vp.subagent_panel.inspected_id.is_none());
+        assert!(vp.busy);
+    }
+
+    #[test]
+    fn test_ctrl_b_toggles_subagent_panel() {
+        let mut vp = TuiViewport::new("test", TerminalSize { cols: 80, rows: 24 });
+        assert!(!vp.subagent_panel.visible);
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(action, EditorAction::Redraw);
+        assert!(vp.subagent_panel.visible);
+
+        let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(action, EditorAction::Redraw);
+        assert!(!vp.subagent_panel.visible);
     }
 }

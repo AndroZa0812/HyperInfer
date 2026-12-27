@@ -59,6 +59,7 @@ pub mod line_editor;
 pub mod mcp;
 pub mod output_filter;
 pub mod sandbox;
+pub mod subagent_registry;
 pub mod tool;
 pub mod tools;
 pub mod updater;
@@ -69,9 +70,11 @@ pub use providers::{run_providers_command, ProvidersCommand};
 pub mod tui;
 pub mod tui_banner;
 pub mod tui_markdown;
+pub mod tui_subagents;
 pub mod tui_syntax;
 pub mod web;
 pub(crate) mod web_mcp;
+pub(crate) mod web_subagents;
 
 pub use a2a::{
     A2aServer, A2aServerConfig, A2aStreamEvent, AgentAuthentication, AgentCapabilities, AgentCard,

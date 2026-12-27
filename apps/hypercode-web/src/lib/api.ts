@@ -24,6 +24,8 @@ import type {
 	SetModeResponse,
 	SessionDetail,
 	SessionSummary,
+	SubagentEntry,
+	SubagentSummary,
 	SwitchModelResponse,
 	UpdateConfigRequest,
 	VerifySessionResponse,
@@ -330,5 +332,15 @@ export const webApi = {
 		fetchJson<RenderWorkflowResponse>(
 			`/api/workflows/${encodeURIComponent(name)}/render`,
 			{ method: 'POST', body: JSON.stringify({ params }) }
+		),
+
+	// HYP-151 Part 3: Subagent visibility
+	listSessionSubagents: (sessionId: string) =>
+		fetchJson<SubagentSummary[]>(
+			`/api/sessions/${encodeURIComponent(sessionId)}/subagents`
+		),
+	getSessionSubagent: (sessionId: string, subagentId: string) =>
+		fetchJson<SubagentEntry>(
+			`/api/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(subagentId)}`
 		)
 };

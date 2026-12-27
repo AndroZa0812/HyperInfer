@@ -2822,7 +2822,8 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         let mut viewport = crate::tui::TuiViewport::new(
             "HyperCode — Provider-Agnostic Coding Agent Harness",
             term_size,
-        );
+        )
+        .with_subagent_registry(agent.subagent_registry().clone());
         viewport.set_approval_mode(agent.approval_mode());
         // Rebuild transcript from restored history if resuming
         if resumed {

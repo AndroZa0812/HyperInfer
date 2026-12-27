@@ -40,6 +40,52 @@ export interface SubagentStatusEntry {
 	updated_at: string;
 }
 
+// HYP-151 Part 3: Subagent visibility types (match crates/hypercode/src/subagent_registry.rs)
+export type SubagentStatus =
+	| { type: 'running' }
+	| { type: 'completed'; steps: number; is_error: boolean }
+	| { type: 'cancelled' };
+
+export type SubagentTranscriptItem =
+	| { type: 'prompt'; text: string }
+	| { type: 'assistant_text'; text: string }
+	| {
+			type: 'tool_call';
+			tool_call_id: string;
+			name: string;
+			target: string;
+			output: string | null;
+			is_error: boolean;
+			done: boolean;
+	  }
+	| { type: 'error'; message: string };
+
+export interface SubagentEntry {
+	id: string;
+	role: string;
+	profile: string;
+	model: string;
+	isolation: string;
+	status: SubagentStatus;
+	current_tool: string | null;
+	started_at_ms: number;
+	completed_at_ms: number | null;
+	transcript: SubagentTranscriptItem[];
+}
+
+export interface SubagentSummary {
+	id: string;
+	role: string;
+	profile: string;
+	model: string;
+	isolation: string;
+	status: string;
+	current_tool: string | null;
+	started_at_ms: number;
+	completed_at_ms: number | null;
+	transcript_len: number;
+}
+
 export interface PendingApprovalInfo {
 	approval_id: string;
 	/// ACP cards only: the tool-call id, used to clear cards resolved
