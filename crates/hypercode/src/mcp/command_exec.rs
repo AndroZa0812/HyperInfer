@@ -117,9 +117,14 @@ pub async fn execute_mcp_subcommand(agent: &mut Agent, sub: McpSubcommand) -> St
                     Err(e) => format!("Failed to reload '{}': {}", n, e),
                 }
             } else {
+                // Reload config from disk first so edits to mcp.json take effect
+                let server_count = agent.mcp_manager().reload_from_disk().await;
                 let results = agent.mcp_manager().reload_all().await;
                 agent.sync_mcp_tools().await;
-                let mut lines = vec!["Reloaded all servers:".to_string()];
+                let mut lines = vec![format!(
+                    "Reloaded MCP config from disk ({} server(s)) and reconnected all servers:",
+                    server_count
+                )];
                 for (n, result) in results {
                     match result {
                         Ok(count) => lines.push(format!("  {}: {} tools", n, count)),

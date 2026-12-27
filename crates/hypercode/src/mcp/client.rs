@@ -6,6 +6,7 @@ use crate::mcp::config_ops::{add_server, remove_server, set_catalog_mode, set_en
 use crate::mcp::tools::McpToolInfo;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -18,6 +19,12 @@ pub struct McpManager {
     loaded_skills: Arc<RwLock<HashSet<String>>>,
     http: reqwest::Client,
     timeout: Duration,
+    /// Set to true whenever a server connects, disconnects, or is reloaded.
+    /// The agent checks this before each turn and syncs tools if dirty.
+    mcp_tools_dirty: Arc<AtomicBool>,
+    /// Incremented whenever the server configuration changes (reload/remove/disable)
+    /// so in-flight background handshakes cannot restore superseded servers.
+    config_generation: Arc<AtomicU64>,
 }
 
 impl McpManager {
@@ -34,6 +41,8 @@ impl McpManager {
             loaded_skills: Arc::new(RwLock::new(HashSet::new())),
             http: reqwest::Client::new(),
             timeout: Duration::from_secs(30),
+            mcp_tools_dirty: Arc::new(AtomicBool::new(false)),
+            config_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -53,6 +62,8 @@ impl McpManager {
             loaded_skills: Arc::new(RwLock::new(HashSet::new())),
             http: reqwest::Client::new(),
             timeout: Duration::from_secs(30),
+            mcp_tools_dirty: Arc::new(AtomicBool::new(false)),
+            config_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -60,6 +71,27 @@ impl McpManager {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// Mark the tool registry as needing a sync (called after connect/disconnect/reload).
+    fn mark_dirty(&self) {
+        self.mcp_tools_dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// Check if the tool registry needs syncing.
+    pub fn is_dirty(&self) -> bool {
+        self.mcp_tools_dirty.load(Ordering::SeqCst)
+    }
+
+    /// Clear the dirty flag after syncing.
+    pub fn clear_dirty(&self) {
+        self.mcp_tools_dirty.store(false, Ordering::SeqCst);
+    }
+
+    /// Atomically take and clear the dirty flag so concurrent updates during sync
+    /// are not lost.
+    pub fn take_dirty(&self) -> bool {
+        self.mcp_tools_dirty.swap(false, Ordering::SeqCst)
     }
 
     /// Check if catalog mode is enabled.
@@ -127,7 +159,9 @@ impl McpManager {
     pub async fn remove_server(&self, name: &str) -> Result<bool, String> {
         let removed = remove_server(&self.config, &self.workspace_root, name).await?;
         if removed {
+            self.config_generation.fetch_add(1, Ordering::SeqCst);
             self.runtime.write().await.remove(name);
+            self.mark_dirty();
         }
         Ok(removed)
     }
@@ -136,26 +170,51 @@ impl McpManager {
     pub async fn set_enabled(&self, name: &str, enabled: bool) -> Result<(), String> {
         set_enabled(&self.config, &self.workspace_root, name, enabled).await?;
         if !enabled {
+            self.config_generation.fetch_add(1, Ordering::SeqCst);
             // Clear runtime state so disabled servers don't appear connected
             let mut rt = self.runtime.write().await;
             if let Some(entry) = rt.get_mut(name) {
                 entry.status = McpConnectionStatus::Disconnected;
                 entry.tools.clear();
             }
+            self.mark_dirty();
         }
         Ok(())
     }
 
     /// Connect to an MCP server and load its tools.
     pub async fn connect_server(&self, name: &str) -> Result<Vec<McpToolInfo>, String> {
-        let config = self.config.read().await;
-        let server = config
-            .servers
-            .iter()
-            .find(|s| s.name == name)
-            .ok_or(format!("Server '{}' not found", name))?
-            .clone();
-        connect_server(name, &server, &self.runtime, &self.http, self.timeout).await
+        let (server, generation) = {
+            let config = self.config.read().await;
+            let server = config
+                .servers
+                .iter()
+                .find(|s| s.name == name)
+                .ok_or(format!("Server '{}' not found", name))?
+                .clone();
+            (server, self.config_generation.load(Ordering::SeqCst))
+        };
+        let result = connect_server(name, &server, &self.runtime, &self.http, self.timeout).await;
+        if self.config_generation.load(Ordering::SeqCst) != generation {
+            let still_enabled = self
+                .config
+                .read()
+                .await
+                .servers
+                .iter()
+                .any(|s| s.name == name && s.enabled);
+            if !still_enabled {
+                let _ = disconnect_server(name, &self.runtime).await;
+                self.runtime.write().await.remove(name);
+                self.mark_dirty();
+                return Err(format!(
+                    "Server '{}' was removed or disabled while connecting",
+                    name
+                ));
+            }
+        }
+        self.mark_dirty();
+        result
     }
 
     /// Alias for connect_server.
@@ -190,7 +249,9 @@ impl McpManager {
 
     /// Disconnect from an MCP server.
     pub async fn disconnect_server(&self, name: &str) -> Result<(), String> {
-        disconnect_server(name, &self.runtime).await
+        let result = disconnect_server(name, &self.runtime).await;
+        self.mark_dirty();
+        result
     }
 
     /// Alias for disconnect_server.
@@ -215,6 +276,30 @@ impl McpManager {
             }
         }
         results
+    }
+
+    /// Reload the MCP configuration from disk.
+    /// Returns the number of servers in the reloaded config.
+    pub async fn reload_from_disk(&self) -> usize {
+        let new_config = McpFileConfig::load_for_workspace(&self.workspace_root);
+        let enabled_names: HashSet<String> = new_config
+            .servers
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.name.clone())
+            .collect();
+        let count = new_config.servers.len();
+        {
+            let mut config = self.config.write().await;
+            *config = new_config;
+        }
+        self.config_generation.fetch_add(1, Ordering::SeqCst);
+        self.runtime
+            .write()
+            .await
+            .retain(|name, _| enabled_names.contains(name));
+        self.mark_dirty();
+        count
     }
 
     /// Call a tool by its namespaced name.
