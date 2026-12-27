@@ -2580,6 +2580,21 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
                 available_models.push(m.clone());
             }
         }
+        // Best-effort bounded model discovery so ACP v2 clients (e.g. T3 Code)
+        // receive every model from configured local/cloud endpoints in their
+        // model picker without stalling startup when an endpoint is offline.
+        if let Ok(Ok(discovered)) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            crate::models::discover_models_from_config(&eff),
+        )
+        .await
+        {
+            for m in discovered {
+                if !m.id.is_empty() && !available_models.contains(&m.id) {
+                    available_models.push(m.id);
+                }
+            }
+        }
         let dispatcher = AcpDispatcher::new(factory, store, ws_context.workspace_root.clone())
             .with_available_models(available_models)
             .with_require_initialize(true);
