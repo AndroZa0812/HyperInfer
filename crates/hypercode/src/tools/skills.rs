@@ -5,6 +5,7 @@ use crate::tool::{Tool, ToolContext, ToolOutput};
 use async_trait::async_trait;
 use hyperinfer_core::ToolDefinition;
 use serde::Deserialize;
+use std::io::Write;
 use std::path::Path;
 
 pub(crate) fn source_label(source: SkillSource) -> &'static str {
@@ -39,6 +40,85 @@ fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
+}
+
+/// Ensure every component of `.hypercode/pending/skills` under `workspace_root`
+/// is a real (non-symlink) directory and that the canonical staging path equals
+/// `<canonical_workspace>/.hypercode/pending/skills` (preventing both workspace
+/// escapes and in-workspace staging bypasses such as symlinking to `.hypercode/skills`).
+fn ensure_real_staging_dir(workspace_root: &Path) -> Result<std::path::PathBuf, String> {
+    let canonical_root = std::fs::canonicalize(workspace_root).map_err(|e| {
+        format!(
+            "Cannot resolve workspace root {}: {}",
+            workspace_root.display(),
+            e
+        )
+    })?;
+    let mut cur = canonical_root.clone();
+    for segment in [".hypercode", "pending", "skills"] {
+        cur.push(segment);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing symlinked staging directory component: {}",
+                        cur.display()
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "Staging path component is not a directory: {}",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur).map_err(|err| {
+                    format!(
+                        "Failed to create staging directory {}: {}",
+                        cur.display(),
+                        err
+                    )
+                })?;
+            }
+            Err(e) => {
+                return Err(format!("Failed to inspect {}: {}", cur.display(), e));
+            }
+        }
+    }
+    let canonical_dir = std::fs::canonicalize(&cur)
+        .map_err(|e| format!("Cannot resolve staging dir {}: {}", cur.display(), e))?;
+    let expected = canonical_root.join(".hypercode/pending/skills");
+    if canonical_dir != expected {
+        return Err(format!(
+            "Staging directory {} resolved to {} instead of {}",
+            cur.display(),
+            canonical_dir.display(),
+            expected.display()
+        ));
+    }
+    Ok(canonical_dir)
+}
+
+/// Atomically create a brand-new file (`O_CREAT | O_EXCL` on Unix via `create_new`),
+/// refusing both accidental overwrites and symlink following at the target path.
+fn write_new_file(target: &Path, content: &str) -> Result<(), String> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!(
+                    "Skill file already exists at {} (refusing to overwrite)",
+                    target.display()
+                )
+            } else {
+                format!("Failed to create {}: {}", target.display(), e)
+            }
+        })?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| format!("Failed to write {}: {}", target.display(), e))
 }
 
 #[derive(Deserialize)]
@@ -304,28 +384,13 @@ impl Tool for SaveSkillTool {
         );
         match scope {
             "project" => {
-                let dir = ctx.workspace_root.join(".hypercode/pending/skills");
-                if let Err(e) = ensure_inside_root(&dir, &ctx.workspace_root) {
-                    return ToolOutput::error(e);
-                }
-                if let Err(e) = std::fs::create_dir_all(&dir) {
-                    return ToolOutput::error(format!(
-                        "Failed to create pending skills directory: {}",
-                        e
-                    ));
-                }
-                if let Err(e) = ensure_inside_root(&dir, &ctx.workspace_root) {
-                    return ToolOutput::error(e);
-                }
+                let dir = match ensure_real_staging_dir(&ctx.workspace_root) {
+                    Ok(d) => d,
+                    Err(e) => return ToolOutput::error(e),
+                };
                 let target = dir.join(format!("{}.md", name));
-                if is_symlink(&target) {
-                    return ToolOutput::error(format!(
-                        "Refusing to overwrite symlink: {}",
-                        target.display()
-                    ));
-                }
-                if let Err(e) = std::fs::write(&target, &content) {
-                    return ToolOutput::error(format!("Failed to write staged skill: {}", e));
+                if let Err(e) = write_new_file(&target, &content) {
+                    return ToolOutput::error(e);
                 }
                 ToolOutput::success(format!(
                     "Skill '{}' staged at {}. Run '/skills approve {}' to activate it, or '/skills diff {}' to review it first.",
@@ -349,14 +414,8 @@ impl Tool for SaveSkillTool {
                     ));
                 }
                 let target = dir.join(format!("{}.md", name));
-                if is_symlink(&target) {
-                    return ToolOutput::error(format!(
-                        "Refusing to overwrite symlink: {}",
-                        target.display()
-                    ));
-                }
-                if let Err(e) = std::fs::write(&target, &content) {
-                    return ToolOutput::error(format!("Failed to write user skill: {}", e));
+                if let Err(e) = write_new_file(&target, &content) {
+                    return ToolOutput::error(e);
                 }
                 ToolOutput::success(format!("Skill '{}' saved to {}.", name, target.display()))
             }
