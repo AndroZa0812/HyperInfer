@@ -491,6 +491,8 @@ pub struct Agent {
     /// `approval_mode()` reads it so a mode change sent mid-turn applies
     /// at the next step boundary without `&mut self` (spec §8).
     approval_mode_slot: Option<Arc<std::sync::Mutex<ApprovalMode>>>,
+    /// Optional persistent memory store.
+    memory_store: Option<Arc<dyn crate::memory::MemoryStore>>,
 }
 
 impl Agent {
@@ -539,7 +541,24 @@ impl Agent {
             turn_counter: 0,
             steer_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             approval_mode_slot: None,
+            memory_store: None,
         }
+    }
+
+    /// Attach a persistent memory store and register memory tools.
+    pub fn with_memory_store(
+        mut self,
+        store: Arc<dyn crate::memory::MemoryStore>,
+        write_approval: bool,
+    ) -> Self {
+        self.memory_store = Some(store.clone());
+        crate::memory::runtime::register_memory_tools(&mut self.registry, store, write_approval);
+        self
+    }
+
+    /// Get the memory store, if attached.
+    pub fn memory_store(&self) -> Option<&Arc<dyn crate::memory::MemoryStore>> {
+        self.memory_store.as_ref()
     }
 
     /// Create a child subagent with an isolated context.
@@ -581,6 +600,7 @@ impl Agent {
             turn_counter: 0,
             steer_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             approval_mode_slot: None,
+            memory_store: None,
         }
     }
 

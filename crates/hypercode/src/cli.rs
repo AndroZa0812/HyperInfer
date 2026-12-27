@@ -2416,6 +2416,14 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
     let loaded_settings = ConfigStore::default_location()
         .map(|store| store.load_settings())
         .unwrap_or_default();
+
+    // Initialize memory runtime (best-effort)
+    let memory_runtime = crate::memory::runtime::MemoryRuntime::init(
+        &workspace_path,
+        &loaded_settings,
+        Some((client.clone(), "hypercode".to_string())),
+    );
+
     let agent_config = AgentConfig {
         model: model.clone(),
         editor_model: eff.editor_model.clone(),
@@ -2559,6 +2567,11 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
     )
     .with_discovered_context(&ws_context)
     .with_approval_handler(TerminalApprovalHandler);
+
+    // Attach memory store if initialized
+    if let Some(mem) = memory_runtime {
+        agent = agent.with_memory_store(mem.store, mem.write_approval);
+    }
     agent = if recipe_plan.is_some() {
         agent.with_event_sink(crate::agent::NoopEventSink)
     } else {
