@@ -6,7 +6,7 @@ use crate::mcp::config_ops::{add_server, remove_server, set_catalog_mode, set_en
 use crate::mcp::tools::McpToolInfo;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -22,6 +22,9 @@ pub struct McpManager {
     /// Set to true whenever a server connects, disconnects, or is reloaded.
     /// The agent checks this before each turn and syncs tools if dirty.
     mcp_tools_dirty: Arc<AtomicBool>,
+    /// Incremented whenever the server configuration changes (reload/remove/disable)
+    /// so in-flight background handshakes cannot restore superseded servers.
+    config_generation: Arc<AtomicU64>,
 }
 
 impl McpManager {
@@ -39,6 +42,7 @@ impl McpManager {
             http: reqwest::Client::new(),
             timeout: Duration::from_secs(30),
             mcp_tools_dirty: Arc::new(AtomicBool::new(false)),
+            config_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -59,6 +63,7 @@ impl McpManager {
             http: reqwest::Client::new(),
             timeout: Duration::from_secs(30),
             mcp_tools_dirty: Arc::new(AtomicBool::new(false)),
+            config_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -154,7 +159,9 @@ impl McpManager {
     pub async fn remove_server(&self, name: &str) -> Result<bool, String> {
         let removed = remove_server(&self.config, &self.workspace_root, name).await?;
         if removed {
+            self.config_generation.fetch_add(1, Ordering::SeqCst);
             self.runtime.write().await.remove(name);
+            self.mark_dirty();
         }
         Ok(removed)
     }
@@ -163,26 +170,49 @@ impl McpManager {
     pub async fn set_enabled(&self, name: &str, enabled: bool) -> Result<(), String> {
         set_enabled(&self.config, &self.workspace_root, name, enabled).await?;
         if !enabled {
+            self.config_generation.fetch_add(1, Ordering::SeqCst);
             // Clear runtime state so disabled servers don't appear connected
             let mut rt = self.runtime.write().await;
             if let Some(entry) = rt.get_mut(name) {
                 entry.status = McpConnectionStatus::Disconnected;
                 entry.tools.clear();
             }
+            self.mark_dirty();
         }
         Ok(())
     }
 
     /// Connect to an MCP server and load its tools.
     pub async fn connect_server(&self, name: &str) -> Result<Vec<McpToolInfo>, String> {
-        let config = self.config.read().await;
-        let server = config
-            .servers
-            .iter()
-            .find(|s| s.name == name)
-            .ok_or(format!("Server '{}' not found", name))?
-            .clone();
+        let (server, generation) = {
+            let config = self.config.read().await;
+            let server = config
+                .servers
+                .iter()
+                .find(|s| s.name == name)
+                .ok_or(format!("Server '{}' not found", name))?
+                .clone();
+            (server, self.config_generation.load(Ordering::SeqCst))
+        };
         let result = connect_server(name, &server, &self.runtime, &self.http, self.timeout).await;
+        if self.config_generation.load(Ordering::SeqCst) != generation {
+            let still_enabled = self
+                .config
+                .read()
+                .await
+                .servers
+                .iter()
+                .any(|s| s.name == name && s.enabled);
+            if !still_enabled {
+                let _ = disconnect_server(name, &self.runtime).await;
+                self.runtime.write().await.remove(name);
+                self.mark_dirty();
+                return Err(format!(
+                    "Server '{}' was removed or disabled while connecting",
+                    name
+                ));
+            }
+        }
         self.mark_dirty();
         result
     }
@@ -263,6 +293,7 @@ impl McpManager {
             let mut config = self.config.write().await;
             *config = new_config;
         }
+        self.config_generation.fetch_add(1, Ordering::SeqCst);
         self.runtime
             .write()
             .await

@@ -387,13 +387,18 @@ while True:
         pass
 "#;
 
-    let slow_script = r#"
-import sys, json, time
+    let tmp = tempfile::TempDir::new().unwrap();
+    let gate_path = tmp.path().join("release_slow.gate");
+    let slow_script = format!(
+        r#"
+import sys, json, time, os
+gate = {gate:?}
 def send(id, result):
-    resp = {"jsonrpc": "2.0", "id": id, "result": result}
+    resp = {{"jsonrpc": "2.0", "id": id, "result": result}}
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
-time.sleep(0.5)
+while not os.path.exists(gate):
+    time.sleep(0.02)
 while True:
     line = sys.stdin.readline()
     if not line: break
@@ -402,17 +407,28 @@ while True:
     except: continue
     if "id" not in msg: continue
     if msg.get("method") == "initialize":
-        send(msg["id"], {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "slow", "version": "1.0.0"}})
+        send(msg["id"], {{"protocolVersion": "2024-11-05", "capabilities": {{"tools": {{}}}}, "serverInfo": {{"name": "slow", "version": "1.0.0"}}}})
     elif msg.get("method") == "tools/list":
-        send(msg["id"], {"tools": [{"name": "slow_tool", "description": "slow", "inputSchema": {"type": "object"}}]})
+        send(msg["id"], {{"tools": [{{"name": "slow_tool", "description": "slow", "inputSchema": {{"type": "object"}}}}]}})
     elif msg.get("method") == "notifications/initialized":
         pass
-"#;
+"#,
+        gate = gate_path.to_string_lossy().to_string()
+    );
 
-    let tmp = tempfile::TempDir::new().unwrap();
     let cfg = McpFileConfig {
         catalog_mode: false,
         servers: vec![
+            McpServerConfig {
+                name: "slow".to_string(),
+                transport: McpTransport::Stdio {
+                    command: "python3".to_string(),
+                    args: vec!["-u".to_string(), "-c".to_string(), slow_script],
+                    env: HashMap::new(),
+                },
+                enabled: true,
+                auto_load: true,
+            },
             McpServerConfig {
                 name: "fast".to_string(),
                 transport: McpTransport::Stdio {
@@ -423,38 +439,55 @@ while True:
                 enabled: true,
                 auto_load: true,
             },
-            McpServerConfig {
-                name: "slow".to_string(),
-                transport: McpTransport::Stdio {
-                    command: "python3".to_string(),
-                    args: vec!["-u".to_string(), "-c".to_string(), slow_script.to_string()],
-                    env: HashMap::new(),
-                },
-                enabled: true,
-                auto_load: true,
-            },
         ],
     };
-    let manager = McpManager::with_config(tmp.path(), cfg);
+    let manager = std::sync::Arc::new(McpManager::with_config(tmp.path(), cfg));
 
-    // connect_auto_load runs both in parallel via join_all
-    let start = std::time::Instant::now();
-    let results = manager.connect_auto_load().await;
-    let elapsed = start.elapsed();
+    // Mirror interactive startup: spawn each auto_load server independently
+    // and return immediately without blocking on slow handshakes.
+    let names = manager.auto_load_server_names().await;
+    assert_eq!(names, vec!["slow", "fast"]);
+    let handles: Vec<_> = names
+        .into_iter()
+        .map(|name| {
+            let mgr = std::sync::Arc::clone(&manager);
+            tokio::spawn(async move { (name.clone(), mgr.connect_server(&name).await) })
+        })
+        .collect();
 
-    // Both should succeed
-    assert_eq!(results.len(), 2);
-    for (name, result) in &results {
-        assert!(result.is_ok(), "Server {} failed: {:?}", name, result);
+    // Wait for `fast` to become connected BEFORE releasing the `slow` gate.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let tools = manager.list_tools(None).await;
+        if tools.iter().any(|t| t.name == "fast_tool") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fast server did not connect while slow server was gated"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 
-    // Total time should be ~0.5s (slow server), not ~1.0s (sequential)
-    // Allow generous margin for test environment
+    // Slow server must still be blocked on the gate (proving true non-blocking independence).
     assert!(
-        elapsed < std::time::Duration::from_secs(2),
-        "Parallel connect took too long: {:?}",
-        elapsed
+        !manager
+            .list_tools(None)
+            .await
+            .iter()
+            .any(|t| t.name == "slow_tool"),
+        "slow server should still be gated"
     );
+
+    // Release the gate and confirm both background tasks complete cleanly.
+    std::fs::write(&gate_path, "go").unwrap();
+    for handle in handles {
+        let (name, res) = handle.await.unwrap();
+        assert!(res.is_ok(), "Server {} failed: {:?}", name, res);
+    }
+    let tools = manager.list_tools(None).await;
+    assert!(tools.iter().any(|t| t.name == "fast_tool"));
+    assert!(tools.iter().any(|t| t.name == "slow_tool"));
 }
 
 #[tokio::test]
