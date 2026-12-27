@@ -761,3 +761,93 @@ async fn test_v2_session_list_and_resume_with_replay_complete() {
         "replayFrom resume: {resumed2}"
     );
 }
+
+#[tokio::test]
+async fn test_v2_model_options_include_provider_labels_and_descriptions() {
+    let workspace = tempfile::TempDir::new().unwrap();
+    let root = workspace.path().to_path_buf();
+    let backend = Arc::new(MockBackend {
+        delay_ms: 0,
+        calls: AtomicUsize::new(0),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let (fr, fb) = (root.clone(), backend.clone());
+    let factory: AgentFactory = Arc::new(move |_cwd: PathBuf| {
+        Agent::new(
+            AgentConfig {
+                model: "qwen3.8-next-flash".into(),
+                api_key_id: "k".into(),
+                max_steps: 5,
+                approval_mode: ApprovalMode::AutoApprove,
+                ..Default::default()
+            },
+            fb.clone(),
+            ToolRegistry::with_read_only_tools(),
+            ToolContext::new(fr.clone()),
+        )
+    });
+    let dispatcher = Arc::new(
+        AcpDispatcher::new(factory, None, root.clone()).with_model_options(vec![
+            AcpModelOption {
+                value: "qwen3.8-next-flash".into(),
+                name: "qwen3.8-next-flash (llamacpp)".into(),
+                description: Some("llamacpp".into()),
+            },
+            AcpModelOption {
+                value: "opencode-go/glm-5.3".into(),
+                name: "glm-5.3 (opencode-go)".into(),
+                description: Some("opencode-go".into()),
+            },
+        ]),
+    );
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut inbound = ChannelInbound { rx: in_rx };
+        dispatcher
+            .serve(&mut inbound, AcpOutbound::new(out_tx))
+            .await;
+    });
+    let mut h = Harness {
+        in_tx,
+        out_rx,
+        store: Arc::new(SessionStore::in_memory().unwrap()),
+        workspace,
+        backend,
+    };
+
+    let init = h.initialize(json!(2)).await;
+    assert_eq!(
+        init["result"]["availableModels"],
+        json!(["qwen3.8-next-flash", "opencode-go/glm-5.3"])
+    );
+
+    h.send(request(
+        json!(2),
+        "session/new",
+        json!({"cwd": h.root().to_string_lossy()}),
+    ))
+    .await;
+    let (_notes, created) = h.collect().await;
+    let model_opt = created["result"]["configOptions"]
+        .as_array()
+        .expect("configOptions")
+        .iter()
+        .find(|o| o["id"] == "model")
+        .expect("model option");
+    assert_eq!(
+        model_opt["options"],
+        json!([
+            {
+                "value": "qwen3.8-next-flash",
+                "name": "qwen3.8-next-flash (llamacpp)",
+                "description": "llamacpp"
+            },
+            {
+                "value": "opencode-go/glm-5.3",
+                "name": "glm-5.3 (opencode-go)",
+                "description": "opencode-go"
+            }
+        ])
+    );
+}

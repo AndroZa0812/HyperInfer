@@ -2569,20 +2569,13 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
             .with_discovered_context(&ws)
         });
         let store = SessionStore::open_default().ok().map(Arc::new);
-        let mut available_models = vec![agent_config.model.clone()];
-        if let Some(m) = &agent_config.editor_model {
-            if !m.is_empty() && !available_models.contains(m) {
-                available_models.push(m.clone());
-            }
-        }
-        if let Some(m) = &agent_config.compaction_model {
-            if !m.is_empty() && !available_models.contains(m) {
-                available_models.push(m.clone());
-            }
-        }
+        let default_endpoint_name =
+            crate::config::pick_default_endpoint(&eff.endpoints, eff.default_endpoint.as_deref())
+                .map(|ep| ep.name.clone());
+        let mut model_options: Vec<crate::acp::AcpModelOption> = Vec::new();
         // Best-effort parallel model discovery with a per-source 3s timeout so
-        // ACP v2 clients (e.g. T3 Code) receive every model from healthy
-        // endpoints without discarding results when another endpoint is offline.
+        // ACP v2 clients (e.g. T3 Code) receive provider-labeled models from
+        // every healthy endpoint and route non-default endpoints accurately.
         if let Ok(discovered) = crate::models::discover_models_from_config_with_timeout(
             &eff,
             std::time::Duration::from_secs(3),
@@ -2590,13 +2583,66 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         .await
         {
             for m in discovered {
-                if !m.id.is_empty() && !available_models.contains(&m.id) {
-                    available_models.push(m.id);
+                if m.id.is_empty() || m.id.to_ascii_lowercase().contains("embedding") {
+                    continue;
                 }
+                let is_named_endpoint = eff
+                    .endpoints
+                    .iter()
+                    .any(|ep| ep.name.eq_ignore_ascii_case(&m.provider));
+                let is_default_endpoint = default_endpoint_name
+                    .as_deref()
+                    .map(|d| d.eq_ignore_ascii_case(&m.provider))
+                    .unwrap_or(false);
+                let needs_prefix = !m.provider.is_empty()
+                    && !m.id.contains('/')
+                    && ((is_named_endpoint && !is_default_endpoint)
+                        || m.provider.eq_ignore_ascii_case("antigravity"));
+                let value = if needs_prefix {
+                    format!("{}/{}", m.provider, m.id)
+                } else {
+                    m.id.clone()
+                };
+                if model_options.iter().any(|x| x.value == value) {
+                    continue;
+                }
+                let name = if m.provider.is_empty() {
+                    m.id.clone()
+                } else {
+                    format!("{} ({})", m.id, m.provider)
+                };
+                let description = (!m.provider.is_empty()).then_some(m.provider);
+                model_options.push(crate::acp::AcpModelOption {
+                    value,
+                    name,
+                    description,
+                });
+            }
+        }
+        // Keep the active default model first (preserving its provider label if
+        // discovered), and ensure configured editor/compaction models are listed.
+        if let Some(pos) = model_options
+            .iter()
+            .position(|x| x.value == agent_config.model)
+        {
+            let active = model_options.remove(pos);
+            model_options.insert(0, active);
+        } else if !agent_config.model.is_empty() {
+            model_options.insert(
+                0,
+                crate::acp::AcpModelOption::plain(agent_config.model.clone()),
+            );
+        }
+        for m in [&agent_config.editor_model, &agent_config.compaction_model]
+            .into_iter()
+            .flatten()
+        {
+            if !m.is_empty() && !model_options.iter().any(|x| x.value == *m) {
+                model_options.push(crate::acp::AcpModelOption::plain(m.clone()));
             }
         }
         let dispatcher = AcpDispatcher::new(factory, store, ws_context.workspace_root.clone())
-            .with_available_models(available_models)
+            .with_model_options(model_options)
             .with_require_initialize(true);
         let mut inbound = StdioInbound::new();
         let (outbound, writer) = spawn_stdio_writer();
