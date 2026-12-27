@@ -322,13 +322,14 @@ fn transcript_item_lines(item: &SubagentTranscriptItem, width: usize) -> Vec<Str
             let clean_name = sanitize_terminal_text(name);
             let clean_target = sanitize_terminal_text(target);
             let target_trunc = truncate_to_width(&clean_target, width.saturating_sub(30).max(1));
-            let mut lines = vec![format!(
+            let header = format!(
                 "  [tool] {} {} {} {}",
                 status,
                 clean_name,
                 target_trunc,
                 if *is_error { "(error)" } else { "" }
-            )];
+            );
+            let mut lines = vec![truncate_to_width(&header, width)];
             if let Some(out) = output {
                 lines.push("    output:".to_string());
                 let wrapped = wrap_sanitized_lines(out, width.saturating_sub(6).max(1));
@@ -401,21 +402,37 @@ pub fn render_subagent_inspector_lines(entry: &SubagentEntry, width: usize) -> V
     lines
 }
 
+/// Split inspector lines into `(pinned_header_len, pinned_footer_len, body_budget)`
+/// that always fits within `max_rows` (collapsing chrome on very short terminals).
+fn inspector_chrome_layout(total: usize, max_rows: usize) -> (usize, usize, usize) {
+    let full_header = 8.min(total);
+    let full_footer = 2.min(total.saturating_sub(full_header));
+    if max_rows > full_header + full_footer {
+        let body_budget = max_rows - full_header - full_footer;
+        return (full_header, full_footer, body_budget);
+    }
+    // Compact chrome for very short terminals: 1-line title + 1-line footer hint.
+    let compact_header = usize::from(max_rows >= 2).min(total);
+    let compact_footer = usize::from(max_rows >= 3).min(total.saturating_sub(compact_header));
+    let body_budget = max_rows
+        .saturating_sub(compact_header + compact_footer)
+        .max(1);
+    (compact_header, compact_footer, body_budget)
+}
+
 /// Compute the maximum valid `inspector_scroll` offset for the given entry and viewport size.
 pub fn inspector_max_scroll(entry: &SubagentEntry, width: usize, max_rows: usize) -> usize {
     let all = render_subagent_inspector_lines(entry, width);
-    if all.len() <= max_rows || max_rows < 5 {
+    if all.len() <= max_rows || max_rows == 0 {
         return 0;
     }
-    let header_len = 8.min(all.len());
-    let footer_len = 2.min(all.len().saturating_sub(header_len));
+    let (header_len, footer_len, body_budget) = inspector_chrome_layout(all.len(), max_rows);
     let body_len = all.len().saturating_sub(header_len + footer_len);
-    let body_budget = max_rows.saturating_sub(header_len + footer_len).max(1);
     body_len.saturating_sub(body_budget)
 }
 
 /// Render a height-limited, scrolled window of the inspector view so Up/Down/PgUp/PgDn
-/// navigate through long transcripts while keeping header and footer visible.
+/// navigate through long transcripts while never exceeding `max_rows`.
 pub fn render_subagent_inspector_window(
     entry: &SubagentEntry,
     width: usize,
@@ -423,14 +440,20 @@ pub fn render_subagent_inspector_window(
     scroll: usize,
 ) -> Vec<String> {
     let all = render_subagent_inspector_lines(entry, width);
-    if all.len() <= max_rows || max_rows < 5 {
+    if max_rows == 0 {
+        return Vec::new();
+    }
+    if all.len() <= max_rows {
         return all;
     }
-    // Keep the top header (first 8 lines) and footer (last 2 lines) pinned when space permits.
-    let header_len = 8.min(all.len());
-    let footer_len = 2.min(all.len().saturating_sub(header_len));
-    let body = &all[header_len..all.len().saturating_sub(footer_len)];
-    let body_budget = max_rows.saturating_sub(header_len + footer_len).max(1);
+    let (header_len, footer_len, body_budget) = inspector_chrome_layout(all.len(), max_rows);
+    let body_start = if header_len == 8 { 8 } else { 8.min(all.len()) };
+    let body_end = all.len().saturating_sub(2.min(all.len()));
+    let body = if body_start < body_end {
+        &all[body_start..body_end]
+    } else {
+        &[]
+    };
     let max_scroll = body.len().saturating_sub(body_budget);
     let clamped_scroll = scroll.min(max_scroll);
 
@@ -438,7 +461,10 @@ pub fn render_subagent_inspector_window(
     out.extend_from_slice(&all[..header_len]);
     let end = (clamped_scroll + body_budget).min(body.len());
     out.extend_from_slice(&body[clamped_scroll..end]);
-    out.extend_from_slice(&all[all.len() - footer_len..]);
+    if footer_len > 0 {
+        out.extend_from_slice(&all[all.len() - footer_len..]);
+    }
+    out.truncate(max_rows);
     out
 }
 

@@ -17,7 +17,9 @@
 	let selectedId: string | null = $state(null);
 	let selectedEntry: SubagentEntry | null = $state(null);
 	let loading = $state(false);
-	let error: string | null = $state(null);
+	let listError: string | null = $state(null);
+	let detailError: string | null = $state(null);
+	let dialogEl: HTMLDialogElement | null = $state(null);
 	let pollInterval: ReturnType<typeof setInterval> | null = null;
 	let summaryRequestSeq = 0;
 	let summaryInFlight = false;
@@ -58,10 +60,10 @@
 			const result = await webApi.listSessionSubagents(reqSessionId);
 			if (reqSeq !== summaryRequestSeq || reqSessionId !== sessionId || !open) return;
 			summaries = result;
-			error = null;
+			listError = null;
 		} catch (e) {
 			if (reqSeq !== summaryRequestSeq || reqSessionId !== sessionId || !open) return;
-			error = e instanceof Error ? e.message : String(e);
+			listError = e instanceof Error ? e.message : String(e);
 		} finally {
 			if (reqSeq === summaryRequestSeq) {
 				summaryInFlight = false;
@@ -78,10 +80,10 @@
 			const entry = await webApi.getSessionSubagent(reqSessionId, id);
 			if (reqSeq !== detailRequestSeq || reqSessionId !== sessionId || !open) return;
 			selectedEntry = entry;
-			error = null;
+			detailError = null;
 		} catch (e) {
 			if (reqSeq !== detailRequestSeq || reqSessionId !== sessionId || !open) return;
-			error = e instanceof Error ? e.message : String(e);
+			detailError = e instanceof Error ? e.message : String(e);
 		} finally {
 			if (reqSeq === detailRequestSeq) {
 				loading = false;
@@ -120,7 +122,11 @@
 			summaries = [];
 			selectedId = null;
 			selectedEntry = null;
-			error = null;
+			listError = null;
+			detailError = null;
+			if (dialogEl && !dialogEl.open) {
+				dialogEl.showModal();
+			}
 			loadSummaries();
 			startPolling();
 		} else {
@@ -130,6 +136,11 @@
 			summaries = [];
 			selectedId = null;
 			selectedEntry = null;
+			listError = null;
+			detailError = null;
+			if (dialogEl?.open) {
+				dialogEl.close();
+			}
 		}
 		return () => {
 			summaryRequestSeq++;
@@ -140,16 +151,28 @@
 </script>
 
 {#if open}
-	<div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50" data-testid="subagents-modal">
-		<div class="w-full max-w-3xl max-h-[80vh] rounded-lg bg-white p-6 shadow-xl dark:bg-gray-800 overflow-y-auto">
+	<dialog
+		bind:this={dialogEl}
+		class="m-auto w-full max-w-3xl max-h-[80vh] rounded-lg bg-white p-6 shadow-xl dark:bg-gray-800 overflow-y-auto backdrop:bg-black/50"
+		data-testid="subagents-modal"
+		aria-labelledby="subagents-modal-title"
+		oncancel={(e) => {
+			e.preventDefault();
+			onClose();
+		}}
+		onclick={(e) => {
+			if (e.target === dialogEl) onClose();
+		}}
+	>
+		<div>
 			<div class="mb-4 flex items-center justify-between">
-				<h2 class="text-lg font-semibold">Subagents</h2>
-				<button class="rounded p-1 hover:bg-gray-200 dark:hover:bg-gray-700" onclick={onClose}>✕</button>
+				<h2 id="subagents-modal-title" class="text-lg font-semibold">Subagents</h2>
+				<button class="rounded p-1 hover:bg-gray-200 dark:hover:bg-gray-700" aria-label="Close subagents panel" onclick={onClose}>✕</button>
 			</div>
 
-			{#if error}
+			{#if (selectedEntry ? detailError : listError)}
 				<div class="mb-4 p-3 bg-[var(--error)]/10 border border-[var(--error)] rounded-lg text-sm text-[var(--error)]">
-					{error}
+					{selectedEntry ? detailError : listError}
 				</div>
 			{/if}
 
@@ -157,7 +180,7 @@
 				<!-- Detail view -->
 				<div>
 					<div class="mb-4">
-						<Button variant="secondary" size="sm" onclick={() => { detailRequestSeq++; selectedId = null; selectedEntry = null; }}>
+						<Button variant="secondary" size="sm" onclick={() => { detailRequestSeq++; detailError = null; selectedId = null; selectedEntry = null; }}>
 							← Back to list
 						</Button>
 					</div>
@@ -264,5 +287,5 @@
 				{/if}
 			{/if}
 		</div>
-	</div>
+	</dialog>
 {/if}

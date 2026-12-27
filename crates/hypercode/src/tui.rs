@@ -2357,25 +2357,24 @@ impl TuiViewport {
                     } else {
                         1
                     };
-                    let max_scroll = self
-                        .subagent_panel
-                        .inspected_id
-                        .as_deref()
-                        .and_then(|id| {
+                    let max_scroll = {
+                        let entry = self.subagent_panel.inspected_id.as_deref().and_then(|id| {
                             self.subagent_registry
                                 .read()
                                 .ok()
                                 .and_then(|reg| reg.get(id))
-                        })
-                        .map(|entry| {
-                            let max_rows = (self.size.rows as usize).saturating_sub(4).max(10);
-                            crate::tui_subagents::inspector_max_scroll(
-                                &entry,
-                                self.size.cols as usize,
-                                max_rows,
-                            )
-                        })
-                        .unwrap_or(0);
+                        });
+                        entry
+                            .map(|entry| {
+                                let max_rows = (self.size.rows as usize).saturating_sub(4).max(3);
+                                crate::tui_subagents::inspector_max_scroll(
+                                    &entry,
+                                    self.size.cols as usize,
+                                    max_rows,
+                                )
+                            })
+                            .unwrap_or(0)
+                    };
                     self.subagent_panel.scroll_down_clamped(lines, max_scroll);
                     return EditorAction::Redraw;
                 }
@@ -2622,21 +2621,26 @@ impl TuiViewport {
         }
 
         // Subagent inspector (full view when drilling in).
+        // Release the registry read lock immediately after cloning the selected
+        // entry so wrapping/rendering never stalls live child writers.
         if let Some(ref inspected_id) = self.subagent_panel.inspected_id {
-            if let Ok(reg) = self.subagent_registry.read() {
-                if let Some(entry) = reg.get(inspected_id) {
-                    let max_rows = (self.size.rows as usize).saturating_sub(4).max(10);
-                    let inspector_lines = crate::tui_subagents::render_subagent_inspector_window(
-                        &entry,
-                        self.size.cols as usize,
-                        max_rows,
-                        self.subagent_panel.inspector_scroll,
-                    );
+            let snapshot = self
+                .subagent_registry
+                .read()
+                .ok()
+                .and_then(|reg| reg.get(inspected_id));
+            if let Some(entry) = snapshot {
+                let max_rows = (self.size.rows as usize).saturating_sub(4).max(3);
+                let inspector_lines = crate::tui_subagents::render_subagent_inspector_window(
+                    &entry,
+                    self.size.cols as usize,
+                    max_rows,
+                    self.subagent_panel.inspector_scroll,
+                );
+                out.push('\n');
+                for line in &inspector_lines {
+                    out.push_str(line);
                     out.push('\n');
-                    for line in &inspector_lines {
-                        out.push_str(line);
-                        out.push('\n');
-                    }
                 }
             }
         }
