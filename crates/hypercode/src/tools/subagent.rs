@@ -173,6 +173,8 @@ pub struct SubagentRuntime {
     pub depth: usize,
     /// Maximum permitted depth (1: children cannot delegate).
     pub max_depth: usize,
+    /// Shared registry for tracking child subagent activity.
+    pub subagent_registry: Arc<std::sync::RwLock<crate::subagent_registry::SubagentRegistry>>,
 }
 
 impl SubagentRuntime {
@@ -219,6 +221,9 @@ impl SubagentRuntime {
             usage: Arc::new(std::sync::Mutex::new(Vec::new())),
             depth,
             max_depth: 1,
+            subagent_registry: Arc::new(std::sync::RwLock::new(
+                crate::subagent_registry::SubagentRegistry::new(),
+            )),
         }
     }
 }
@@ -370,6 +375,10 @@ fn subagent_setup_failed(
     model: &str,
     message: String,
 ) -> ToolOutput {
+    if let Ok(mut reg) = runtime.subagent_registry.write() {
+        reg.record_error(id, message.clone());
+        reg.complete(id, 0, true);
+    }
     runtime.event_sink.on_event(&AgentEvent::SubagentCompleted {
         id: id.to_string(),
         role: role.to_string(),
@@ -401,6 +410,17 @@ async fn run_worktree_worker(
     timeout_secs: u64,
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) -> ToolOutput {
+    // Register the subagent in the shared registry
+    if let Ok(mut reg) = runtime.subagent_registry.write() {
+        reg.register(
+            subagent_id.clone(),
+            role.clone(),
+            profile,
+            model.clone(),
+            "worktree".to_string(),
+        );
+        reg.record_prompt(&subagent_id, prompt.clone());
+    }
     let child_cancel = parent_ctx.cancel_token.child_token();
     let repo_root = parent_ctx.workspace_root.clone();
     let wt_name = format!("sub-{}", &subagent_id[..8]);
@@ -453,6 +473,11 @@ async fn run_worktree_worker(
     child_ctx = child_ctx.with_cancel_token(child_cancel.clone());
 
     let child_max_steps = child_config.max_steps;
+    let child_sink = crate::subagent_registry::ChildSubagentSink::new(
+        subagent_id.clone(),
+        runtime.subagent_registry.clone(),
+        None,
+    );
     let mut child = Agent::new_subagent(
         child_config,
         runtime.backend.clone(),
@@ -461,6 +486,7 @@ async fn run_worktree_worker(
         runtime.depth + 1,
     );
     child.set_approval_mode(ApprovalMode::AutoApprove);
+    child.set_event_sink(child_sink);
 
     let run_token = child_cancel.clone();
     let result = tokio::time::timeout(
@@ -535,6 +561,13 @@ async fn run_worktree_worker(
     let (worktree_info, cleaned) = settle.unwrap_or_default();
 
     runtime.record_usage(&model, usage.clone());
+    if let Ok(mut reg) = runtime.subagent_registry.write() {
+        if child_cancel.is_cancelled() {
+            reg.cancel(&subagent_id);
+        } else {
+            reg.complete(&subagent_id, steps_taken, is_error);
+        }
+    }
     runtime.event_sink.on_event(&AgentEvent::SubagentCompleted {
         id: subagent_id,
         role: role.clone(),
@@ -764,6 +797,18 @@ impl Tool for InvokeSubagentTool {
             };
             return output;
         }
+        // Register the subagent in the shared registry
+        if let Ok(mut reg) = runtime.subagent_registry.write() {
+            reg.register(
+                subagent_id.clone(),
+                role.clone(),
+                profile,
+                model.clone(),
+                isolation_str.to_string(),
+            );
+            reg.record_prompt(&subagent_id, prompt.clone());
+        }
+
         // Keep the parent's execution context (sandbox command runner, output
         // filters, protected paths); only the turn-scoped bits are reset.
         let mut child_ctx = ctx.clone().with_cancel_token(child_cancel.clone());
@@ -778,6 +823,11 @@ impl Tool for InvokeSubagentTool {
             SubagentProfile::Worker => ToolRegistry::with_default_coding_tools(),
         };
         let child_max_steps = child_config.max_steps;
+        let child_sink = crate::subagent_registry::ChildSubagentSink::new(
+            subagent_id.clone(),
+            runtime.subagent_registry.clone(),
+            None,
+        );
         let mut child = Agent::new_subagent(
             child_config,
             runtime.backend.clone(),
@@ -785,6 +835,7 @@ impl Tool for InvokeSubagentTool {
             child_ctx,
             runtime.depth + 1,
         );
+        child.set_event_sink(child_sink);
         if profile == SubagentProfile::Worker {
             // Inherit isolation runs in the LIVE workspace: the child obeys the
             // parent's approval gate (never auto-approves there).
@@ -834,6 +885,13 @@ impl Tool for InvokeSubagentTool {
         };
 
         runtime.record_usage(&model, usage.clone());
+        if let Ok(mut reg) = runtime.subagent_registry.write() {
+            if child_cancel.is_cancelled() {
+                reg.cancel(&subagent_id);
+            } else {
+                reg.complete(&subagent_id, steps_taken, is_error);
+            }
+        }
         runtime.event_sink.on_event(&AgentEvent::SubagentCompleted {
             id: subagent_id,
             role: role.clone(),

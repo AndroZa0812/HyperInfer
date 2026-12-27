@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use crate::session::{
     ParkedApproval, PersistedSession, SessionError, SessionStatus, SessionStepRecord, SessionStore,
 };
+use crate::subagent_registry::SubagentRegistry;
 use chrono::Utc;
 
 /// Errors that can terminate an agent turn.
@@ -493,6 +494,7 @@ pub struct Agent {
     approval_mode_slot: Option<Arc<std::sync::Mutex<ApprovalMode>>>,
     /// Optional persistent memory store.
     memory_store: Option<Arc<dyn crate::memory::MemoryStore>>,
+    subagent_registry: Arc<std::sync::RwLock<SubagentRegistry>>,
 }
 
 impl Agent {
@@ -542,6 +544,7 @@ impl Agent {
             steer_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             approval_mode_slot: None,
             memory_store: None,
+            subagent_registry: Arc::new(std::sync::RwLock::new(SubagentRegistry::new())),
         }
     }
 
@@ -601,6 +604,7 @@ impl Agent {
             steer_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             approval_mode_slot: None,
             memory_store: None,
+            subagent_registry: Arc::new(std::sync::RwLock::new(SubagentRegistry::new())),
         }
     }
 
@@ -639,6 +643,15 @@ impl Agent {
     pub fn with_approval_handler<H: ApprovalHandler + 'static>(mut self, handler: H) -> Self {
         self.approval_handler = Arc::new(handler);
         self
+    }
+
+    pub fn with_subagent_registry(mut self, reg: Arc<std::sync::RwLock<SubagentRegistry>>) -> Self {
+        self.subagent_registry = reg;
+        self
+    }
+
+    pub fn subagent_registry(&self) -> &Arc<std::sync::RwLock<SubagentRegistry>> {
+        &self.subagent_registry
     }
 
     pub fn with_steer_queue(
@@ -1483,6 +1496,7 @@ impl Agent {
                     usage: self.subagent_usage.clone(),
                     depth: self.subagent_depth,
                     max_depth: 1,
+                    subagent_registry: self.subagent_registry.clone(),
                 },
             ));
         }

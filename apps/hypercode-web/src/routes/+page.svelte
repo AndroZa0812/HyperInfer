@@ -37,6 +37,7 @@
 	import OnboardingModal from '#lib/OnboardingModal.svelte';
 	import MessageActionBar from '#lib/MessageActionBar.svelte';
 	import WorkflowsPanel from '#lib/WorkflowsPanel.svelte';
+	import SubagentsPanel from '#lib/SubagentsPanel.svelte';
 	import type {
 		GatewayStatus,
 		OnboardingProbeResponse,
@@ -63,6 +64,7 @@
 	let repairPrompt = $state<string | null>(null);
 	let verifying = $state(false);
 	let workflowsOpen = $state(false);
+	let subagentsOpen = $state(false);
 	let models = $state<DiscoveredModelInfo[]>([]);
 	let activeModel = $state('');
 	let modelsLoading = $state(false);
@@ -1538,6 +1540,15 @@
 					</button>
 					<button
 						type="button"
+						data-testid="subagents-btn"
+						class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--surface-container)] text-[var(--on-surface-variant)] text-xs font-medium hover:bg-[var(--surface-container-high)] transition-colors cursor-pointer"
+						onclick={() => { subagentsOpen = true; }}
+					>
+						<span class="material-symbols-outlined" style="font-size: 16px">groups</span>
+						<span>Subagents</span>
+					</button>
+					<button
+						type="button"
 						data-testid="command-palette-trigger"
 						class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--surface-container)] text-[var(--on-surface-variant)] text-xs font-medium hover:bg-[var(--surface-container-high)] transition-colors cursor-pointer"
 						onclick={() => { commandPaletteOpen = true; }}
@@ -2202,6 +2213,11 @@
 		open={workflowsOpen}
 		onClose={() => { workflowsOpen = false; }}
 		onRunPrompt={(prompt) => handleComposerSend({ prompt, files: [], images: [] })}
+	/>
+	<SubagentsPanel
+		sessionId={activeSessionId ?? ''}
+		open={subagentsOpen}
+		onClose={() => { subagentsOpen = false; }}
 	/>
 	<GatewayModal
 		bind:open={gatewayModalOpen}
