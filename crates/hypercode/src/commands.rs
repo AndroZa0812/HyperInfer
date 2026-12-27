@@ -1352,14 +1352,14 @@ async fn memory_search(store: &Arc<dyn crate::memory::MemoryStore>, args: &[Stri
     if args.is_empty() {
         return "Usage: /memory search <query> [scope]".to_string();
     }
-    let query = &args[0];
-    let scope = if args.len() > 1 {
-        parse_memory_scope_arg(&args[1..])
-    } else {
-        None
-    };
+    let scope = args
+        .last()
+        .filter(|_| args.len() > 1)
+        .and_then(|arg| crate::memory::MemoryScope::parse_str(arg).ok());
+    let query_end = args.len() - usize::from(scope.is_some());
+    let query = args[..query_end].join(" ");
 
-    match store.search(query, scope, 8).await {
+    match store.search(&query, scope, 8).await {
         Ok(hits) if hits.is_empty() => format!("No memories found matching '{}'.", query),
         Ok(hits) => {
             let mut out = format!("Found {} memory(ies) matching '{}':\n\n", hits.len(), query);
@@ -1462,10 +1462,12 @@ async fn memory_clear(store: &Arc<dyn crate::memory::MemoryStore>, args: &[Strin
         Err(_) => return format!("Invalid scope '{}'. Use: user, repo, team.", scope_str),
     };
 
-    if !has_yes && !purge_history {
+    if !has_yes {
         return format!(
-            "Refusing to clear scope '{}' without --yes. Use /memory clear {} --yes to confirm.",
-            scope, scope
+            "Refusing to clear scope '{}' without --yes. Use /memory clear {} --yes{} to confirm.",
+            scope,
+            scope,
+            if purge_history { " --history" } else { "" }
         );
     }
 

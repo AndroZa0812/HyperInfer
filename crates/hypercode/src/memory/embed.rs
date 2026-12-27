@@ -12,6 +12,11 @@ pub trait Embedder: Send + Sync {
     /// The model name used for embeddings (used for versioning in the DB).
     fn model_name(&self) -> &str;
 
+    /// Optional configured output dimensions (used to detect stale vectors on dimension change).
+    fn dimensions(&self) -> Option<usize> {
+        None
+    }
+
     /// Embed a document for storage.
     async fn embed_document(&self, text: &str) -> Result<Vec<f32>, MemoryError>;
 
@@ -78,6 +83,10 @@ impl ClientEmbedder {
 impl Embedder for ClientEmbedder {
     fn model_name(&self) -> &str {
         &self.model
+    }
+
+    fn dimensions(&self) -> Option<usize> {
+        self.dimensions.map(|d| d as usize)
     }
 
     async fn embed_document(&self, text: &str) -> Result<Vec<f32>, MemoryError> {

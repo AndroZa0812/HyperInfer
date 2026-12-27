@@ -229,10 +229,12 @@ impl MemoryStore for LocalSqliteMemoryStore {
                 let mut sql = "SELECT m.id, m.embedding FROM memories m \
                  WHERE m.embedding IS NOT NULL \
                    AND m.embedding_model = ? \
+                   AND m.embedding_dim = ? \
                    AND m.valid_to IS NULL \
                    AND m.status = 'active'"
                     .to_string();
-                let mut values: Vec<rusqlite::types::Value> = vec![model_name.into()];
+                let mut values: Vec<rusqlite::types::Value> =
+                    vec![model_name.into(), (qvec.len() as i64).into()];
 
                 if let Some(scope) = scope_str {
                     sql.push_str(" AND m.scope = ?");
@@ -248,6 +250,9 @@ impl MemoryStore for LocalSqliteMemoryStore {
                     let emb_bytes: Option<Vec<u8>> = row.get(1)?;
                     if let Some(bytes) = emb_bytes {
                         if let Some(doc_vec) = decode_embedding(&bytes) {
+                            if doc_vec.len() != qvec.len() {
+                                continue;
+                            }
                             let sim = cosine_similarity(&qvec, &doc_vec);
                             scores.push((id, sim));
                         }
@@ -283,7 +288,8 @@ impl MemoryStore for LocalSqliteMemoryStore {
         // For vector-only hits not in FTS results, fetch the records.
         let mut final_hits = Vec::new();
         for (id, score) in fused.into_iter().take(limit) {
-            if let Some(hit) = hit_map.remove(&id) {
+            if let Some(mut hit) = hit_map.remove(&id) {
+                hit.score = score;
                 final_hits.push(hit);
             } else {
                 // Fetch the record for vector-only hits.
@@ -395,14 +401,17 @@ impl MemoryStore for LocalSqliteMemoryStore {
                         let dim = vec.len() as i64;
                         let now_embed = Utc::now().to_rfc3339();
                         let id_for_warn = id_for_embed.clone();
-                        if let Ok(conn) = conn_for_embed.lock() {
-                            if let Err(e) = conn.execute(
-                                "UPDATE memories SET embedding = ?, embedding_model = ?, embedding_dim = ?, embedded_at = ?, updated_at = ? WHERE id = ?",
-                                (encoded, model_name, dim, now_embed.clone(), now_embed, id_for_embed),
-                            ) {
-                                tracing::warn!(error = %e, id = %id_for_warn, "failed to store embedding");
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(conn) = conn_for_embed.lock() {
+                                if let Err(e) = conn.execute(
+                                    "UPDATE memories SET embedding = ?, embedding_model = ?, embedding_dim = ?, embedded_at = ?, updated_at = ? WHERE id = ?",
+                                    (encoded, model_name, dim, now_embed.clone(), now_embed, id_for_embed),
+                                ) {
+                                    tracing::warn!(error = %e, id = %id_for_warn, "failed to store embedding");
+                                }
                             }
-                        }
+                        })
+                        .await;
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, id = %id_for_embed, "embedding failed during save");
@@ -570,23 +579,34 @@ impl MemoryStore for LocalSqliteMemoryStore {
         };
 
         let model_name = embedder.model_name().to_string();
+        let expected_dim = embedder.dimensions().map(|d| d as i64);
         let conn = self.conn.clone();
 
         // Find rows that need reindexing.
         let model_name_for_query = model_name.clone();
         let rows_to_reindex = tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|_| MemoryError::LockPoisoned)?;
-            let mut stmt = conn.prepare(
-                "SELECT id, content FROM memories \
-                 WHERE valid_to IS NULL AND status = 'active' \
-                   AND (embedding IS NULL OR embedding_model != ?)",
-            )?;
-            let mut rows = stmt.query([model_name_for_query])?;
             let mut result = Vec::new();
-            while let Some(row) = rows.next()? {
-                let id: String = row.get(0)?;
-                let content: String = row.get(1)?;
-                result.push((id, content));
+            if let Some(dim) = expected_dim {
+                let mut stmt = conn.prepare(
+                    "SELECT id, content FROM memories \
+                     WHERE valid_to IS NULL AND status = 'active' \
+                       AND (embedding IS NULL OR embedding_model != ? OR embedding_dim IS NULL OR embedding_dim != ?)",
+                )?;
+                let mut rows = stmt.query((model_name_for_query, dim))?;
+                while let Some(row) = rows.next()? {
+                    result.push((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, content FROM memories \
+                     WHERE valid_to IS NULL AND status = 'active' \
+                       AND (embedding IS NULL OR embedding_model != ?)",
+                )?;
+                let mut rows = stmt.query([model_name_for_query])?;
+                while let Some(row) = rows.next()? {
+                    result.push((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+                }
             }
             Ok(result)
         })
@@ -636,8 +656,10 @@ impl MemoryStore for LocalSqliteMemoryStore {
                     .map_err(join_error)?;
                     if let Err(e) = update_result {
                         tracing::warn!(error = %e, "reindex batch update failed");
+                        failed += chunk.len();
+                    } else {
+                        reindexed += chunk.len();
                     }
-                    reindexed += chunk.len();
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "reindex batch embedding failed");
