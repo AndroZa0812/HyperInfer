@@ -93,10 +93,13 @@ fn assistant_text_coalesces() {
 #[test]
 fn tool_output_capped() {
     let big = "x".repeat(20000);
-    let capped = cap_output(Some(big));
-    assert!(capped.is_some());
-    assert!(capped.as_ref().unwrap().ends_with("[truncated 3616 bytes]"));
-    assert!(capped.as_ref().unwrap().len() < 20000);
+    let capped = cap_output(Some(big)).expect("expected capped output");
+    assert!(
+        capped.len() <= 16 * 1024,
+        "len {} exceeded 16 KiB",
+        capped.len()
+    );
+    assert!(capped.contains("[truncated "));
 }
 
 #[test]

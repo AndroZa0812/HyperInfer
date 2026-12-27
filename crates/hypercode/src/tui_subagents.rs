@@ -23,6 +23,9 @@ impl SubagentPanelState {
 
     pub fn toggle(&mut self) {
         self.visible = !self.visible;
+        if !self.visible {
+            self.close_inspector();
+        }
     }
 
     pub fn select_next(&mut self, len: usize) {
@@ -327,13 +330,10 @@ fn transcript_item_lines(item: &SubagentTranscriptItem, width: usize) -> Vec<Str
                 if *is_error { "(error)" } else { "" }
             )];
             if let Some(out) = output {
+                lines.push("    output:".to_string());
                 let wrapped = wrap_sanitized_lines(out, width.saturating_sub(6).max(1));
-                for (i, line) in wrapped.into_iter().enumerate() {
-                    if i == 0 {
-                        lines.push(format!("    output: {}", line));
-                    } else {
-                        lines.push(format!("      {}", line));
-                    }
+                for line in wrapped {
+                    lines.push(format!("      {}", line));
                 }
             }
             lines

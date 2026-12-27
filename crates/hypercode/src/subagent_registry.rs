@@ -65,7 +65,8 @@ pub fn cap_output(output: Option<String>) -> Option<String> {
     if text.len() <= MAX {
         return Some(text);
     }
-    let mut cut = MAX;
+    let suffix_budget = format!("... [truncated {} bytes]", text.len()).len();
+    let mut cut = MAX.saturating_sub(suffix_budget);
     while cut > 0 && !text.is_char_boundary(cut) {
         cut -= 1;
     }

@@ -23,6 +23,13 @@
 	let summaryInFlight = false;
 	let detailRequestSeq = 0;
 
+	function formatEntryStatus(status: SubagentEntry['status']): string {
+		if (status.type === 'completed') {
+			return `${status.is_error ? 'completed_with_error' : 'completed'}(${status.steps})`;
+		}
+		return status.type;
+	}
+
 	function statusBadgeVariant(status: string): 'success' | 'error' | 'info' | 'neutral' {
 		if (status.startsWith('running')) return 'info';
 		if (status.startsWith('completed(')) return 'success';
@@ -158,7 +165,7 @@
 						<div class="p-4">
 							<div class="flex items-center gap-2 mb-2">
 								<span class="font-medium">{selectedEntry.role}</span>
-								<Badge variant={statusBadgeVariant(selectedEntry.status.type)} label={selectedEntry.status.type} />
+								<Badge variant={statusBadgeVariant(formatEntryStatus(selectedEntry.status))} label={formatEntryStatus(selectedEntry.status)} />
 								<span class="text-xs text-[var(--on-surface-variant)]">
 									{formatElapsed(selectedEntry.started_at_ms, selectedEntry.completed_at_ms)}
 								</span>
@@ -177,9 +184,7 @@
 
 					<div class="mt-4">
 						<h3 class="text-sm font-semibold mb-2">Transcript</h3>
-						{#if loading}
-							<p class="text-sm text-[var(--on-surface-variant)]">Loading...</p>
-						{:else if selectedEntry.transcript.length === 0}
+						{#if selectedEntry.transcript.length === 0}
 							<p class="text-sm text-[var(--on-surface-variant)]">No transcript yet.</p>
 						{:else}
 							{#each selectedEntry.transcript as item}

@@ -2384,23 +2384,29 @@ impl TuiViewport {
         }
 
         // Subagent sidebar navigation when visible and not inspecting.
-        if self.subagent_panel.visible && self.subagent_panel.inspected_id.is_none() {
-            let entries = self.subagent_registry.read().unwrap().list();
-            if !entries.is_empty() {
-                match key.code {
-                    KeyCode::Up if self.input_buffer.is_empty() => {
-                        self.subagent_panel.select_prev(entries.len());
-                        return EditorAction::Redraw;
+        if self.subagent_panel.visible
+            && self.subagent_panel.inspected_id.is_none()
+            && self.input_buffer.is_empty()
+            && matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Enter)
+        {
+            if let Ok(reg) = self.subagent_registry.read() {
+                let entries = reg.entries();
+                if !entries.is_empty() {
+                    match key.code {
+                        KeyCode::Up => {
+                            self.subagent_panel.select_prev(entries.len());
+                            return EditorAction::Redraw;
+                        }
+                        KeyCode::Down => {
+                            self.subagent_panel.select_next(entries.len());
+                            return EditorAction::Redraw;
+                        }
+                        KeyCode::Enter => {
+                            self.subagent_panel.open_selected(entries);
+                            return EditorAction::Redraw;
+                        }
+                        _ => {}
                     }
-                    KeyCode::Down if self.input_buffer.is_empty() => {
-                        self.subagent_panel.select_next(entries.len());
-                        return EditorAction::Redraw;
-                    }
-                    KeyCode::Enter if self.input_buffer.is_empty() => {
-                        self.subagent_panel.open_selected(&entries);
-                        return EditorAction::Redraw;
-                    }
-                    _ => {}
                 }
             }
         }
