@@ -495,6 +495,9 @@ pub struct Agent {
     /// Optional persistent memory store.
     memory_store: Option<Arc<dyn crate::memory::MemoryStore>>,
     subagent_registry: Arc<std::sync::RwLock<SubagentRegistry>>,
+    /// Session-wide subagent concurrency semaphore shared across turns so
+    /// background children count against `max_concurrent` on subsequent turns.
+    subagent_semaphore: Arc<tokio::sync::Semaphore>,
     /// Async subagent completion channel (sender side).
     subagent_completion_tx:
         Option<tokio::sync::mpsc::UnboundedSender<crate::subagent_registry::SubagentCompletion>>,
@@ -533,6 +536,7 @@ impl Agent {
         };
         let checkpoints =
             CheckpointManager::new(&tool_ctx.workspace_root, uuid::Uuid::new_v4().to_string());
+        let max_concurrent = config.subagents.clone().clamped().max_concurrent;
         Self {
             config,
             backend,
@@ -556,6 +560,7 @@ impl Agent {
             approval_mode_slot: None,
             memory_store: None,
             subagent_registry: Arc::new(std::sync::RwLock::new(SubagentRegistry::new())),
+            subagent_semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
             subagent_completion_tx: None,
             subagent_completion_rx: None,
         }
@@ -595,6 +600,7 @@ impl Agent {
             history.push(ChatMessage::system(config.system_prompt.clone()));
         }
         let checkpoints = CheckpointManager::disabled(&tool_ctx.workspace_root);
+        let max_concurrent = config.subagents.clone().clamped().max_concurrent;
         Self {
             config,
             backend,
@@ -618,6 +624,7 @@ impl Agent {
             approval_mode_slot: None,
             memory_store: None,
             subagent_registry: Arc::new(std::sync::RwLock::new(SubagentRegistry::new())),
+            subagent_semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
             subagent_completion_tx: None,
             subagent_completion_rx: None,
         }
@@ -1536,9 +1543,7 @@ impl Agent {
                     approval_handler: self.approval_handler.clone(),
                     event_sink: self.event_sink.clone(),
                     max_cost_usd_remaining: remaining_budget,
-                    semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
-                        subagents.max_concurrent,
-                    )),
+                    semaphore: self.subagent_semaphore.clone(),
                     usage: self.subagent_usage.clone(),
                     depth: self.subagent_depth,
                     max_depth: 1,
