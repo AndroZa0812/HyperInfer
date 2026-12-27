@@ -38,7 +38,7 @@ HyperCode uses a `servers` array (not `mcpServers`):
         "env": {}
       },
       "enabled": true,
-      "auto_load": true
+      "auto_load": false
     },
     {
       "name": "linear",

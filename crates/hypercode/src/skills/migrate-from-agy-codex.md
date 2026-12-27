@@ -14,8 +14,10 @@ conventions. Apply only the sections for the tool you are leaving.
   directories in `~/.gemini/config/skills/` and `~/.agents/skills/`.
   HyperCode supports **both** `<name>/SKILL.md` directories and flat
   `<name>.md` files natively:
-  - User-level (all projects): copy skill folders (or `.md` files) to
-    `~/.hypercode/skills/` (e.g. `cp -r ~/.gemini/config/skills/code-review ~/.hypercode/skills/`).
+  - User-level (all projects): create the directory first with
+    `mkdir -p ~/.hypercode/skills/`, then copy skill folders (or `.md`
+    files) into it (e.g.
+    `cp -r ~/.gemini/config/skills/code-review ~/.hypercode/skills/`).
   - Project-level: copy to `.hypercode/skills/` in the repository.
 - **MCPs** — Antigravity stores MCP server configs in
   `~/.gemini/antigravity/mcp_config.json` (`{"mcpServers": {...}}`).
