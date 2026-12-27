@@ -41,3 +41,7 @@ jobs:
           github_action_config.auto_improve: true
           github_action_config.handle_push_trigger: true
           github_action_config.push_commands: '["/describe", "/review"]'
+          pr_reviewer.require_risk_assessment: true
+          pr_reviewer.require_merge_recommendation: true
+          pr_reviewer.min_finding_confidence: "7"
+          pr_reviewer.extra_instructions: "Prefix every finding title with a severity tag: [CRITICAL], [HIGH], [MEDIUM], or [LOW] (e.g. '[HIGH] Unscoped Delete'). Focus on correctness, security, and concurrency bugs; skip minor polish nitpicks."
