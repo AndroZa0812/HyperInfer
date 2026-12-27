@@ -26,11 +26,12 @@ pub async fn discover_models(
     discover_models_from_config(&effective).await
 }
 
-/// Discover models from a specific effective config (5s per-source timeout).
+/// Discover models from a specific effective config (preserves each cloud
+/// provider's own timeout while bounding named endpoints at 5s).
 pub async fn discover_models_from_config(
     effective: &EffectiveRuntimeConfig,
 ) -> Result<Vec<DiscoveredModel>, String> {
-    discover_models_from_config_with_timeout(effective, std::time::Duration::from_secs(5)).await
+    discover_models_inner(effective, None, std::time::Duration::from_secs(5)).await
 }
 
 /// Discover models from all configured providers and named endpoints in
@@ -39,6 +40,14 @@ pub async fn discover_models_from_config(
 pub async fn discover_models_from_config_with_timeout(
     effective: &EffectiveRuntimeConfig,
     per_source_timeout: std::time::Duration,
+) -> Result<Vec<DiscoveredModel>, String> {
+    discover_models_inner(effective, Some(per_source_timeout), per_source_timeout).await
+}
+
+async fn discover_models_inner(
+    effective: &EffectiveRuntimeConfig,
+    provider_timeout: Option<std::time::Duration>,
+    endpoint_timeout: std::time::Duration,
 ) -> Result<Vec<DiscoveredModel>, String> {
     let registry = Arc::new(ProviderRegistry::new());
     init_default_registry(&registry);
@@ -61,15 +70,19 @@ pub async fn discover_models_from_config_with_timeout(
                 let api_key = api_key.clone();
                 let label = provider_name.to_string();
                 tasks.push(Box::pin(async move {
-                    let res = match tokio::time::timeout(
-                        per_source_timeout,
-                        provider.list_models(&api_key),
-                    )
-                    .await
-                    {
-                        Ok(Ok(models)) => Ok(models),
-                        Ok(Err(e)) => Err(e.to_string()),
-                        Err(_) => Err(format!("timed out after {:?}", per_source_timeout)),
+                    let res = match provider_timeout {
+                        Some(limit) => {
+                            match tokio::time::timeout(limit, provider.list_models(&api_key)).await
+                            {
+                                Ok(Ok(models)) => Ok(models),
+                                Ok(Err(e)) => Err(e.to_string()),
+                                Err(_) => Err(format!("timed out after {:?}", limit)),
+                            }
+                        }
+                        None => provider
+                            .list_models(&api_key)
+                            .await
+                            .map_err(|e| e.to_string()),
                     };
                     (label, res)
                 }));
@@ -91,19 +104,19 @@ pub async fn discover_models_from_config_with_timeout(
             .collect();
         tasks.push(Box::pin(async move {
             let res = match tokio::time::timeout(
-                per_source_timeout,
+                endpoint_timeout,
                 discover_endpoint_models_with_headers(
                     &base_url,
                     Some(&api_key),
                     &name,
-                    per_source_timeout,
+                    endpoint_timeout,
                     &headers,
                 ),
             )
             .await
             {
                 Ok(r) => r,
-                Err(_) => Err(format!("timed out after {:?}", per_source_timeout)),
+                Err(_) => Err(format!("timed out after {:?}", endpoint_timeout)),
             };
             (format!("'{}' endpoint", name), res)
         }));
