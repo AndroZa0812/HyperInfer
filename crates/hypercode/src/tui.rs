@@ -2600,9 +2600,12 @@ impl TuiViewport {
         if let Some(ref inspected_id) = self.subagent_panel.inspected_id {
             if let Ok(reg) = self.subagent_registry.read() {
                 if let Some(entry) = reg.get(inspected_id) {
-                    let inspector_lines = crate::tui_subagents::render_subagent_inspector_lines(
+                    let max_rows = (self.size.rows as usize).saturating_sub(4).max(10);
+                    let inspector_lines = crate::tui_subagents::render_subagent_inspector_window(
                         &entry,
                         self.size.cols as usize,
+                        max_rows,
+                        self.subagent_panel.inspector_scroll,
                     );
                     out.push('\n');
                     for line in &inspector_lines {

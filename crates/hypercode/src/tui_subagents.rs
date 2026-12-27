@@ -94,9 +94,85 @@ fn elapsed_text(entry: &SubagentEntry) -> String {
     }
 }
 
+/// Strip ANSI escape sequences and non-printable control characters so untrusted
+/// transcript text or metadata cannot inject terminal commands.
+fn sanitize_terminal_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // Skip CSI (\x1b[...<final>) or OSC (\x1b]...BEL/ST) sequences.
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c == '\t' {
+            out.push_str("    ");
+        } else if c == '\r' || c.is_control() {
+            // Drop other C0/C1 control characters.
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Split sanitized text by lines and wrap each line to `max_width` display columns.
+fn wrap_sanitized_lines(text: &str, max_width: usize) -> Vec<String> {
+    let max_width = max_width.max(1);
+    let mut wrapped = Vec::new();
+    for raw_line in text.lines() {
+        let clean = sanitize_terminal_text(raw_line);
+        if clean.is_empty() {
+            wrapped.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut current_w = 0usize;
+        for ch in clean.chars() {
+            let mut buf = [0u8; 4];
+            let ch_w = str_display_width(ch.encode_utf8(&mut buf));
+            if current_w + ch_w > max_width && !current.is_empty() {
+                wrapped.push(std::mem::take(&mut current));
+                current_w = 0;
+            }
+            current.push(ch);
+            current_w += ch_w;
+        }
+        if !current.is_empty() {
+            wrapped.push(current);
+        }
+    }
+    if wrapped.is_empty() {
+        wrapped.push(String::new());
+    }
+    wrapped
+}
+
 fn tool_summary(entry: &SubagentEntry) -> String {
     match &entry.current_tool {
-        Some(tool) => format!("→ {}", tool),
+        Some(tool) => format!("→ {}", sanitize_terminal_text(tool)),
         None => String::new(),
     }
 }
@@ -105,7 +181,7 @@ fn tool_summary(entry: &SubagentEntry) -> String {
 pub fn render_subagent_sidebar_lines(
     entries: &[SubagentEntry],
     selected: usize,
-    _width: usize,
+    width: usize,
 ) -> Vec<String> {
     if entries.is_empty() {
         return vec!["  (no subagents)".to_string()];
@@ -127,9 +203,10 @@ pub fn render_subagent_sidebar_lines(
             line.push_str("  ");
         }
 
-        let role = truncate_to_width(&entry.role, 20);
+        let clean_role = sanitize_terminal_text(&entry.role);
+        let role = truncate_to_width(&clean_role, 20);
         line.push_str(&role);
-        let role_pad = " ".repeat(20 - str_display_width(&role));
+        let role_pad = " ".repeat(20usize.saturating_sub(str_display_width(&role)));
         line.push_str(&role_pad);
 
         line.push(' ');
@@ -142,13 +219,22 @@ pub fn render_subagent_sidebar_lines(
             line.push_str(&tool);
         }
 
-        lines.push(line);
+        if width > 0 {
+            lines.push(truncate_to_width(&line, width));
+        } else {
+            lines.push(line);
+        }
     }
 
-    lines.push(format!(
+    let hint = format!(
         "  Ctrl+B hide · ↑↓ select · Enter inspect · {} subagents",
         entries.len()
-    ));
+    );
+    lines.push(if width > 0 {
+        truncate_to_width(&hint, width)
+    } else {
+        hint
+    });
 
     lines
 }
@@ -156,30 +242,26 @@ pub fn render_subagent_sidebar_lines(
 fn transcript_item_lines(item: &SubagentTranscriptItem, width: usize) -> Vec<String> {
     match item {
         SubagentTranscriptItem::Prompt { text } => {
-            let mut lines = vec![format!(
-                "  [prompt] {}",
-                truncate_to_width(text, width - 10)
-            )];
-            if str_display_width(text) > width - 10 {
-                for line in text.lines().skip(1) {
-                    lines.push(format!(
-                        "            {}",
-                        truncate_to_width(line, width - 12)
-                    ));
+            let wrapped = wrap_sanitized_lines(text, width.saturating_sub(12).max(1));
+            let mut lines = Vec::with_capacity(wrapped.len());
+            for (i, line) in wrapped.into_iter().enumerate() {
+                if i == 0 {
+                    lines.push(format!("  [prompt] {}", line));
+                } else {
+                    lines.push(format!("           {}", line));
                 }
             }
             lines
         }
         SubagentTranscriptItem::AssistantText { text } => {
-            let mut lines = Vec::new();
-            for line in text.lines() {
-                lines.push(format!(
-                    "  [assistant] {}",
-                    truncate_to_width(line, width - 12)
-                ));
-            }
-            if lines.is_empty() {
-                lines.push("  [assistant] ".to_string());
+            let wrapped = wrap_sanitized_lines(text, width.saturating_sub(14).max(1));
+            let mut lines = Vec::with_capacity(wrapped.len());
+            for (i, line) in wrapped.into_iter().enumerate() {
+                if i == 0 {
+                    lines.push(format!("  [assistant] {}", line));
+                } else {
+                    lines.push(format!("              {}", line));
+                }
             }
             lines
         }
@@ -200,39 +282,70 @@ fn transcript_item_lines(item: &SubagentTranscriptItem, width: usize) -> Vec<Str
             } else {
                 "…"
             };
-            let target_trunc = truncate_to_width(target, width - 30);
+            let clean_name = sanitize_terminal_text(name);
+            let clean_target = sanitize_terminal_text(target);
+            let target_trunc = truncate_to_width(&clean_target, width.saturating_sub(30).max(1));
             let mut lines = vec![format!(
                 "  [tool] {} {} {} {}",
                 status,
-                name,
+                clean_name,
                 target_trunc,
                 if *is_error { "(error)" } else { "" }
             )];
             if let Some(out) = output {
-                let out_trunc = truncate_to_width(out, width - 14);
-                lines.push(format!("    output: {}", out_trunc));
+                let wrapped = wrap_sanitized_lines(out, width.saturating_sub(6).max(1));
+                for (i, line) in wrapped.into_iter().enumerate() {
+                    if i == 0 {
+                        lines.push(format!("    output: {}", line));
+                    } else {
+                        lines.push(format!("      {}", line));
+                    }
+                }
             }
             lines
         }
         SubagentTranscriptItem::Error { message } => {
-            vec![format!(
-                "  [error] {}",
-                truncate_to_width(message, width - 10)
-            )]
+            let wrapped = wrap_sanitized_lines(message, width.saturating_sub(11).max(1));
+            let mut lines = Vec::with_capacity(wrapped.len());
+            for (i, line) in wrapped.into_iter().enumerate() {
+                if i == 0 {
+                    lines.push(format!("  [error] {}", line));
+                } else {
+                    lines.push(format!("          {}", line));
+                }
+            }
+            lines
         }
     }
 }
 
 /// Render the drill-in inspector for a single subagent.
 pub fn render_subagent_inspector_lines(entry: &SubagentEntry, width: usize) -> Vec<String> {
+    if width < 30 {
+        return vec![truncate_to_width("Widen terminal to inspect", width)];
+    }
+
     let mut lines = Vec::new();
+    let clean_role = sanitize_terminal_text(&entry.role);
+    let clean_id = sanitize_terminal_text(&entry.id);
+    let clean_model = sanitize_terminal_text(&entry.model);
+    let clean_iso = sanitize_terminal_text(&entry.isolation);
 
     // Header
-    lines.push(format!("═══ Subagent Inspector: {} ═══", entry.role));
-    lines.push(format!("  id: {}", entry.id));
+    lines.push(truncate_to_width(
+        &format!("═══ Subagent Inspector: {} ═══", clean_role),
+        width,
+    ));
+    lines.push(truncate_to_width(&format!("  id: {}", clean_id), width));
     lines.push(format!("  profile: {:?}", entry.profile));
-    lines.push(format!("  model: {}", entry.model));
-    lines.push(format!("  isolation: {}", entry.isolation));
+    lines.push(truncate_to_width(
+        &format!("  model: {}", clean_model),
+        width,
+    ));
+    lines.push(truncate_to_width(
+        &format!("  isolation: {}", clean_iso),
+        width,
+    ));
     lines.push(format!("  status: {}", status_badge(&entry.status)));
     lines.push(format!("  elapsed: {}", elapsed_text(entry)));
     lines.push("─".repeat(width));
@@ -252,6 +365,34 @@ pub fn render_subagent_inspector_lines(entry: &SubagentEntry, width: usize) -> V
     lines.push("  Esc back · ↑↓ scroll".to_string());
 
     lines
+}
+
+/// Render a height-limited, scrolled window of the inspector view so Up/Down/PgUp/PgDn
+/// navigate through long transcripts while keeping header and footer visible.
+pub fn render_subagent_inspector_window(
+    entry: &SubagentEntry,
+    width: usize,
+    max_rows: usize,
+    scroll: usize,
+) -> Vec<String> {
+    let all = render_subagent_inspector_lines(entry, width);
+    if all.len() <= max_rows || max_rows < 5 {
+        return all;
+    }
+    // Keep the top header (first 8 lines) and footer (last 2 lines) pinned when space permits.
+    let header_len = 8.min(all.len());
+    let footer_len = 2.min(all.len().saturating_sub(header_len));
+    let body = &all[header_len..all.len().saturating_sub(footer_len)];
+    let body_budget = max_rows.saturating_sub(header_len + footer_len).max(1);
+    let max_scroll = body.len().saturating_sub(body_budget);
+    let clamped_scroll = scroll.min(max_scroll);
+
+    let mut out = Vec::with_capacity(max_rows);
+    out.extend_from_slice(&all[..header_len]);
+    let end = (clamped_scroll + body_budget).min(body.len());
+    out.extend_from_slice(&body[clamped_scroll..end]);
+    out.extend_from_slice(&all[all.len() - footer_len..]);
+    out
 }
 
 #[cfg(test)]

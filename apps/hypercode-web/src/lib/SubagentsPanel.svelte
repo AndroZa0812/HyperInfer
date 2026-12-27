@@ -19,6 +19,7 @@
 	let loading = $state(false);
 	let error: string | null = $state(null);
 	let pollInterval: ReturnType<typeof setInterval> | null = $state(null);
+	let detailRequestSeq = 0;
 
 	function statusBadgeVariant(status: string): 'success' | 'error' | 'info' | 'neutral' {
 		if (status.startsWith('running')) return 'info';
@@ -50,15 +51,21 @@
 	}
 
 	async function loadDetail(id: string) {
+		const reqSeq = ++detailRequestSeq;
 		selectedId = id;
 		loading = true;
 		try {
-			selectedEntry = await webApi.getSessionSubagent(sessionId, id);
+			const entry = await webApi.getSessionSubagent(sessionId, id);
+			if (reqSeq !== detailRequestSeq) return;
+			selectedEntry = entry;
 			error = null;
 		} catch (e) {
+			if (reqSeq !== detailRequestSeq) return;
 			error = e instanceof Error ? e.message : String(e);
 		} finally {
-			loading = false;
+			if (reqSeq === detailRequestSeq) {
+				loading = false;
+			}
 		}
 	}
 
@@ -84,15 +91,23 @@
 	}
 
 	$effect(() => {
+		const _sid = sessionId;
 		if (open) {
+			detailRequestSeq++;
+			selectedId = null;
+			selectedEntry = null;
 			loadSummaries();
 			startPolling();
 		} else {
+			detailRequestSeq++;
 			stopPolling();
 			selectedId = null;
 			selectedEntry = null;
 		}
-		return () => stopPolling();
+		return () => {
+			detailRequestSeq++;
+			stopPolling();
+		};
 	});
 </script>
 
@@ -114,7 +129,7 @@
 				<!-- Detail view -->
 				<div>
 					<div class="mb-4">
-						<Button variant="secondary" size="sm" onclick={() => { selectedId = null; selectedEntry = null; }}>
+						<Button variant="secondary" size="sm" onclick={() => { detailRequestSeq++; selectedId = null; selectedEntry = null; }}>
 							← Back to list
 						</Button>
 					</div>

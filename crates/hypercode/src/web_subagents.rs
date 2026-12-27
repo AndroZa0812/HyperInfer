@@ -68,8 +68,8 @@ pub(crate) async fn list_session_subagents_handler(
 
     let s = session_arc.lock().await;
     let registry = s.subagent_registry();
-    let entries = match registry.read() {
-        Ok(reg) => reg.list(),
+    let summaries = match registry.read() {
+        Ok(reg) => reg.entries().iter().map(entry_to_summary).collect(),
         Err(e) => {
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -78,7 +78,6 @@ pub(crate) async fn list_session_subagents_handler(
         }
     };
 
-    let summaries: Vec<SubagentSummary> = entries.iter().map(entry_to_summary).collect();
     Ok(Json(summaries))
 }
 

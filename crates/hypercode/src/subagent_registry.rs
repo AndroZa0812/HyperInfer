@@ -236,6 +236,11 @@ impl SubagentRegistry {
         self.entries.clone()
     }
 
+    /// Borrow all entries directly without cloning transcripts.
+    pub fn entries(&self) -> &[SubagentEntry] {
+        &self.entries
+    }
+
     pub fn get(&self, id: &str) -> Option<SubagentEntry> {
         self.by_id.get(id).map(|&i| self.entries[i].clone())
     }
