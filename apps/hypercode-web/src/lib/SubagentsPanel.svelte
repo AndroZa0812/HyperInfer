@@ -170,9 +170,9 @@
 				<button class="rounded p-1 hover:bg-gray-200 dark:hover:bg-gray-700" aria-label="Close subagents panel" onclick={onClose}>✕</button>
 			</div>
 
-			{#if (selectedEntry ? detailError : listError)}
+			{#if (selectedId ? detailError : listError)}
 				<div class="mb-4 p-3 bg-[var(--error)]/10 border border-[var(--error)] rounded-lg text-sm text-[var(--error)]">
-					{selectedEntry ? detailError : listError}
+					{selectedId ? detailError : listError}
 				</div>
 			{/if}
 

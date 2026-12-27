@@ -2642,6 +2642,13 @@ impl TuiViewport {
                     out.push_str(line);
                     out.push('\n');
                 }
+            } else {
+                out.push('\n');
+                out.push_str(&truncate_to_width(
+                    "Subagent transcript no longer retained (Esc back)",
+                    self.size.cols as usize,
+                ));
+                out.push('\n');
             }
         }
         // Subagent sidebar (when visible but not inspecting).

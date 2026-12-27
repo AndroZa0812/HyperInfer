@@ -426,8 +426,8 @@ pub fn inspector_max_scroll(entry: &SubagentEntry, width: usize, max_rows: usize
     if all.len() <= max_rows || max_rows == 0 {
         return 0;
     }
-    let (header_len, footer_len, body_budget) = inspector_chrome_layout(all.len(), max_rows);
-    let body_len = all.len().saturating_sub(header_len + footer_len);
+    let (_, _, body_budget) = inspector_chrome_layout(all.len(), max_rows);
+    let body_len = all.len().saturating_sub(10);
     body_len.saturating_sub(body_budget)
 }
 
