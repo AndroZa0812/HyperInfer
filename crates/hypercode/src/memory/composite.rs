@@ -171,11 +171,16 @@ impl MemoryStore for CompositeMemoryStore {
     ) -> Result<Vec<MemoryHit>, MemoryError> {
         match scope {
             Some(MemoryScope::User) => {
-                // User scope is always local
-                self.local.search(query, scope, limit).await
+                if self.should_use_remote(MemoryScope::User) {
+                    self.federated_search(query, scope, limit).await
+                } else {
+                    self.local.search(query, scope, limit).await
+                }
             }
             Some(MemoryScope::Team) => {
-                // Team scope is always remote
+                if !self.should_use_remote(MemoryScope::Team) {
+                    return self.local.search(query, scope, limit).await;
+                }
                 match self.remote.search(query, scope, limit).await {
                     Ok(hits) => Ok(hits),
                     Err(e) => {
@@ -184,10 +189,13 @@ impl MemoryStore for CompositeMemoryStore {
                     }
                 }
             }
-            Some(MemoryScope::Repo) | None => {
-                // Repo or unscoped: federate
+            Some(MemoryScope::Repo) => {
+                if !self.should_use_remote(MemoryScope::Repo) {
+                    return self.local.search(query, scope, limit).await;
+                }
                 self.federated_search(query, scope, limit).await
             }
+            None => self.federated_search(query, None, limit).await,
         }
     }
 
@@ -206,8 +214,17 @@ impl MemoryStore for CompositeMemoryStore {
         limit: usize,
     ) -> Result<Vec<MemoryRecord>, MemoryError> {
         match scope {
-            Some(MemoryScope::User) => self.local.list(scope, include_expired, limit).await,
+            Some(MemoryScope::User) => {
+                if self.should_use_remote(MemoryScope::User) {
+                    self.federated_list(scope, include_expired, limit).await
+                } else {
+                    self.local.list(scope, include_expired, limit).await
+                }
+            }
             Some(MemoryScope::Team) => {
+                if !self.should_use_remote(MemoryScope::Team) {
+                    return self.local.list(scope, include_expired, limit).await;
+                }
                 match self.remote.list(scope, include_expired, limit).await {
                     Ok(records) => Ok(records),
                     Err(e) => {
@@ -216,9 +233,13 @@ impl MemoryStore for CompositeMemoryStore {
                     }
                 }
             }
-            Some(MemoryScope::Repo) | None => {
+            Some(MemoryScope::Repo) => {
+                if !self.should_use_remote(MemoryScope::Repo) {
+                    return self.local.list(scope, include_expired, limit).await;
+                }
                 self.federated_list(scope, include_expired, limit).await
             }
+            None => self.federated_list(None, include_expired, limit).await,
         }
     }
 
@@ -248,22 +269,32 @@ impl MemoryStore for CompositeMemoryStore {
 
         match scope {
             MemoryScope::Repo => {
-                // Clear both local and remote
-                let local_fut = self.local.clear(scope, false);
-                let remote_fut = self.remote.clear(scope, false);
-                let (local_result, remote_result) = tokio::join!(local_fut, remote_fut);
-                let local_count = local_result.unwrap_or(0);
-                let remote_count = remote_result.unwrap_or(0);
-                Ok(local_count + remote_count)
+                if !self.should_use_remote(MemoryScope::Repo) {
+                    return self.local.clear(scope, false).await;
+                }
+                // Clear both local and remote and propagate any failure.
+                let (local_result, remote_result) = tokio::join!(
+                    self.local.clear(scope, false),
+                    self.remote.clear(scope, false),
+                );
+                match (local_result, remote_result) {
+                    (Ok(l), Ok(r)) => Ok(l + r),
+                    (Ok(l), Err(e)) => Err(MemoryError::Remote(format!(
+                        "cleared {l} local repo memories, but remote clear failed: {e}"
+                    ))),
+                    (Err(e), Ok(r)) => Err(MemoryError::Remote(format!(
+                        "cleared {r} remote repo memories, but local clear failed: {e}"
+                    ))),
+                    (Err(le), Err(re)) => Err(MemoryError::Remote(format!(
+                        "local clear failed ({le}); remote clear failed ({re})"
+                    ))),
+                }
             }
             MemoryScope::Team => {
-                // Clear remote only
-                match self.remote.clear(scope, false).await {
-                    Ok(count) => Ok(count),
-                    Err(e) => {
-                        warn!("Remote team clear failed: {}", e);
-                        Ok(0)
-                    }
+                if self.should_use_remote(MemoryScope::Team) {
+                    self.remote.clear(scope, false).await
+                } else {
+                    self.local.clear(scope, false).await
                 }
             }
             MemoryScope::User => {

@@ -2421,8 +2421,8 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
     let remote_gateway = eff
         .endpoints
         .iter()
-        .find(|ep| ep.kind == "gateway" && !ep.base_url.is_empty())
-        .and_then(|ep| {
+        .filter(|ep| ep.kind == "gateway" && !ep.base_url.is_empty())
+        .find_map(|ep| {
             ep.api_key
                 .as_ref()
                 .filter(|k| !k.is_empty())
