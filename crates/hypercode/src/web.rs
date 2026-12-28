@@ -235,6 +235,8 @@ pub struct SessionDetail {
     pub max_cost_usd: Option<f64>,
     #[serde(default)]
     pub gate_results: Vec<crate::gates::GateResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<crate::plan::PlanState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -299,6 +301,11 @@ pub enum WebStreamEvent {
         role: String,
         status: String,
         summary: String,
+    },
+    PlanUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        explanation: Option<String>,
+        steps: Vec<crate::plan::PlanStep>,
     },
     ContextCompacted {
         tokens_before: usize,
@@ -610,6 +617,7 @@ impl WebSession {
             worktree: self.worktree.as_ref().map(|wt| wt.info().clone()),
             max_cost_usd: self.agent.max_cost_usd(),
             gate_results: self.gate_results.clone(),
+            plan: self.agent.plan_state(),
         }
     }
 }
@@ -1440,6 +1448,8 @@ async fn completions_handler(
 struct WebSessionUiState {
     pub messages: Vec<WebChatMessage>,
     pub command_logs: Vec<WebToolExecution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<crate::plan::PlanState>,
 }
 
 /// Persist a web session to the session store if available.
@@ -1448,6 +1458,7 @@ async fn persist_web_session(state: &WebState, session_id: &str, session: &WebSe
         let ui_state = WebSessionUiState {
             messages: session.messages.clone(),
             command_logs: session.command_logs.clone(),
+            plan: session.agent.plan_state(),
         };
         let ui_state_json = serde_json::to_string(&ui_state).ok();
 
@@ -1486,6 +1497,7 @@ async fn load_persisted_sessions(state: &WebState) {
                         .unwrap_or(WebSessionUiState {
                             messages: vec![],
                             command_logs: vec![],
+                            plan: None,
                         });
 
                     // Create a WebSession from the persisted data. The agent
@@ -2470,6 +2482,10 @@ pub(crate) fn web_event(event: &AgentEvent) -> Option<WebStreamEvent> {
             status: if *is_error { "failed" } else { "completed" }.to_string(),
             summary: format!("{:?} in {} steps", profile, steps_taken),
         }),
+        AgentEvent::PlanUpdated { explanation, steps } => Some(WebStreamEvent::PlanUpdated {
+            explanation: explanation.clone(),
+            steps: steps.clone(),
+        }),
         _ => None,
     }
 }
@@ -2824,7 +2840,7 @@ async fn send_message_handler(
     Path(id): Path<String>,
     Json(body): Json<SendMessageRequest>,
 ) -> Response {
-    let prompt = body.prompt.trim().to_string();
+    let mut prompt = body.prompt.trim().to_string();
     if prompt.is_empty()
         && body.attachments.is_empty()
         && body.images.is_empty()
@@ -2842,110 +2858,148 @@ async fn send_message_handler(
             };
             let mut session = session_arc.lock().await;
 
-            let command = prompt
-                .split_whitespace()
-                .next()
-                .unwrap_or(&prompt)
-                .to_string();
-            let is_clear = matches!(
-                cmd_res.as_ref().ok(),
-                Some(ReplCommand::Reset | ReplCommand::Clear)
-            );
-            let is_quit = matches!(cmd_res.as_ref().ok(), Some(ReplCommand::Quit));
-
-            let (output, is_error, tokens_before, tokens_after) = match cmd_res {
-                Ok(ReplCommand::Compact) => {
-                    let before = session.agent.estimated_tokens();
-                    let (msg, _) = execute_repl_command(
-                        &mut session.agent,
-                        ReplCommand::Compact,
-                        &state.sandbox_label,
-                    )
-                    .await;
-                    let after = session.agent.estimated_tokens();
-                    (msg, false, Some(before), Some(after))
-                }
-                Ok(cmd) => {
-                    let (msg, _) =
-                        execute_repl_command(&mut session.agent, cmd, &state.sandbox_label).await;
-                    (msg, false, None, None)
-                }
-                Err(err_msg) => (err_msg, true, None, None),
-            };
-
-            // For web, /quit does not clear history; return a friendly message instead
-            let final_output = if is_quit {
-                "Web sessions stay active in the browser; start a New Session or close the tab to leave.".to_string()
-            } else {
-                output
-            };
-
-            if is_clear {
-                session.messages.clear();
-                session.command_logs.clear();
-            } else {
-                session.messages.push(WebChatMessage {
-                    id: Uuid::new_v4().to_string(),
-                    role: "user".to_string(),
-                    content: prompt.clone(),
-                    timestamp: Utc::now(),
-                    tool_events: Vec::new(),
-                    attachments: Vec::new(),
-                    image_names: Vec::new(),
-                    branch_index: None,
-                    branch_count: None,
-                });
-                session.messages.push(WebChatMessage {
-                    id: Uuid::new_v4().to_string(),
-                    role: "command".to_string(),
-                    content: final_output.clone(),
-                    timestamp: Utc::now(),
-                    tool_events: Vec::new(),
-                    attachments: Vec::new(),
-                    image_names: Vec::new(),
-                    branch_index: None,
-                    branch_count: None,
-                });
-            }
-            drop(session);
-
-            // Build SSE response with CommandResult event
-            let mut body = String::new();
-            let session_for_event = session_arc.lock().await;
-            let model_str = session_for_event.agent.model().to_string();
-            let approval_str = format!("{:?}", session_for_event.agent.approval_mode());
-            drop(session_for_event);
-            let event = WebStreamEvent::CommandResult {
-                command,
-                output: final_output,
-                is_error,
-                cleared: is_clear,
-                model: Some(model_str),
-                approval_mode: Some(approval_str),
-                tokens_before,
-                tokens_after,
-            };
-            let json = serde_json::to_string(&event).unwrap_or_default();
-            body.push_str(&format!("data: {}\n\n", json));
-
-            // If compaction occurred, also emit ContextCompacted
-            if let (Some(before), Some(after)) = (tokens_before, tokens_after) {
-                if before > after {
-                    let compact_event = WebStreamEvent::ContextCompacted {
-                        tokens_before: before,
-                        tokens_after: after,
+            // `/execute` with an active plan switches out of Plan mode and falls
+            // through to run the execution turn against the pinned plan steps.
+            if matches!(cmd_res, Ok(ReplCommand::Execute)) {
+                if let Some(plan) = session.agent.plan_state().filter(|p| !p.is_empty()) {
+                    if matches!(
+                        session.agent.approval_mode(),
+                        crate::agent::ApprovalMode::Plan | crate::agent::ApprovalMode::ChatOnly
+                    ) {
+                        let target = session.agent.previous_build_mode();
+                        session.agent.set_approval_mode(target);
+                        session.agent.persist_ui_state();
+                    }
+                    prompt = plan.format_for_execution_prompt();
+                    drop(session);
+                } else {
+                    let event = WebStreamEvent::CommandResult {
+                        command: "/execute".to_string(),
+                        output:
+                            "No active plan to execute. Create a plan first (e.g. in Plan mode)."
+                                .to_string(),
+                        is_error: true,
+                        cleared: false,
+                        model: None,
+                        approval_mode: None,
+                        tokens_before: None,
+                        tokens_after: None,
                     };
-                    let json = serde_json::to_string(&compact_event).unwrap_or_default();
-                    body.push_str(&format!("data: {}\n\n", json));
+                    let data = serde_json::to_string(&event).unwrap_or_default();
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {}\n\n", data),
+                    )
+                        .into_response();
                 }
-            }
+            } else {
+                let command = prompt
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(&prompt)
+                    .to_string();
+                let is_clear = matches!(
+                    cmd_res.as_ref().ok(),
+                    Some(ReplCommand::Reset | ReplCommand::Clear)
+                );
+                let is_quit = matches!(cmd_res.as_ref().ok(), Some(ReplCommand::Quit));
 
-            return (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "text/event-stream")],
-                body,
-            )
-                .into_response();
+                let (output, is_error, tokens_before, tokens_after) = match cmd_res {
+                    Ok(ReplCommand::Compact) => {
+                        let before = session.agent.estimated_tokens();
+                        let (msg, _) = execute_repl_command(
+                            &mut session.agent,
+                            ReplCommand::Compact,
+                            &state.sandbox_label,
+                        )
+                        .await;
+                        let after = session.agent.estimated_tokens();
+                        (msg, false, Some(before), Some(after))
+                    }
+                    Ok(cmd) => {
+                        let (msg, _) =
+                            execute_repl_command(&mut session.agent, cmd, &state.sandbox_label)
+                                .await;
+                        (msg, false, None, None)
+                    }
+                    Err(err_msg) => (err_msg, true, None, None),
+                };
+
+                // For web, /quit does not clear history; return a friendly message instead
+                let final_output = if is_quit {
+                    "Web sessions stay active in the browser; start a New Session or close the tab to leave.".to_string()
+                } else {
+                    output
+                };
+
+                if is_clear {
+                    session.messages.clear();
+                    session.command_logs.clear();
+                } else {
+                    session.messages.push(WebChatMessage {
+                        id: Uuid::new_v4().to_string(),
+                        role: "user".to_string(),
+                        content: prompt.clone(),
+                        timestamp: Utc::now(),
+                        tool_events: Vec::new(),
+                        attachments: Vec::new(),
+                        image_names: Vec::new(),
+                        branch_index: None,
+                        branch_count: None,
+                    });
+                    session.messages.push(WebChatMessage {
+                        id: Uuid::new_v4().to_string(),
+                        role: "command".to_string(),
+                        content: final_output.clone(),
+                        timestamp: Utc::now(),
+                        tool_events: Vec::new(),
+                        attachments: Vec::new(),
+                        image_names: Vec::new(),
+                        branch_index: None,
+                        branch_count: None,
+                    });
+                }
+                drop(session);
+
+                // Build SSE response with CommandResult event
+                let mut body = String::new();
+                let session_for_event = session_arc.lock().await;
+                let model_str = session_for_event.agent.model().to_string();
+                let approval_str = format!("{:?}", session_for_event.agent.approval_mode());
+                drop(session_for_event);
+                let event = WebStreamEvent::CommandResult {
+                    command,
+                    output: final_output,
+                    is_error,
+                    cleared: is_clear,
+                    model: Some(model_str),
+                    approval_mode: Some(approval_str),
+                    tokens_before,
+                    tokens_after,
+                };
+                let json = serde_json::to_string(&event).unwrap_or_default();
+                body.push_str(&format!("data: {}\n\n", json));
+
+                // If compaction occurred, also emit ContextCompacted
+                if let (Some(before), Some(after)) = (tokens_before, tokens_after) {
+                    if before > after {
+                        let compact_event = WebStreamEvent::ContextCompacted {
+                            tokens_before: before,
+                            tokens_after: after,
+                        };
+                        let json = serde_json::to_string(&compact_event).unwrap_or_default();
+                        body.push_str(&format!("data: {}\n\n", json));
+                    }
+                }
+
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    body,
+                )
+                    .into_response();
+            }
         }
     }
 
@@ -6661,5 +6715,24 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn test_web_event_maps_plan_updated() {
+        let ev = crate::agent::AgentEvent::PlanUpdated {
+            explanation: Some("Step 1 done".to_string()),
+            steps: vec![crate::plan::PlanStep {
+                content: "Write tests".to_string(),
+                status: crate::plan::PlanStepStatus::Completed,
+                priority: crate::plan::PlanPriority::High,
+            }],
+        };
+        let mapped = web_event(&ev).expect("plan_updated should map to WebStreamEvent");
+        let val = serde_json::to_value(&mapped).unwrap();
+        assert_eq!(val["type"], "plan_updated");
+        assert_eq!(val["explanation"], "Step 1 done");
+        assert_eq!(val["steps"][0]["content"], "Write tests");
+        assert_eq!(val["steps"][0]["status"], "completed");
+        assert_eq!(val["steps"][0]["priority"], "high");
     }
 }

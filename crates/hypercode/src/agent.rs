@@ -301,6 +301,10 @@ pub enum AgentEvent {
         is_error: bool,
         worktree_branch: Option<String>,
     },
+    PlanUpdated {
+        explanation: Option<String>,
+        steps: Vec<crate::plan::PlanStep>,
+    },
 }
 
 /// Trait for receiving real-time `AgentEvent` notifications.
@@ -416,6 +420,8 @@ impl Default for AgentConfig {
                 "for independent implementation tasks in isolated git worktrees.\n",
                 "Always run relevant build, test, and lint checks after your edits and fix any ",
                 "reported errors before finishing.\n",
+                "For multi-step tasks (3+ steps), use `update_plan` to maintain a concise live ",
+                "execution checklist and update it as each step moves from `in_progress` to `completed`.\n",
                 "You may use GitHub Flavored Markdown (tables, fenced code blocks), ",
                 "```mermaid diagrams, and inline `$...$` or display `$$...$$` LaTeX math when helpful.\n"
             )
@@ -511,6 +517,10 @@ pub struct Agent {
             >,
         >,
     >,
+    /// Live execution plan shared with `tool_ctx.plan_state`.
+    plan_state: Arc<std::sync::Mutex<Option<crate::plan::PlanState>>>,
+    /// Last non-Plan/non-ChatOnly approval mode to restore on `/execute`.
+    previous_build_mode: ApprovalMode,
 }
 
 impl Agent {
@@ -542,7 +552,12 @@ impl Agent {
         let subagent_budget_slot = config
             .max_cost_usd
             .map(|cap| Arc::new(std::sync::Mutex::new(cap)));
-        Self {
+        let plan_state = tool_ctx.plan_state.clone();
+        let previous_build_mode = match config.approval_mode {
+            ApprovalMode::Plan | ApprovalMode::ChatOnly => ApprovalMode::ApproveMutations,
+            other => other,
+        };
+        let mut agent = Self {
             config,
             backend,
             registry,
@@ -569,7 +584,11 @@ impl Agent {
             subagent_budget_slot,
             subagent_completion_tx: None,
             subagent_completion_rx: None,
-        }
+            plan_state,
+            previous_build_mode,
+        };
+        agent.sync_plan_callback();
+        agent
     }
 
     /// Attach a persistent memory store and register memory tools.
@@ -610,7 +629,12 @@ impl Agent {
         let subagent_budget_slot = config
             .max_cost_usd
             .map(|cap| Arc::new(std::sync::Mutex::new(cap)));
-        Self {
+        let plan_state = tool_ctx.plan_state.clone();
+        let previous_build_mode = match config.approval_mode {
+            ApprovalMode::Plan | ApprovalMode::ChatOnly => ApprovalMode::ApproveMutations,
+            other => other,
+        };
+        let mut agent = Self {
             config,
             backend,
             registry,
@@ -637,7 +661,11 @@ impl Agent {
             subagent_budget_slot,
             subagent_completion_tx: None,
             subagent_completion_rx: None,
-        }
+            plan_state,
+            previous_build_mode,
+        };
+        agent.sync_plan_callback();
+        agent
     }
 
     pub fn with_mcp_manager(mut self, manager: Arc<McpManager>) -> Self {
@@ -725,8 +753,42 @@ impl Agent {
         self
     }
 
+    fn sync_plan_callback(&mut self) {
+        let sink = self.event_sink.clone();
+        self.tool_ctx.on_plan_updated = Some(Arc::new(move |plan: &crate::plan::PlanState| {
+            sink.on_event(&AgentEvent::PlanUpdated {
+                explanation: plan.explanation.clone(),
+                steps: plan.steps.clone(),
+            });
+        }));
+    }
+
+    /// Return a snapshot of the current live execution plan, if any.
+    pub fn plan_state(&self) -> Option<crate::plan::PlanState> {
+        self.plan_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Replace the current live execution plan.
+    pub fn set_plan_state(&mut self, plan: Option<crate::plan::PlanState>) {
+        *self.plan_state.lock().unwrap_or_else(|p| p.into_inner()) = plan;
+    }
+
+    /// Shared handle to the live execution plan state.
+    pub fn plan_state_arc(&self) -> Arc<std::sync::Mutex<Option<crate::plan::PlanState>>> {
+        self.plan_state.clone()
+    }
+
+    /// Return the last build-capable approval mode to restore on `/execute`.
+    pub fn previous_build_mode(&self) -> ApprovalMode {
+        self.previous_build_mode
+    }
+
     pub fn with_event_sink<S: EventSink + 'static>(mut self, sink: S) -> Self {
         self.event_sink = Arc::new(sink);
+        self.sync_plan_callback();
         self
     }
 
@@ -744,6 +806,7 @@ impl Agent {
 
     pub fn set_event_sink<S: EventSink + 'static>(&mut self, sink: S) {
         self.event_sink = Arc::new(sink);
+        self.sync_plan_callback();
     }
 
     pub fn with_hook_runner(mut self, runner: Arc<HookRunner>) -> Self {
@@ -807,7 +870,9 @@ impl Agent {
 
     /// Swap the event sink, returning the previous one.
     pub fn swap_event_sink(&mut self, sink: Arc<dyn EventSink>) -> Arc<dyn EventSink> {
-        std::mem::replace(&mut self.event_sink, sink)
+        let prev = std::mem::replace(&mut self.event_sink, sink);
+        self.sync_plan_callback();
+        prev
     }
 
     /// Swap the approval handler, returning the previous one.
@@ -971,6 +1036,7 @@ impl Agent {
         }
         self.token_accounting.last_prompt_tokens = None;
         self.token_accounting.last_history_len = 0;
+        *self.plan_state.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// Attach a session store for durable persistence.
@@ -1009,7 +1075,7 @@ impl Agent {
         self.session_store.as_ref()
     }
 
-    /// Persist the current approval mode to the session store's ui_state_json.
+    /// Persist the current approval mode and live plan to the session store's ui_state_json.
     /// Best-effort: ignores errors if the store is unavailable or the write fails.
     pub fn persist_ui_state(&self) {
         let (store, sid) = match (&self.session_store, &self.session_id) {
@@ -1024,7 +1090,27 @@ impl Agent {
             ApprovalMode::ChatOnly => "chat",
             ApprovalMode::Plan => "plan",
         };
-        let json = serde_json::json!({ "approval_mode": mode_str }).to_string();
+        let mut obj = store
+            .get_session(sid)
+            .ok()
+            .flatten()
+            .and_then(|rec| rec.ui_state_json)
+            .and_then(|s| {
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok()
+            })
+            .unwrap_or_default();
+        obj.insert(
+            "approval_mode".to_string(),
+            serde_json::Value::String(mode_str.to_string()),
+        );
+        if let Some(plan) = self.plan_state() {
+            if let Ok(val) = serde_json::to_value(&plan) {
+                obj.insert("plan".to_string(), val);
+            }
+        } else {
+            obj.remove("plan");
+        }
+        let json = serde_json::Value::Object(obj).to_string();
         let _ = store.update_ui_state(sid, &json);
     }
 
@@ -1047,8 +1133,15 @@ impl Agent {
         store: &SessionStore,
         session_id: &str,
     ) -> Result<usize, SessionError> {
-        // Verify session exists
-        store.get_session(session_id)?;
+        // Verify session exists and restore persisted plan if present
+        let persisted = store.get_session(session_id)?;
+        let restored_plan = persisted
+            .as_ref()
+            .and_then(|rec| rec.ui_state_json.as_deref())
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|v| v.get("plan").cloned())
+            .and_then(|p| serde_json::from_value::<crate::plan::PlanState>(p).ok());
+        self.set_plan_state(restored_plan);
 
         // If there's a latest step, restore its history
         if let Some(step) = store.latest_step(session_id)? {
@@ -1224,6 +1317,9 @@ impl Agent {
 
     /// Set the approval mode (writes through to the shared slot if any).
     pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
+        if !matches!(mode, ApprovalMode::Plan | ApprovalMode::ChatOnly) {
+            self.previous_build_mode = mode;
+        }
         self.config.approval_mode = mode;
         if let Some(slot) = &self.approval_mode_slot {
             *slot.lock().unwrap() = mode;
@@ -1958,6 +2054,9 @@ impl Agent {
                             {
                                 had_mutations = true;
                             }
+                            if tc.name == "update_plan" && !output.is_error {
+                                self.persist_ui_state();
+                            }
                         }
                         self.event_sink.on_event(&AgentEvent::ToolExecuted {
                             tool_call: tc.clone(),
@@ -2063,6 +2162,9 @@ impl Agent {
 
                     if (tc.name == "write_file" || tc.name == "edit_file") && !output.is_error {
                         had_mutations = true;
+                    }
+                    if tc.name == "update_plan" && !output.is_error {
+                        self.persist_ui_state();
                     }
                     self.event_sink.on_event(&AgentEvent::ToolExecuted {
                         tool_call: tc.clone(),
@@ -2928,10 +3030,11 @@ mod tests {
         let registry = ToolRegistry::with_default_agent_tools();
         assert!(registry.get("invoke_subagent").is_some());
         assert!(registry.get("manage_subagents").is_some());
+        assert!(registry.get("update_plan").is_some());
         assert_eq!(
             registry.definitions().len(),
-            11,
-            "6 base tools + invoke_subagent + manage_subagents + use_skill + list_skills + save_skill"
+            12,
+            "6 base tools + invoke_subagent + manage_subagents + use_skill + list_skills + save_skill + update_plan"
         );
     }
 

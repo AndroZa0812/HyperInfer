@@ -1015,3 +1015,107 @@ async fn test_session_close_detaches_attached_session() {
     );
     shared_turn.end();
 }
+
+#[tokio::test]
+async fn test_v2_plan_updated_emits_session_update_plan() {
+    use crate::agent::{AgentEvent, EventSink};
+    use crate::plan::{PlanPriority, PlanStep, PlanStepStatus};
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
+    let sink = AcpEventSink::new_versioned(AcpOutbound::new(tx), "sess-plan".to_string(), false, 2);
+    sink.on_event(&AgentEvent::PlanUpdated {
+        explanation: Some("Updated checklist".to_string()),
+        steps: vec![
+            PlanStep {
+                content: "Inspect repo".to_string(),
+                status: PlanStepStatus::Completed,
+                priority: PlanPriority::High,
+            },
+            PlanStep {
+                content: "Implement feature".to_string(),
+                status: PlanStepStatus::InProgress,
+                priority: PlanPriority::Medium,
+            },
+            PlanStep {
+                content: "Optional cleanup".to_string(),
+                status: PlanStepStatus::Skipped,
+                priority: PlanPriority::Low,
+            },
+            PlanStep {
+                content: "Retry failing check".to_string(),
+                status: PlanStepStatus::Failed,
+                priority: PlanPriority::High,
+            },
+        ],
+    });
+
+    let raw = rx.recv().await.expect("plan notification");
+    let note: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(note["method"], "session/update");
+    assert_eq!(note["params"]["sessionId"], "sess-plan");
+    assert_eq!(note["params"]["update"]["sessionUpdate"], "plan");
+    assert_eq!(
+        note["params"]["update"]["entries"],
+        json!([
+            { "content": "Inspect repo", "priority": "high", "status": "completed" },
+            { "content": "Implement feature", "priority": "medium", "status": "in_progress" },
+            { "content": "Optional cleanup", "priority": "low", "status": "completed" },
+            { "content": "Retry failing check", "priority": "high", "status": "pending" }
+        ])
+    );
+}
+
+#[tokio::test]
+async fn test_v2_session_resume_replays_persisted_plan() {
+    let mut h = start(150, false, vec![]).await;
+    let _ = h.initialize(json!(2)).await;
+
+    let now = chrono::Utc::now();
+    h.store
+        .upsert_session(&crate::session::PersistedSession {
+            id: "sess-with-plan".to_string(),
+            title: "Plan session".to_string(),
+            model: "test-model".to_string(),
+            workspace: h.root().to_string_lossy().to_string(),
+            status: crate::session::SessionStatus::Completed,
+            pending_approval: None,
+            ui_state_json: Some(
+                json!({
+                    "approval_mode": "plan",
+                    "plan": {
+                        "explanation": "Saved plan",
+                        "steps": [
+                            { "content": "Step A", "status": "completed", "priority": "high" },
+                            { "content": "Step B", "status": "in_progress", "priority": "medium" }
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+    h.send(request(
+        json!(2),
+        "session/resume",
+        json!({
+            "sessionId": "sess-with-plan",
+            "cwd": h.root().to_string_lossy()
+        }),
+    ))
+    .await;
+    let (notes, _resp) = h.collect().await;
+    let plan_note = notes
+        .iter()
+        .find(|n| n["params"]["update"]["sessionUpdate"] == "plan")
+        .expect("expected persisted plan replay notification");
+    assert_eq!(
+        plan_note["params"]["update"]["entries"],
+        json!([
+            { "content": "Step A", "priority": "high", "status": "completed" },
+            { "content": "Step B", "priority": "medium", "status": "in_progress" }
+        ])
+    );
+}

@@ -38,6 +38,7 @@
 	import MessageActionBar from '#lib/MessageActionBar.svelte';
 	import WorkflowsPanel from '#lib/WorkflowsPanel.svelte';
 	import SubagentsPanel from '#lib/SubagentsPanel.svelte';
+	import PlanBar from '#lib/PlanBar.svelte';
 	import type {
 		GatewayStatus,
 		OnboardingProbeResponse,
@@ -61,6 +62,7 @@
 	let worktreeBusy = $state(false);
 	let worktreeNotice = $state<string | null>(null);
 	let gateResults = $state<GateResult[]>([]);
+	let activePlan = $state<import('#lib/types').PlanState | null>(null);
 	let repairPrompt = $state<string | null>(null);
 	let verifying = $state(false);
 	let workflowsOpen = $state(false);
@@ -508,6 +510,7 @@
 			pendingApprovals = detail.pending_approvals;
 			activeWorktree = detail.worktree ?? null;
 			gateResults = detail.gate_results ?? [];
+			activePlan = detail.plan ?? null;
 			repairPrompt = null;
 			worktreeNotice = null;
 			if (detail.model) activeModel = detail.model;
@@ -746,6 +749,9 @@
 				}
 				break;
 			}
+			case 'plan_updated':
+				activePlan = { explanation: ev.explanation ?? null, steps: ev.steps };
+				break;
 			case 'context_compacted':
 				lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
 				break;
@@ -1037,6 +1043,9 @@
 						}
 						break;
 					}
+					case 'plan_updated':
+						activePlan = { explanation: ev.explanation ?? null, steps: ev.steps };
+						break;
 					case 'context_compacted':
 						lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
 						break;
@@ -1226,6 +1235,9 @@
 						}
 						break;
 					}
+					case 'plan_updated':
+						activePlan = { explanation: ev.explanation ?? null, steps: ev.steps };
+						break;
 					case 'context_compacted':
 						lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
 						break;
@@ -1896,6 +1908,12 @@
 					</button>
 				</div>
 			{/if}
+
+			<PlanBar
+				plan={activePlan}
+				showExecute={activeUiMode === 'plan'}
+				onExecute={() => handleRunSlashCommand('/execute')}
+			/>
 
 			<Composer
 				{streaming}

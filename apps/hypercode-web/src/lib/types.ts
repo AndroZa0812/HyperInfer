@@ -40,6 +40,20 @@ export interface SubagentStatusEntry {
 	updated_at: string;
 }
 
+export type PlanStepStatus = 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed';
+export type PlanPriority = 'high' | 'medium' | 'low';
+
+export interface PlanStep {
+	content: string;
+	status: PlanStepStatus;
+	priority?: PlanPriority;
+}
+
+export interface PlanState {
+	explanation?: string | null;
+	steps: PlanStep[];
+}
+
 // HYP-151 Part 3: Subagent visibility types (match crates/hypercode/src/subagent_registry.rs)
 export type SubagentStatus =
 	| { type: 'running' }
@@ -126,6 +140,7 @@ export interface SessionDetail {
 	worktree?: WorktreeInfo | null;
 	max_cost_usd?: number | null;
 	gate_results?: GateResult[];
+	plan?: PlanState | null;
 }
 
 export interface BranchInfo {
@@ -332,6 +347,11 @@ export type WebStreamEvent =
 			role: string;
 			status: string;
 			summary: string;
+	  }
+	| {
+			type: 'plan_updated';
+			explanation?: string | null;
+			steps: PlanStep[];
 	  }
 	| { type: 'context_compacted'; tokens_before: number; tokens_after: number }
 	| {

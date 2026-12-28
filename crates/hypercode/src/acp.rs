@@ -313,6 +313,23 @@ impl crate::agent::EventSink for AcpEventSink {
                 let msg = chunk_notification(&self.session_id, "agent_message_chunk", text);
                 let _ = self.outbound.try_send(msg.to_string());
             }
+            crate::agent::AgentEvent::PlanUpdated { explanation, steps } => {
+                let plan = crate::plan::PlanState {
+                    explanation: explanation.clone(),
+                    steps: steps.clone(),
+                };
+                let msg = notification(
+                    "session/update",
+                    json!({
+                        "sessionId": self.session_id,
+                        "update": {
+                            "sessionUpdate": "plan",
+                            "entries": plan.to_acp_entries()
+                        }
+                    }),
+                );
+                let _ = self.outbound.try_send(msg.to_string());
+            }
             crate::agent::AgentEvent::ToolStarted { tool_call, target } => {
                 let title = if target.is_empty() {
                     tool_call.name.clone()
@@ -1660,6 +1677,8 @@ impl AcpDispatcher {
             ));
         }
 
+        let restored_plan = agent.plan_state();
+
         // Re-check under the same lock as the insert: a prompt claimed between
         // the advisory check above and here must not be orphaned by a
         // replacement handle.
@@ -1730,6 +1749,21 @@ impl AcpDispatcher {
                     &format!("failed to read session history: {e}"),
                     None,
                 ))
+            }
+        }
+        if let Some(plan) = restored_plan.filter(|p| !p.is_empty()) {
+            let note = notification(
+                "session/update",
+                json!({
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "plan",
+                        "entries": plan.to_acp_entries()
+                    }
+                }),
+            );
+            if outbound.send(note.to_string()).await.is_err() {
+                return None;
             }
         }
         if self.is_v2() {

@@ -1272,6 +1272,20 @@ impl EventSink for TerminalEventSink {
                     role, status, steps_taken
                 );
             }
+            AgentEvent::PlanUpdated { explanation, steps } => {
+                let plan = crate::plan::PlanState {
+                    explanation: explanation.clone(),
+                    steps: steps.clone(),
+                };
+                println!(
+                    "\x1b[36m📋 Plan ({}/{}):\x1b[0m",
+                    plan.completed_count(),
+                    plan.total_count()
+                );
+                for step in &plan.steps {
+                    println!("  {} {}", step.status.icon(), step.content);
+                }
+            }
         }
     }
 }
@@ -2233,6 +2247,65 @@ async fn process_repl_input(
                     Err(err) => output.error(&err),
                 }
             }
+            Ok(ReplCommand::Execute) => {
+                let Some(plan) = agent.plan_state().filter(|p| !p.is_empty()) else {
+                    output.error(
+                        "No active plan to execute. Create a plan first (e.g. in Plan mode).",
+                    );
+                    return true;
+                };
+                if matches!(
+                    agent.approval_mode(),
+                    ApprovalMode::Plan | ApprovalMode::ChatOnly
+                ) {
+                    let target = agent.previous_build_mode();
+                    agent.set_approval_mode(target);
+                    agent.persist_ui_state();
+                    if let Some(tx) = output.channel_tx() {
+                        let _ = tx.send(crate::tui::UiUpdate::ApprovalModeChanged(target));
+                    }
+                }
+                output.system(&format!(
+                    "Executing plan in {} mode ({}) ({}/{} completed)...",
+                    agent.approval_mode().label(),
+                    agent.approval_mode().as_str(),
+                    plan.completed_count(),
+                    plan.total_count()
+                ));
+                let exec_prompt = plan.format_for_execution_prompt();
+                let (cancel, ctrl_c_handle) = match output {
+                    ReplOutput::Channel { cancel_slot, .. } => {
+                        let token = CancellationToken::new();
+                        *cancel_slot.lock().unwrap() = Some(token.clone());
+                        (token, None)
+                    }
+                    ReplOutput::Terminal { .. } => {
+                        let token = CancellationToken::new();
+                        let handle = tokio::spawn({
+                            let cancel_inner = token.clone();
+                            async move {
+                                if tokio::signal::ctrl_c().await.is_ok() {
+                                    cancel_inner.cancel();
+                                }
+                            }
+                        });
+                        (token, Some(handle))
+                    }
+                };
+                let turn_res = agent.run_turn_with_cancel(exec_prompt, cancel).await;
+                if let Some(handle) = ctrl_c_handle {
+                    handle.abort();
+                }
+                if let ReplOutput::Channel { cancel_slot, .. } = output {
+                    *cancel_slot.lock().unwrap() = None;
+                }
+                match turn_res {
+                    Ok(outcome) => output.assistant_outcome(&outcome.final_response),
+                    Err(AgentError::Cancelled) => output.turn_cancelled(),
+                    Err(e) => output.turn_error(&e),
+                }
+                return true;
+            }
             Ok(cmd) => {
                 let (msg, should_exit) = execute_repl_command(agent, cmd, sandbox_label).await;
                 if should_exit {
@@ -2982,11 +3055,12 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         )
         .with_subagent_registry(agent.subagent_registry().clone());
         viewport.set_approval_mode(agent.approval_mode());
-        // Rebuild transcript from restored history if resuming
+        // Rebuild transcript and live plan from restored session if resuming
         if resumed {
             if let Some(history) = &restored_history {
                 viewport.rebuild_transcript_from_history(history);
             }
+            viewport.set_plan_state(agent.plan_state());
         }
         // Banner animation only for new sessions (resumed opens at final frame)
         if !resumed && crate::tui::animation_enabled(&|k| std::env::var(k).ok(), true) {
