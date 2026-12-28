@@ -314,6 +314,9 @@ impl ToolRegistry {
         let mut registry = Self::with_default_coding_tools();
         registry.register(crate::tools::subagent::InvokeSubagentTool);
         registry.register(crate::tools::subagent::ManageSubagentsTool);
+        registry.register(crate::tools::skills::UseSkillTool);
+        registry.register(crate::tools::skills::ListSkillsTool);
+        registry.register(crate::tools::skills::SaveSkillTool);
         registry
     }
 
@@ -324,6 +327,8 @@ impl ToolRegistry {
         registry.register(crate::tools::ReadFileTool);
         registry.register(crate::tools::GrepTool);
         registry.register(crate::tools::ListFilesTool);
+        registry.register(crate::tools::skills::UseSkillTool);
+        registry.register(crate::tools::skills::ListSkillsTool);
         registry
     }
 
@@ -605,10 +610,19 @@ mod tests {
     }
 
     #[test]
-    fn test_read_only_registry_has_three_tools() {
+    fn test_read_only_registry_has_five_tools() {
         let registry = ToolRegistry::with_read_only_tools();
         let names = registry.available_tool_names();
-        assert_eq!(names, vec!["grep", "list_files", "read_file"]);
+        assert_eq!(
+            names,
+            vec![
+                "grep",
+                "list_files",
+                "list_skills",
+                "read_file",
+                "use_skill"
+            ]
+        );
     }
 
     fn make_context(tmp: &std::path::Path) -> ToolContext {

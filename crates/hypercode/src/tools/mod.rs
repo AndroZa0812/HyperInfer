@@ -6,6 +6,7 @@ pub mod grep;
 pub mod list_files;
 pub mod memory;
 pub mod read_file;
+pub mod skills;
 pub mod subagent;
 pub mod write_file;
 

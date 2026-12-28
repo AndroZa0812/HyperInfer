@@ -2930,8 +2930,8 @@ mod tests {
         assert!(registry.get("manage_subagents").is_some());
         assert_eq!(
             registry.definitions().len(),
-            8,
-            "6 base tools + invoke_subagent + manage_subagents"
+            11,
+            "6 base tools + invoke_subagent + manage_subagents + use_skill + list_skills + save_skill"
         );
     }
 
