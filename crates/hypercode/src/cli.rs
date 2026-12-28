@@ -2064,11 +2064,14 @@ async fn run_one_prompt(
         }
     };
 
-    // Mode echo (covers /approval and /mode run as commands) and model
-    // discovery refresh for completion, mirroring the old loop tail.
+    // Mode + active model echo (covers /approval, /mode, /model, /resume) and
+    // model discovery refresh for completion, mirroring the old loop tail.
     let _ = args
         .update_tx
         .send(UiUpdate::ApprovalModeChanged(args.agent.approval_mode()));
+    let _ = args
+        .update_tx
+        .send(UiUpdate::ModelChanged(args.agent.model().to_string()));
     // Persist the current approval mode to the session store.
     args.agent.persist_ui_state();
     if !args.last_discovered.is_empty() {
