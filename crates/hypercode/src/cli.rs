@@ -2349,6 +2349,24 @@ pub async fn run_recipe_plan(agent: &mut Agent, plan: &RecipePlan) -> Result<Vec
     result.map(|_| responses)
 }
 
+/// Spawn non-blocking background connections for all enabled `auto_load` MCP servers.
+pub(crate) fn spawn_auto_load_mcp(mcp: Arc<crate::mcp::McpManager>) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let names = mcp.auto_load_server_names().await;
+            for name in names {
+                let mcp = mcp.clone();
+                tokio::spawn(async move {
+                    match mcp.connect_server(&name).await {
+                        Ok(_) => tracing::info!("MCP server '{}' connected", name),
+                        Err(e) => tracing::warn!("MCP server '{}' auto_load failed: {}", name, e),
+                    }
+                });
+            }
+        });
+    }
+}
+
 pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
     if opts.show_help {
         println!("{}", CliOptions::help_text());
@@ -2547,6 +2565,9 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         let acp_root = ws_context.workspace_root.clone();
         let factory_root = acp_root.clone();
         let factory_config = agent_config.clone();
+        let acp_memory = memory_runtime
+            .as_ref()
+            .map(|m| (m.store.clone(), m.write_approval));
         let factory = Arc::new(move |cwd: PathBuf| {
             // Keep the CLI's configured context (sandbox runner, LSP, output
             // filters) and only re-root it at the (confined) session cwd.
@@ -2560,13 +2581,18 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
                 child_ctx.lsp = None;
             }
             let ws = WorkspaceContext::discover(&cwd);
-            Agent::new(
+            let mut agent = Agent::new(
                 factory_config.clone(),
                 client.clone(),
                 ToolRegistry::with_default_agent_tools(),
                 child_ctx,
             )
-            .with_discovered_context(&ws)
+            .with_discovered_context(&ws);
+            if let Some((ref store, write_approval)) = acp_memory {
+                agent = agent.with_memory_store(store.clone(), write_approval);
+            }
+            spawn_auto_load_mcp(agent.mcp_manager().clone());
+            agent
         });
         let store = SessionStore::open_default().ok().map(Arc::new);
         let default_endpoint_name =

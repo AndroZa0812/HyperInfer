@@ -4501,6 +4501,12 @@ impl crate::acp::AttachedTurn for WebTurnRunner {
             .ok()
             .map(|session| session.agent.history().to_vec())
     }
+
+    async fn execute_slash_command(&self, input: &str) -> crate::acp_slash::AcpSlashAction {
+        let mut session = self.session.lock().await;
+        let cwd = session.agent.workspace_root().to_path_buf();
+        crate::acp_slash::handle_acp_slash_command(&mut session.agent, &cwd, input).await
+    }
 }
 
 #[async_trait]

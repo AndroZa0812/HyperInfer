@@ -218,7 +218,9 @@ pub fn user_skills_dir() -> Option<PathBuf> {
 /// Code directory layouts (`<name>/SKILL.md`).
 fn read_skill_dir(dir: &Path) -> Vec<SkillDescriptor> {
     let mut skills = Vec::new();
-    if !dir.is_dir() {
+    // Reject symlinked skill root directories so a checked-out repo cannot
+    // point `.hypercode/skills` outside the workspace.
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
         return skills;
     }
 
@@ -422,7 +424,10 @@ fn list_dir_files(dir: &Path) -> Vec<PathBuf> {
         Ok(entries) => entries
             .filter_map(|e| e.ok())
             .map(|e| e.path())
-            .filter(|p| p.is_file() && !p.to_string_lossy().ends_with(".bak"))
+            .filter(|p| {
+                std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+                    && !p.to_string_lossy().ends_with(".bak")
+            })
             .collect(),
         Err(_) => Vec::new(),
     }

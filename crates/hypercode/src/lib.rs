@@ -2,6 +2,7 @@
 
 pub mod a2a;
 pub mod acp;
+pub mod acp_slash;
 pub mod agent;
 pub mod checkpoint;
 pub mod cli;

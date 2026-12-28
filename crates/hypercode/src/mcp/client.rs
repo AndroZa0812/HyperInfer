@@ -155,6 +155,22 @@ impl McpManager {
         add_server(&self.config, &self.workspace_root, cfg).await
     }
 
+    /// Register or replace an MCP server in memory without persisting to disk.
+    /// Used for session-scoped servers supplied by ACP clients.
+    pub async fn register_ephemeral_server(&self, cfg: McpServerConfig) -> Result<(), String> {
+        crate::mcp::config::validate_server_name(&cfg.name)?;
+        crate::mcp::config::validate_transport(&cfg.transport)?;
+        let mut config = self.config.write().await;
+        if let Some(existing) = config.servers.iter_mut().find(|s| s.name == cfg.name) {
+            *existing = cfg;
+        } else {
+            config.servers.push(cfg);
+        }
+        self.config_generation.fetch_add(1, Ordering::SeqCst);
+        self.mark_dirty();
+        Ok(())
+    }
+
     /// Remove an MCP server by name.
     pub async fn remove_server(&self, name: &str) -> Result<bool, String> {
         let removed = remove_server(&self.config, &self.workspace_root, name).await?;
