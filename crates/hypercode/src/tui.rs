@@ -1093,6 +1093,8 @@ pub enum UiUpdate {
     },
     /// Discovered model ids for completion refresh.
     ModelsUpdated(Vec<String>),
+    /// Active primary model changed (e.g. via `/model` or `/resume`).
+    ModelChanged(String),
     /// One-line background update notice for the status strip.
     UpdateNotice(String),
 }
@@ -1964,6 +1966,22 @@ impl TuiViewport {
     }
 
     /// Set the available models for completion
+    /// Update the `Model: <name>` segment in `status_bar` while preserving any
+    /// trailing segments (e.g. ` | Workspace: ... | Sandbox: ...`).
+    pub fn set_status_bar_model(&mut self, model: &str) {
+        if let Some(rest) = self.status_bar.strip_prefix("Model: ") {
+            if let Some(sep_idx) = rest.find(" | ") {
+                self.status_bar = format!("Model: {}{}", model, &rest[sep_idx..]);
+            } else {
+                self.status_bar = format!("Model: {}", model);
+            }
+        } else if self.status_bar.is_empty() {
+            self.status_bar = format!("Model: {}", model);
+        } else {
+            self.status_bar = format!("Model: {} | {}", model, self.status_bar);
+        }
+    }
+
     pub fn set_completion_models(&mut self, models: Vec<String>) {
         self.completion_context.models = models;
     }
@@ -2959,6 +2977,10 @@ impl UiLoopState {
             }
             UiUpdate::ModelsUpdated(models) => {
                 viewport.set_completion_models(models);
+                false
+            }
+            UiUpdate::ModelChanged(model) => {
+                viewport.set_status_bar_model(&model);
                 false
             }
             UiUpdate::UpdateNotice(notice) => {
@@ -4559,6 +4581,22 @@ mod tests {
         state.apply_update(&mut vp, UiUpdate::ApprovalModeChanged(ApprovalMode::Plan));
         assert_eq!(vp.approval_mode, ApprovalMode::Plan);
         assert_eq!(vp.build_approval_mode, ApprovalMode::ApproveAll);
+    }
+
+    #[test]
+    fn test_model_changed_updates_status_bar() {
+        let mut vp = loop_test_viewport();
+        vp.status_bar =
+            "Model: qwen3.8-next-flash | Workspace: /tmp/repo | Sandbox: Host".to_string();
+        let mut state = UiLoopState::new();
+        state.apply_update(
+            &mut vp,
+            UiUpdate::ModelChanged("muse-glimmer-1.5-30b".to_string()),
+        );
+        assert_eq!(
+            vp.status_bar,
+            "Model: muse-glimmer-1.5-30b | Workspace: /tmp/repo | Sandbox: Host"
+        );
     }
 
     #[test]
