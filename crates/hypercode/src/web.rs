@@ -1419,7 +1419,7 @@ async fn completions_handler(
                 .workspace_root
                 .to_string_lossy()
                 .to_string();
-            crate::commands::build_session_completions(store, &ws)
+            crate::commands::build_workspace_session_completions(store, &ws)
         })
         .unwrap_or_default();
 

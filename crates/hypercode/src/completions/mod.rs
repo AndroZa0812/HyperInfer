@@ -118,7 +118,7 @@ pub fn complete(
     if let Some(query) = trimmed.strip_prefix('/') {
         // If there's whitespace after the slash, it's argument completion
         if trimmed.chars().any(char::is_whitespace) {
-            return args::complete_slash_args(&before, cursor, ctx, max_results);
+            return args::complete_slash_args(&before, input, cursor, ctx, max_results);
         }
 
         // Command name completion

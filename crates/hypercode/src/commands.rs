@@ -1584,6 +1584,33 @@ pub(crate) fn list_resumable_sessions(
     }
 }
 
+/// Build `/resume ` completion candidates for a specific workspace only (no
+/// global fallback — safe for web completion endpoints).
+pub(crate) fn build_workspace_session_completions(
+    store: &crate::session::SessionStore,
+    ws: &str,
+) -> Vec<crate::completions::SessionCompletion> {
+    let Ok(sessions) = store.list_sessions(Some(ws), Some(50)) else {
+        return Vec::new();
+    };
+    sessions
+        .iter()
+        .map(|s| {
+            let id_prefix: String = s.id.chars().take(8).collect();
+            crate::completions::SessionCompletion {
+                title: session_display_title(s),
+                meta: format!(
+                    "{} · {} · {} msgs",
+                    id_prefix,
+                    s.updated_at.format("%Y-%m-%d %H:%M"),
+                    s.message_count
+                ),
+                id_prefix,
+            }
+        })
+        .collect()
+}
+
 /// Build `/resume ` completion candidates (newest first, labeled by title).
 pub(crate) fn build_session_completions(
     store: &crate::session::SessionStore,
@@ -1614,19 +1641,30 @@ fn format_session_list(
     header: &str,
     sessions: &[crate::session::SessionListEntry],
     footer: &str,
+    numbered: bool,
 ) -> String {
     let mut msg = format!("{}\n", header);
     for (idx, s) in sessions.iter().enumerate() {
         let id_prefix: String = s.id.chars().take(8).collect();
         let title = session_display_title(s);
-        msg.push_str(&format!(
-            "  {}. {}  [{} · {} · {} msgs]\n",
-            idx + 1,
-            title,
-            id_prefix,
-            s.updated_at.format("%Y-%m-%d %H:%M"),
-            s.message_count
-        ));
+        if numbered {
+            msg.push_str(&format!(
+                "  {}. {}  [{} · {} · {} msgs]\n",
+                idx + 1,
+                title,
+                id_prefix,
+                s.updated_at.format("%Y-%m-%d %H:%M"),
+                s.message_count
+            ));
+        } else {
+            msg.push_str(&format!(
+                "  - {}  [{} · {} · {} msgs]\n",
+                title,
+                id_prefix,
+                s.updated_at.format("%Y-%m-%d %H:%M"),
+                s.message_count
+            ));
+        }
     }
     msg.push_str(footer);
     msg
@@ -1670,12 +1708,15 @@ pub(crate) fn execute_resume(agent: &mut Agent, target: Option<String>) -> (Stri
                 "Recent sessions:",
                 &sessions,
                 "Use /resume <title|keywords|N|id|latest> to resume a session.",
+                true,
             ),
             false,
         );
     };
 
-    // 1. Resolve session ID via: "latest", ID prefix, 1-based index, or title/keyword search.
+    // 1. Resolve session ID via: "latest", 1-based numeric index, ID prefix, or title/keyword search.
+    // Check numeric indices before ID prefixes so `/resume 1` always selects row 1
+    // rather than an unrelated UUID starting with '1'.
     let resolved: Option<(String, String)> = if raw_target.eq_ignore_ascii_case("latest") {
         match list_resumable_sessions(&store, &ws, 1) {
             Ok(list) => list
@@ -1683,6 +1724,24 @@ pub(crate) fn execute_resume(agent: &mut Agent, target: Option<String>) -> (Stri
                 .next()
                 .map(|s| (s.id.clone(), session_display_title(&s))),
             Err(e) => return (format!("Failed to list sessions: {}", e), false),
+        }
+    } else if let Ok(n) = raw_target.parse::<usize>() {
+        let sessions = match list_resumable_sessions(&store, &ws, 100) {
+            Ok(s) => s,
+            Err(e) => return (format!("Failed to list sessions: {}", e), false),
+        };
+        if n >= 1 && n <= sessions.len() {
+            let s = &sessions[n - 1];
+            Some((s.id.clone(), session_display_title(s)))
+        } else {
+            return (
+                format!(
+                    "Invalid session index {}. Available: 1-{}",
+                    n,
+                    sessions.len()
+                ),
+                false,
+            );
         }
     } else if let Ok(Some(s)) = store.find_by_prefix(&raw_target, Some(&ws)) {
         Some((s.id.clone(), s.title.clone()))
@@ -1693,54 +1752,39 @@ pub(crate) fn execute_resume(agent: &mut Agent, target: Option<String>) -> (Stri
             Ok(s) => s,
             Err(e) => return (format!("Failed to list sessions: {}", e), false),
         };
-        if let Ok(n) = raw_target.parse::<usize>() {
-            if n >= 1 && n <= sessions.len() {
-                let s = &sessions[n - 1];
+        let keywords: Vec<String> = raw_target
+            .split_whitespace()
+            .map(|k| k.to_lowercase())
+            .collect();
+        let mut matches: Vec<crate::session::SessionListEntry> = sessions
+            .into_iter()
+            .filter(|s| matches_session_keywords(s, &keywords))
+            .collect();
+        if matches.is_empty() {
+            if let Ok(global) = store.list_sessions(None, Some(100)) {
+                matches = global
+                    .into_iter()
+                    .filter(|s| matches_session_keywords(s, &keywords))
+                    .collect();
+            }
+        }
+        match matches.len() {
+            0 => None,
+            1 => {
+                let s = &matches[0];
                 Some((s.id.clone(), session_display_title(s)))
-            } else {
+            }
+            _ => {
+                let shown = &matches[..matches.len().min(15)];
                 return (
-                    format!(
-                        "Invalid session index {}. Available: 1-{}",
-                        n,
-                        sessions.len()
+                    format_session_list(
+                        &format!("Multiple sessions match '{}':", raw_target),
+                        shown,
+                        "Narrow your keywords or use /resume <id> to pick one.",
+                        false,
                     ),
                     false,
                 );
-            }
-        } else {
-            let keywords: Vec<String> = raw_target
-                .split_whitespace()
-                .map(|k| k.to_lowercase())
-                .collect();
-            let mut matches: Vec<crate::session::SessionListEntry> = sessions
-                .into_iter()
-                .filter(|s| matches_session_keywords(s, &keywords))
-                .collect();
-            if matches.is_empty() {
-                if let Ok(global) = store.list_sessions(None, Some(100)) {
-                    matches = global
-                        .into_iter()
-                        .filter(|s| matches_session_keywords(s, &keywords))
-                        .collect();
-                }
-            }
-            match matches.len() {
-                0 => None,
-                1 => {
-                    let s = &matches[0];
-                    Some((s.id.clone(), session_display_title(s)))
-                }
-                _ => {
-                    let shown = &matches[..matches.len().min(15)];
-                    return (
-                        format_session_list(
-                            &format!("Multiple sessions match '{}':", raw_target),
-                            shown,
-                            "Narrow your keywords or use /resume <id> to pick one.",
-                        ),
-                        false,
-                    );
-                }
             }
         }
     };

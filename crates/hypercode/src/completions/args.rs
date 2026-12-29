@@ -109,8 +109,8 @@ fn rank_and_truncate(
 fn resume_candidates(
     ctx: &CompletionContext,
     before: &str,
+    full_input: &str,
     cmd_end_chars: usize,
-    cursor: usize,
     max_results: usize,
 ) -> Vec<CompletionCandidate> {
     if ctx.sessions.is_empty() {
@@ -125,6 +125,7 @@ fn resume_candidates(
             break;
         }
     }
+    let replace_end = full_input.chars().count();
     let full_query: String = before.chars().skip(replace_start).collect();
     let trimmed_query = full_query.trim();
 
@@ -139,7 +140,7 @@ fn resume_candidates(
                 description: s.meta.clone(),
                 kind: CompletionKind::Argument,
                 replace_start,
-                replace_end: cursor,
+                replace_end,
             })
             .collect();
     }
@@ -188,13 +189,14 @@ fn resume_candidates(
             description: s.meta.clone(),
             kind: CompletionKind::Argument,
             replace_start,
-            replace_end: cursor,
+            replace_end,
         })
         .collect()
 }
 
 pub(super) fn complete_slash_args(
     before: &str,
+    full_input: &str,
     cursor: usize,
     ctx: &CompletionContext,
     max_results: usize,
@@ -211,7 +213,7 @@ pub(super) fn complete_slash_args(
     };
 
     if cmd.name == "resume" {
-        return resume_candidates(ctx, before, tokens[0].end, cursor, max_results);
+        return resume_candidates(ctx, before, full_input, tokens[0].end, max_results);
     }
 
     let (arg_idx, arg_query, replace_start, replace_end) = if before.ends_with(char::is_whitespace)
