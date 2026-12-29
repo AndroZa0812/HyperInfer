@@ -106,6 +106,93 @@ fn rank_and_truncate(
         .collect()
 }
 
+fn resume_candidates(
+    ctx: &CompletionContext,
+    before: &str,
+    cmd_end_chars: usize,
+    cursor: usize,
+    max_results: usize,
+) -> Vec<CompletionCandidate> {
+    if ctx.sessions.is_empty() {
+        return vec![];
+    }
+    // Skip whitespace right after `/resume` to find the start of the query span.
+    let mut replace_start = cmd_end_chars;
+    for ch in before.chars().skip(cmd_end_chars) {
+        if ch.is_whitespace() {
+            replace_start += 1;
+        } else {
+            break;
+        }
+    }
+    let full_query: String = before.chars().skip(replace_start).collect();
+    let trimmed_query = full_query.trim();
+
+    if trimmed_query.is_empty() {
+        return ctx
+            .sessions
+            .iter()
+            .take(max_results)
+            .map(|s| CompletionCandidate {
+                value: s.id_prefix.clone(),
+                label: s.title.clone(),
+                description: s.meta.clone(),
+                kind: CompletionKind::Argument,
+                replace_start,
+                replace_end: cursor,
+            })
+            .collect();
+    }
+
+    let keywords: Vec<String> = trimmed_query
+        .split_whitespace()
+        .map(|k| k.to_lowercase())
+        .collect();
+    let full_lower = trimmed_query.to_lowercase();
+
+    let mut scored: Vec<(u8, usize, &super::SessionCompletion)> = Vec::new();
+    for (idx, session) in ctx.sessions.iter().enumerate() {
+        let title_lower = session.title.to_lowercase();
+        let id_lower = session.id_prefix.to_lowercase();
+        let meta_lower = session.meta.to_lowercase();
+
+        let score = if id_lower.starts_with(&full_lower) || title_lower.starts_with(&full_lower) {
+            Some(0)
+        } else if title_lower.contains(&full_lower) {
+            Some(1)
+        } else if keywords
+            .iter()
+            .all(|kw| title_lower.contains(kw) || id_lower.contains(kw) || meta_lower.contains(kw))
+        {
+            Some(2)
+        } else {
+            match_score(trimmed_query, &session.title)
+                .or_else(|| match_score(trimmed_query, &session.id_prefix))
+                .map(|s| s.saturating_add(3))
+        };
+
+        if let Some(s) = score {
+            scored.push((s, idx, session));
+        }
+    }
+
+    // Best match score first; ties preserve newest-first session ordering.
+    scored.sort_by_key(|(score, idx, _)| (*score, *idx));
+
+    scored
+        .into_iter()
+        .take(max_results)
+        .map(|(_, _, s)| CompletionCandidate {
+            value: s.id_prefix.clone(),
+            label: s.title.clone(),
+            description: s.meta.clone(),
+            kind: CompletionKind::Argument,
+            replace_start,
+            replace_end: cursor,
+        })
+        .collect()
+}
+
 pub(super) fn complete_slash_args(
     before: &str,
     cursor: usize,
@@ -122,6 +209,10 @@ pub(super) fn complete_slash_args(
         Some(c) => c,
         None => return vec![],
     };
+
+    if cmd.name == "resume" {
+        return resume_candidates(ctx, before, tokens[0].end, cursor, max_results);
+    }
 
     let (arg_idx, arg_query, replace_start, replace_end) = if before.ends_with(char::is_whitespace)
     {

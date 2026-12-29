@@ -9,8 +9,45 @@ fn ctx() -> CompletionContext {
         models: vec!["gpt-4".into(), "claude-3".into()],
         mcp_servers: vec!["fs".into(), "web".into()],
         skills: Vec::new(),
+        sessions: Vec::new(),
         max_results: 0,
     }
+}
+
+#[test]
+fn resume_completes_by_title_and_multiword_keywords() {
+    let mut c = ctx();
+    c.sessions = vec![
+        SessionCompletion {
+            id_prefix: "aaaa1111".into(),
+            title: "Fix ACP v2 MCP server auto_load".into(),
+            meta: "aaaa1111 · 2026-12-28 15:00 · 8 msgs".into(),
+        },
+        SessionCompletion {
+            id_prefix: "bbbb2222".into(),
+            title: "Plan and execute global checklist".into(),
+            meta: "bbbb2222 · 2026-12-28 14:00 · 14 msgs".into(),
+        },
+        SessionCompletion {
+            id_prefix: "cccc3333".into(),
+            title: "Refactor status bar layout".into(),
+            meta: "cccc3333 · 2026-12-28 12:00 · 4 msgs".into(),
+        },
+    ];
+
+    // Empty query lists newest first with title labels and id_prefix values
+    let all = complete("/resume ", "/resume ".chars().count(), &c);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].label, "Fix ACP v2 MCP server auto_load");
+    assert_eq!(all[0].value, "aaaa1111");
+    assert_eq!(all[1].value, "bbbb2222");
+
+    // Multi-word keyword search across title
+    let filtered = complete("/resume acp mcp", "/resume acp mcp".chars().count(), &c);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].value, "aaaa1111");
+    assert_eq!(filtered[0].replace_start, "/resume ".chars().count());
+    assert_eq!(filtered[0].replace_end, "/resume acp mcp".chars().count());
 }
 
 #[test]

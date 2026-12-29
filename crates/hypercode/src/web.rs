@@ -1410,6 +1410,19 @@ async fn completions_handler(
         .map(|s| s.name)
         .collect();
 
+    let sessions = state
+        .session_store
+        .as_ref()
+        .map(|store| {
+            let ws = state
+                .workspace_ctx
+                .workspace_root
+                .to_string_lossy()
+                .to_string();
+            crate::commands::build_session_completions(store, &ws)
+        })
+        .unwrap_or_default();
+
     // Build completion context
     let ctx = crate::completions::CompletionContext {
         workspace_root: Some(state.workspace_ctx.workspace_root.clone()),
@@ -1419,6 +1432,7 @@ async fn completions_handler(
             .into_iter()
             .map(|l| l.skill.name)
             .collect(),
+        sessions,
         max_results: query.limit.unwrap_or(20).clamp(1, 50),
     };
 
