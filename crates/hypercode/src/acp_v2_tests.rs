@@ -1119,3 +1119,49 @@ async fn test_v2_session_resume_replays_persisted_plan() {
         ])
     );
 }
+
+#[tokio::test]
+async fn test_v2_plan_updated_not_dropped_under_backpressure() {
+    use crate::agent::{AgentEvent, EventSink};
+    use crate::plan::{PlanPriority, PlanStep, PlanStepStatus};
+
+    // Capacity-1 channel filled before PlanUpdated arrives.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(1);
+    tx.try_send("filler".to_string()).expect("fill channel");
+
+    let sink = AcpEventSink::new_versioned(AcpOutbound::new(tx), "sess-bp".to_string(), false, 2);
+
+    // Emit two snapshots while the channel is full; the latest must be delivered
+    // once capacity opens up.
+    sink.on_event(&AgentEvent::PlanUpdated {
+        explanation: None,
+        steps: vec![PlanStep {
+            content: "Stale step".to_string(),
+            status: PlanStepStatus::Pending,
+            priority: PlanPriority::Low,
+        }],
+    });
+    sink.on_event(&AgentEvent::PlanUpdated {
+        explanation: None,
+        steps: vec![PlanStep {
+            content: "Latest step".to_string(),
+            status: PlanStepStatus::Completed,
+            priority: PlanPriority::High,
+        }],
+    });
+
+    assert_eq!(rx.recv().await.as_deref(), Some("filler"));
+
+    let raw = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for coalesced plan snapshot")
+        .expect("plan notification must be delivered");
+    let note: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(note["params"]["update"]["sessionUpdate"], "plan");
+    assert_eq!(
+        note["params"]["update"]["entries"],
+        json!([
+            { "content": "Latest step", "priority": "high", "status": "completed" }
+        ])
+    );
+}

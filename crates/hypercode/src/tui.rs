@@ -1277,7 +1277,8 @@ impl TuiViewport {
                 crate::plan::PlanStepStatus::Skipped => "\x1b[90m",
                 crate::plan::PlanStepStatus::Pending => "\x1b[0m",
             };
-            let plain = format!("  {} {}", step.status.icon(), step.content);
+            let safe_content = crate::plan::sanitize_terminal_text(&step.content);
+            let plain = format!("  {} {}", step.status.icon(), safe_content);
             let fit = if str_display_width(&plain) > cols {
                 truncate_to_width(&plain, cols)
             } else {
@@ -6224,5 +6225,33 @@ mod tests {
         // Toggle visibility hides the plan panel
         vp.toggle_plan_visible();
         assert!(vp.plan_lines().is_empty());
+    }
+
+    #[test]
+    fn test_tui_plan_lines_sanitizes_ansi_and_newlines() {
+        use crate::plan::{PlanPriority, PlanStep, PlanStepStatus};
+
+        let mut vp = TuiViewport::new("test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_plan_state(Some(crate::plan::PlanState {
+            explanation: Some("\x1b[31mbad\nexpl".to_string()),
+            steps: vec![PlanStep {
+                content: "\x1b[31mInjected\x1b[0m\nLine2\r\n\x1b]0;title\x07Tail".to_string(),
+                status: PlanStepStatus::InProgress,
+                priority: PlanPriority::High,
+            }],
+        }));
+
+        let lines = vp.plan_lines();
+        assert_eq!(lines.len(), 2);
+        let step_line = &lines[1];
+        assert!(
+            !step_line.contains('\n') && !step_line.contains('\r'),
+            "rendered step must be single-line: {step_line:?}"
+        );
+        assert!(
+            !step_line.contains("\x1b[31m") && !step_line.contains("\x1b]0;"),
+            "injected escape sequences must be stripped: {step_line:?}"
+        );
+        assert_eq!(strip_ansi(step_line), "  [▶] Injected Line2 Tail");
     }
 }

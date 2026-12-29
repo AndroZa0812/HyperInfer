@@ -1277,17 +1277,37 @@ impl EventSink for TerminalEventSink {
                     explanation: explanation.clone(),
                     steps: steps.clone(),
                 };
-                println!(
-                    "\x1b[36m📋 Plan ({}/{}):\x1b[0m",
-                    plan.completed_count(),
-                    plan.total_count()
-                );
-                for step in &plan.steps {
-                    println!("  {} {}", step.status.icon(), step.content);
+                for line in format_cli_plan_lines(&plan) {
+                    println!("{}", line);
                 }
             }
         }
     }
+}
+
+/// Format a plan snapshot for CLI/terminal output with all untrusted text
+/// sanitized against ANSI escape injection and embedded newlines.
+fn format_cli_plan_lines(plan: &crate::plan::PlanState) -> Vec<String> {
+    let mut lines = Vec::with_capacity(plan.steps.len() + 2);
+    lines.push(format!(
+        "\x1b[36m📋 Plan ({}/{}):\x1b[0m",
+        plan.completed_count(),
+        plan.total_count()
+    ));
+    if let Some(expl) = plan.explanation.as_deref() {
+        let safe_expl = crate::plan::sanitize_terminal_text(expl);
+        if !safe_expl.trim().is_empty() {
+            lines.push(format!("  {}", safe_expl));
+        }
+    }
+    for step in &plan.steps {
+        lines.push(format!(
+            "  {} {}",
+            step.status.icon(),
+            crate::plan::sanitize_terminal_text(&step.content)
+        ));
+    }
+    lines
 }
 
 /// Interactive terminal `ApprovalHandler` that prompts the user with `[y/N]` on stdin.
@@ -4564,5 +4584,28 @@ mod tests {
         let models: Vec<&str> = recorded.iter().map(|req| req.model.as_str()).collect();
         assert_eq!(prompts, vec!["stage one", "stage two"]);
         assert_eq!(models, vec!["m1", "base"]);
+    }
+
+    #[test]
+    fn test_cli_plan_renderer_sanitizes_ansi_and_newlines() {
+        use crate::plan::{PlanPriority, PlanState, PlanStep, PlanStepStatus};
+
+        let plan = PlanState {
+            explanation: Some("\x1b[31mExpl\x1b[0m\nsecond".to_string()),
+            steps: vec![PlanStep {
+                content: "\x1b[31mRun cmd\x1b[0m\nfake line\r\n\x1b]0;osc\x07ok".to_string(),
+                status: PlanStepStatus::Pending,
+                priority: PlanPriority::Medium,
+            }],
+        };
+        let lines = format_cli_plan_lines(&plan);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[1], "  Expl second");
+        assert_eq!(lines[2], "  [ ] Run cmd fake line ok");
+        for line in &lines[1..] {
+            assert!(!line.contains('\x1b'));
+            assert!(!line.contains('\n'));
+            assert!(!line.contains('\r'));
+        }
     }
 }

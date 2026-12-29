@@ -150,3 +150,118 @@ impl PlanState {
 }
 
 pub type PlanUpdateCallback = std::sync::Arc<dyn Fn(&PlanState) + Send + Sync>;
+
+/// Sanitize untrusted plan text (step content or explanation) for safe
+/// single-line terminal rendering.
+///
+/// Strips ANSI/ECMA-48 escape sequences (CSI, OSC, DCS/SOS/PM/APC, and 2-byte
+/// ESC sequences), collapses CR/LF/TAB into single spaces, and removes all
+/// remaining C0/C1/DEL control characters.
+pub fn sanitize_terminal_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek().copied() {
+                // CSI: ESC [ ... final byte 0x40..=0x7E
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: ESC ] ... BEL (\x07) or ST (ESC \)
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // DCS / SOS / PM / APC: ESC P/X/^/_ ... ST (ESC \)
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Intermediate bytes 0x20..=0x2F followed by final byte 0x30..=0x7E
+                Some(next) if (' '..='/').contains(&next) => {
+                    chars.next();
+                    for f in chars.by_ref() {
+                        if ('0'..='~').contains(&f) {
+                            break;
+                        }
+                    }
+                }
+                // Single-byte Fe/Fp/Fs escape sequence
+                Some(next) if ('0'..='~').contains(&next) => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            // 8-bit C1 CSI (0x9B)
+            '\u{009b}' => {
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            // 8-bit C1 OSC (0x9D)
+            '\u{009d}' => {
+                while let Some(next) = chars.next() {
+                    if next == '\x07' || next == '\u{009c}' {
+                        break;
+                    }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            '\r' | '\n' | '\t' => {
+                if !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ');
+                }
+            }
+            other if other.is_control() => {}
+            other => out.push(other),
+        }
+    }
+    if out.ends_with(' ') && !s.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_terminal_text_neutralizes_ansi_and_newlines() {
+        assert_eq!(
+            sanitize_terminal_text("\x1b[31mDanger\x1b[0m\nNext line\r\nThird"),
+            "Danger Next line Third"
+        );
+        assert_eq!(
+            sanitize_terminal_text("\x1b]0;pwned title\x07Safe step\x00\x07\x7f"),
+            "Safe step"
+        );
+        assert_eq!(
+            sanitize_terminal_text("Normal step content (v1.2)"),
+            "Normal step content (v1.2)"
+        );
+    }
+}

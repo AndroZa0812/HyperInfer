@@ -2849,51 +2849,22 @@ async fn send_message_handler(
         return (StatusCode::BAD_REQUEST, "Prompt must not be empty").into_response();
     }
 
+    let mut is_execute_plan = false;
+
     // Intercept slash commands before they reach the LLM (only when no attachments)
     if body.attachments.is_empty() && body.images.is_empty() {
         if let Some(cmd_res) = parse_repl_command(&prompt) {
-            let session_arc = match state.sessions.read().await.get(&id).cloned() {
-                Some(arc) => arc,
-                None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
-            };
-            let mut session = session_arc.lock().await;
-
-            // `/execute` with an active plan switches out of Plan mode and falls
-            // through to run the execution turn against the pinned plan steps.
+            // `/execute` must claim the turn BEFORE inspecting/transitioning
+            // approval mode so concurrent requests cannot observe a premature
+            // Plan -> Build flip or race with a busy turn.
             if matches!(cmd_res, Ok(ReplCommand::Execute)) {
-                if let Some(plan) = session.agent.plan_state().filter(|p| !p.is_empty()) {
-                    if matches!(
-                        session.agent.approval_mode(),
-                        crate::agent::ApprovalMode::Plan | crate::agent::ApprovalMode::ChatOnly
-                    ) {
-                        let target = session.agent.previous_build_mode();
-                        session.agent.set_approval_mode(target);
-                        session.agent.persist_ui_state();
-                    }
-                    prompt = plan.format_for_execution_prompt();
-                    drop(session);
-                } else {
-                    let event = WebStreamEvent::CommandResult {
-                        command: "/execute".to_string(),
-                        output:
-                            "No active plan to execute. Create a plan first (e.g. in Plan mode)."
-                                .to_string(),
-                        is_error: true,
-                        cleared: false,
-                        model: None,
-                        approval_mode: None,
-                        tokens_before: None,
-                        tokens_after: None,
-                    };
-                    let data = serde_json::to_string(&event).unwrap_or_default();
-                    return (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "text/event-stream")],
-                        format!("data: {}\n\n", data),
-                    )
-                        .into_response();
-                }
+                is_execute_plan = true;
             } else {
+                let session_arc = match state.sessions.read().await.get(&id).cloned() {
+                    Some(arc) => arc,
+                    None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
+                };
+                let mut session = session_arc.lock().await;
                 let command = prompt
                     .split_whitespace()
                     .next()
@@ -2981,6 +2952,15 @@ async fn send_message_handler(
                 let json = serde_json::to_string(&event).unwrap_or_default();
                 body.push_str(&format!("data: {}\n\n", json));
 
+                if is_clear {
+                    let clear_plan_event = WebStreamEvent::PlanUpdated {
+                        explanation: None,
+                        steps: Vec::new(),
+                    };
+                    let json = serde_json::to_string(&clear_plan_event).unwrap_or_default();
+                    body.push_str(&format!("data: {}\n\n", json));
+                }
+
                 // If compaction occurred, also emit ContextCompacted
                 if let (Some(before), Some(after)) = (tokens_before, tokens_after) {
                     if before > after {
@@ -3011,7 +2991,7 @@ async fn send_message_handler(
         };
 
     // Build effective prompt with file context
-    let effective_prompt = if file_context.is_empty() {
+    let mut effective_prompt = if file_context.is_empty() {
         prompt.clone()
     } else {
         format!("{}\n\n{}", file_context, prompt)
@@ -3052,6 +3032,38 @@ async fn send_message_handler(
         let _claim = TurnClaim(turn);
 
         let mut session = session_arc.lock().await;
+
+        // `/execute` transitions Plan -> Build only after this turn has been
+        // atomically claimed and the session lock is held.
+        if is_execute_plan {
+            if let Some(plan) = session.agent.plan_state().filter(|p| !p.is_empty()) {
+                if matches!(
+                    session.agent.approval_mode(),
+                    crate::agent::ApprovalMode::Plan | crate::agent::ApprovalMode::ChatOnly
+                ) {
+                    let target = session.agent.previous_build_mode();
+                    session.agent.set_approval_mode(target);
+                    session.agent.persist_ui_state();
+                }
+                let exec_prompt = plan.format_for_execution_prompt();
+                prompt = exec_prompt.clone();
+                effective_prompt = exec_prompt;
+            } else {
+                let _ = tx.send(WebStreamEvent::CommandResult {
+                    command: "/execute".to_string(),
+                    output: "No active plan to execute. Create a plan first (e.g. in Plan mode)."
+                        .to_string(),
+                    is_error: true,
+                    cleared: false,
+                    model: None,
+                    approval_mode: None,
+                    tokens_before: None,
+                    tokens_after: None,
+                });
+                return;
+            }
+        }
+
         if session.title == "New Session" {
             let title_source = if prompt.is_empty() {
                 "Attached files".to_string()
@@ -6734,5 +6746,124 @@ mod tests {
         assert_eq!(val["steps"][0]["content"], "Write tests");
         assert_eq!(val["steps"][0]["status"], "completed");
         assert_eq!(val["steps"][0]["priority"], "high");
+    }
+
+    #[tokio::test]
+    async fn test_execute_does_not_flip_mode_when_session_is_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, test_server, token, _backend) = test_web_server(tmp.path());
+
+        let create_resp = test_server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        create_resp.assert_status(StatusCode::CREATED);
+        let session_id = create_resp.json::<serde_json::Value>()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Seed an active plan and switch the session into Plan mode.
+        {
+            let session_arc = server
+                .state
+                .sessions
+                .read()
+                .await
+                .get(&session_id)
+                .cloned()
+                .unwrap();
+            let mut session = session_arc.lock().await;
+            session
+                .agent
+                .set_approval_mode(crate::agent::ApprovalMode::Plan);
+            session.agent.set_plan_state(Some(crate::plan::PlanState {
+                explanation: Some("Plan".to_string()),
+                steps: vec![crate::plan::PlanStep {
+                    content: "Do work".to_string(),
+                    status: crate::plan::PlanStepStatus::Pending,
+                    priority: crate::plan::PlanPriority::High,
+                }],
+            }));
+        }
+
+        // Hold the turn claim to simulate an in-flight turn.
+        let turn = server
+            .state
+            .turns
+            .read()
+            .await
+            .get(&session_id)
+            .cloned()
+            .unwrap();
+        let _active_turn = turn.begin().expect("claim active turn");
+
+        let resp = test_server
+            .post(&format!("/api/sessions/{session_id}/messages"))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "prompt": "/execute" }))
+            .await;
+        resp.assert_status_ok();
+        assert!(
+            resp.text().contains("Session is busy"),
+            "expected busy SSE error, got: {}",
+            resp.text()
+        );
+
+        // Approval mode must still be Plan because the turn was never claimed.
+        let session_arc = server
+            .state
+            .sessions
+            .read()
+            .await
+            .get(&session_id)
+            .cloned()
+            .unwrap();
+        let session = session_arc.lock().await;
+        assert_eq!(
+            session.agent.approval_mode(),
+            crate::agent::ApprovalMode::Plan,
+            "/execute must not flip approval mode when session is busy"
+        );
+        drop(session);
+        turn.end();
+    }
+
+    #[tokio::test]
+    async fn test_clear_and_reset_emit_empty_plan_updated_sse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_server, test_server, token, _backend) = test_web_server(tmp.path());
+
+        let create_resp = test_server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        create_resp.assert_status(StatusCode::CREATED);
+        let session_id = create_resp.json::<serde_json::Value>()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        for cmd in ["/clear", "/reset"] {
+            let resp = test_server
+                .post(&format!("/api/sessions/{session_id}/messages"))
+                .add_header("Authorization", format!("Bearer {token}"))
+                .json(&serde_json::json!({ "prompt": cmd }))
+                .await;
+            resp.assert_status_ok();
+            let body = resp.text();
+            let events: Vec<serde_json::Value> = body
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter_map(|j| serde_json::from_str(j).ok())
+                .collect();
+            assert!(
+                events.iter().any(|ev| {
+                    ev["type"] == "plan_updated"
+                        && ev["steps"].as_array().is_some_and(|s| s.is_empty())
+                }),
+                "{cmd} must emit an empty plan_updated SSE event, got: {body}"
+            );
+        }
     }
 }
