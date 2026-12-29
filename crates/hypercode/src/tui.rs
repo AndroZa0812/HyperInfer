@@ -1172,6 +1172,10 @@ pub struct TuiViewport {
     pub subagent_panel: SubagentPanelState,
     /// Shared subagent registry for live status updates.
     subagent_registry: Arc<std::sync::RwLock<SubagentRegistry>>,
+    /// Active live execution plan rendered pinned above the input bar.
+    pub plan_state: Option<crate::plan::PlanState>,
+    /// Whether the pinned plan panel is visible (toggled by user).
+    pub plan_visible: bool,
 }
 
 impl TuiViewport {
@@ -1218,6 +1222,8 @@ impl TuiViewport {
             banner_anim_frame: crate::tui_banner::FINAL_BANNER_FRAME,
             subagent_panel: SubagentPanelState::new(),
             subagent_registry: Arc::new(std::sync::RwLock::new(SubagentRegistry::new())),
+            plan_state: None,
+            plan_visible: true,
         }
     }
 
@@ -1228,6 +1234,89 @@ impl TuiViewport {
     ) -> Self {
         self.subagent_registry = registry;
         self
+    }
+
+    /// Update or clear the active live execution plan.
+    pub fn set_plan_state(&mut self, plan: Option<crate::plan::PlanState>) {
+        self.plan_state = plan.filter(|p| !p.is_empty());
+    }
+
+    /// Toggle visibility of the pinned execution plan panel.
+    pub fn toggle_plan_visible(&mut self) {
+        self.plan_visible = !self.plan_visible;
+    }
+
+    /// Render the pinned live execution plan panel (empty when hidden, no steps,
+    /// or terminal height is too small to preserve transcript rows).
+    pub fn plan_lines(&self) -> Vec<String> {
+        if !self.plan_visible {
+            return Vec::new();
+        }
+        let Some(plan) = self.plan_state.as_ref().filter(|p| !p.is_empty()) else {
+            return Vec::new();
+        };
+        // Reserve rows for separators (2), prompt, status bar, active picker
+        // panel, and at least 2 transcript rows so the plan panel never
+        // overflows short panes.
+        const MIN_TRANSCRIPT_ROWS: usize = 2;
+        let reserved = 2
+            + self.prompt_lines().len()
+            + self.status_lines().len()
+            + self.panel_height()
+            + MIN_TRANSCRIPT_ROWS;
+        let max_plan_rows = (self.size.rows as usize).saturating_sub(reserved);
+        if max_plan_rows == 0 {
+            return Vec::new();
+        }
+
+        let cols = (self.size.cols as usize).max(1);
+        let mut lines = Vec::new();
+        let header_plain = format!("Plan ({}/{})", plan.completed_count(), plan.total_count());
+        let header_fit = if str_display_width(&header_plain) > cols {
+            truncate_to_width(&header_plain, cols)
+        } else {
+            header_plain
+        };
+        lines.push(format!("\x1b[1;36m{}\x1b[0m", header_fit));
+
+        const MAX_VISIBLE_STEPS: usize = 6;
+        let max_step_rows = max_plan_rows.saturating_sub(1).min(MAX_VISIBLE_STEPS);
+        if max_step_rows == 0 {
+            return lines;
+        }
+        let total = plan.steps.len();
+        let show_count = if total > max_step_rows {
+            max_step_rows.saturating_sub(1)
+        } else {
+            total
+        };
+        for step in plan.steps.iter().take(show_count) {
+            let color = match step.status {
+                crate::plan::PlanStepStatus::Completed => "\x1b[32m",
+                crate::plan::PlanStepStatus::InProgress => "\x1b[33m",
+                crate::plan::PlanStepStatus::Failed => "\x1b[31m",
+                crate::plan::PlanStepStatus::Skipped => "\x1b[90m",
+                crate::plan::PlanStepStatus::Pending => "\x1b[0m",
+            };
+            let safe_content = crate::plan::sanitize_terminal_text(&step.content);
+            let plain = format!("  {} {}", step.status.icon(), safe_content);
+            let fit = if str_display_width(&plain) > cols {
+                truncate_to_width(&plain, cols)
+            } else {
+                plain
+            };
+            lines.push(format!("{}{}\x1b[0m", color, fit));
+        }
+        if total > max_step_rows {
+            let more_plain = format!("  … (+{} more)", total - show_count);
+            let fit = if str_display_width(&more_plain) > cols {
+                truncate_to_width(&more_plain, cols)
+            } else {
+                more_plain
+            };
+            lines.push(format!("\x1b[90m{}\x1b[0m", fit));
+        }
+        lines
     }
 
     fn touch_transcript(&mut self) {
@@ -1458,6 +1547,7 @@ impl TuiViewport {
 
     pub fn clear_transcript(&mut self) {
         self.transcript.clear();
+        self.plan_state = None;
         self.touch_transcript();
         self.scroll_offset = 0;
     }
@@ -1568,8 +1658,12 @@ impl TuiViewport {
         if self.scroll_offset == 0 || self.transcript.is_empty() {
             return false;
         }
-        let available = (self.size.rows as usize)
-            .saturating_sub(2 + self.prompt_lines().len() + status_len + self.panel_height());
+        let available = (self.size.rows as usize).saturating_sub(
+            2 + self.prompt_lines().len()
+                + status_len
+                + self.panel_height()
+                + self.plan_lines().len(),
+        );
         self.banner_height() + self.wrapped_transcript().len() > available
     }
 
@@ -1664,7 +1758,10 @@ impl TuiViewport {
         // 2 zone separators (history|input, input|status). Banner scrolls
         // with the transcript, so it's not subtracted from available rows.
         (self.size.rows as usize).saturating_sub(
-            2 + self.prompt_lines().len() + self.status_lines().len() + self.panel_height(),
+            2 + self.prompt_lines().len()
+                + self.status_lines().len()
+                + self.panel_height()
+                + self.plan_lines().len(),
         )
     }
 
@@ -2600,12 +2697,19 @@ impl TuiViewport {
             out.push('\n');
         }
 
+        // Pinned live execution plan panel above the input separator.
+        let plan_lines = self.plan_lines();
+        for line in &plan_lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+
         // Separator 1: history above, command input below (scroll button here).
         let (sep1, btn_cols) = self.render_separator_with_scroll_button(show_scroll_btn);
         out.push_str(&sep1);
         out.push('\n');
 
-        let sep1_row = visible_lines.len() as u16;
+        let sep1_row = (visible_lines.len() + plan_lines.len()) as u16;
         *self.scroll_bottom_button_rect.borrow_mut() = btn_cols.map(|(c0, c1)| (sep1_row, c0, c1));
 
         // Prompt input line, with the `>` marker in theme yellow.
@@ -3188,6 +3292,17 @@ impl UiLoopState {
                     TranscriptKind::System,
                     format!("🤖 Subagent {} {}: {} steps", role, status, steps_taken),
                 );
+            }
+            AgentEvent::PlanUpdated {
+                explanation,
+                steps,
+                plan_revision,
+            } => {
+                viewport.set_plan_state(Some(crate::plan::PlanState {
+                    explanation,
+                    steps,
+                    plan_revision,
+                }));
             }
         }
     }
@@ -6115,5 +6230,125 @@ mod tests {
         let action = vp.handle_key_event(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
         assert_eq!(action, EditorAction::Redraw);
         assert!(!vp.subagent_panel.visible);
+    }
+
+    #[test]
+    fn test_tui_viewport_plan_rendering_and_narrow_width() {
+        use crate::plan::{PlanPriority, PlanStep, PlanStepStatus};
+
+        let mut vp = TuiViewport::new("test", TerminalSize { cols: 80, rows: 24 });
+        assert!(vp.plan_lines().is_empty(), "empty plan should auto-hide");
+
+        let mut state = UiLoopState::new();
+        state.apply_update(
+            &mut vp,
+            UiUpdate::Agent(AgentEvent::PlanUpdated {
+                explanation: Some("Executing steps".to_string()),
+                steps: vec![
+                    PlanStep {
+                        content: "Step 1".to_string(),
+                        status: PlanStepStatus::Completed,
+                        priority: PlanPriority::High,
+                    },
+                    PlanStep {
+                        content: "Step 2".to_string(),
+                        status: PlanStepStatus::Completed,
+                        priority: PlanPriority::Medium,
+                    },
+                    PlanStep {
+                        content: "Step 3".to_string(),
+                        status: PlanStepStatus::InProgress,
+                        priority: PlanPriority::Medium,
+                    },
+                    PlanStep {
+                        content: "Step 4".to_string(),
+                        status: PlanStepStatus::Skipped,
+                        priority: PlanPriority::Low,
+                    },
+                    PlanStep {
+                        content: "Step 5".to_string(),
+                        status: PlanStepStatus::Failed,
+                        priority: PlanPriority::High,
+                    },
+                ],
+                plan_revision: 1,
+            }),
+        );
+
+        let lines = vp.plan_lines();
+        assert_eq!(lines.len(), 6);
+        assert!(lines[0].contains("Plan (2/5)"));
+        assert!(lines[1].contains("[✓] Step 1"));
+        assert!(lines[3].contains("[▶] Step 3"));
+        assert!(lines[4].contains("[-] Step 4"));
+        assert!(lines[5].contains("[✗] Step 5"));
+
+        // Narrow terminal must not panic and must fit within cols
+        vp.on_resize(20, 12);
+        let frame = vp.render_frame();
+        assert!(frame.contains("Plan (2/5)"));
+
+        // Toggle visibility hides the plan panel
+        vp.toggle_plan_visible();
+        assert!(vp.plan_lines().is_empty());
+    }
+
+    #[test]
+    fn test_tui_plan_lines_sanitizes_ansi_and_newlines() {
+        use crate::plan::{PlanPriority, PlanStep, PlanStepStatus};
+
+        let mut vp = TuiViewport::new("test", TerminalSize { cols: 80, rows: 24 });
+        vp.set_plan_state(Some(crate::plan::PlanState {
+            explanation: Some("\x1b[31mbad\nexpl".to_string()),
+            steps: vec![PlanStep {
+                content: "\x1b[31mInjected\x1b[0m\nLine2\r\n\x1b]0;title\x07Tail".to_string(),
+                status: PlanStepStatus::InProgress,
+                priority: PlanPriority::High,
+            }],
+            plan_revision: 1,
+        }));
+
+        let lines = vp.plan_lines();
+        assert_eq!(lines.len(), 2);
+        let step_line = &lines[1];
+        assert!(
+            !step_line.contains('\n') && !step_line.contains('\r'),
+            "rendered step must be single-line: {step_line:?}"
+        );
+        assert!(
+            !step_line.contains("\x1b[31m") && !step_line.contains("\x1b]0;"),
+            "injected escape sequences must be stripped: {step_line:?}"
+        );
+        assert_eq!(strip_ansi(step_line), "  [▶] Injected Line2 Tail");
+    }
+
+    #[test]
+    fn test_tui_plan_lines_capped_and_hidden_on_short_viewport() {
+        use crate::plan::{PlanPriority, PlanStep, PlanStepStatus};
+
+        let mut vp = TuiViewport::new("test", TerminalSize { cols: 80, rows: 24 });
+        let steps: Vec<PlanStep> = (1..=6)
+            .map(|i| PlanStep {
+                content: format!("Step {i}"),
+                status: PlanStepStatus::Pending,
+                priority: PlanPriority::Medium,
+            })
+            .collect();
+        vp.set_plan_state(Some(crate::plan::PlanState {
+            explanation: None,
+            steps,
+            plan_revision: 1,
+        }));
+
+        // Short terminal: 9 rows -> 2 separators + 1 prompt + 1 status + 2 min transcript = 6 reserved
+        // leaving at most 3 rows for the plan panel and >= 2 transcript rows.
+        vp.on_resize(80, 9);
+        assert!(vp.plan_lines().len() <= 3);
+        assert!(vp.available_transcript_rows() >= 2);
+
+        // Ultra-short terminal: 6 rows -> plan panel hides completely so transcript isn't starved.
+        vp.on_resize(80, 6);
+        assert!(vp.plan_lines().is_empty());
+        assert!(vp.available_transcript_rows() >= 2);
     }
 }

@@ -37,6 +37,10 @@ pub struct ToolContext {
     pub lsp: Option<Arc<crate::lsp::LspManager>>,
     /// Optional subagent runtime for parallel delegation.
     pub subagent_runtime: Option<Arc<crate::tools::subagent::SubagentRuntime>>,
+    /// Shared live execution plan state (updated by `update_plan` tool).
+    pub plan_state: Arc<std::sync::Mutex<Option<crate::plan::PlanState>>>,
+    /// Optional callback fired whenever `update_plan` updates `plan_state`.
+    pub on_plan_updated: Option<crate::plan::PlanUpdateCallback>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -61,6 +65,8 @@ impl ToolContext {
         Self {
             lsp: None,
             subagent_runtime: None,
+            plan_state: Arc::new(std::sync::Mutex::new(None)),
+            on_plan_updated: None,
             workspace_root: canonical,
             command_timeout: Duration::from_secs(30),
             sandbox_policy,
@@ -215,6 +221,21 @@ impl ToolContext {
         self
     }
 
+    /// Attach a shared plan state handle.
+    pub fn with_plan_state(
+        mut self,
+        plan_state: Arc<std::sync::Mutex<Option<crate::plan::PlanState>>>,
+    ) -> Self {
+        self.plan_state = plan_state;
+        self
+    }
+
+    /// Attach a callback invoked whenever `update_plan` updates the plan.
+    pub fn with_on_plan_updated(mut self, callback: crate::plan::PlanUpdateCallback) -> Self {
+        self.on_plan_updated = Some(callback);
+        self
+    }
+
     /// Resolve a path for writing, rejecting protected metadata directories
     /// unless `allow_protected_writes` was explicitly granted for this call.
     pub fn resolve_writable_path(&self, raw_path: &str) -> Result<PathBuf, String> {
@@ -317,6 +338,7 @@ impl ToolRegistry {
         registry.register(crate::tools::skills::UseSkillTool);
         registry.register(crate::tools::skills::ListSkillsTool);
         registry.register(crate::tools::skills::SaveSkillTool);
+        registry.register(crate::tools::plan::UpdatePlanTool);
         registry
     }
 
@@ -329,6 +351,7 @@ impl ToolRegistry {
         registry.register(crate::tools::ListFilesTool);
         registry.register(crate::tools::skills::UseSkillTool);
         registry.register(crate::tools::skills::ListSkillsTool);
+        registry.register(crate::tools::plan::UpdatePlanTool);
         registry
     }
 
@@ -610,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn test_read_only_registry_has_five_tools() {
+    fn test_read_only_registry_has_six_tools() {
         let registry = ToolRegistry::with_read_only_tools();
         let names = registry.available_tool_names();
         assert_eq!(
@@ -620,6 +643,7 @@ mod tests {
                 "list_files",
                 "list_skills",
                 "read_file",
+                "update_plan",
                 "use_skill"
             ]
         );

@@ -38,6 +38,7 @@
 	import MessageActionBar from '#lib/MessageActionBar.svelte';
 	import WorkflowsPanel from '#lib/WorkflowsPanel.svelte';
 	import SubagentsPanel from '#lib/SubagentsPanel.svelte';
+	import PlanBar from '#lib/PlanBar.svelte';
 	import type {
 		GatewayStatus,
 		OnboardingProbeResponse,
@@ -61,6 +62,7 @@
 	let worktreeBusy = $state(false);
 	let worktreeNotice = $state<string | null>(null);
 	let gateResults = $state<GateResult[]>([]);
+	let activePlan = $state<import('#lib/types').PlanState | null>(null);
 	let repairPrompt = $state<string | null>(null);
 	let verifying = $state(false);
 	let workflowsOpen = $state(false);
@@ -508,6 +510,7 @@
 			pendingApprovals = detail.pending_approvals;
 			activeWorktree = detail.worktree ?? null;
 			gateResults = detail.gate_results ?? [];
+			activePlan = detail.plan ?? null;
 			repairPrompt = null;
 			worktreeNotice = null;
 			if (detail.model) activeModel = detail.model;
@@ -652,6 +655,15 @@
 		await handleComposerSend({ prompt: '/' + cmd.name, files: [], images: [] });
 	}
 
+	async function handleExecutePlan(expectedPlanRevision?: number) {
+		await handleComposerSend({
+			prompt: '/execute',
+			files: [],
+			images: [],
+			expected_plan_revision: expectedPlanRevision
+		});
+	}
+
 	async function refreshGatewayStatus() {
 		try {
 			gatewayStatus = await webApi.getGatewayStatus();
@@ -746,6 +758,13 @@
 				}
 				break;
 			}
+			case 'plan_updated':
+				activePlan = {
+					explanation: ev.explanation ?? null,
+					steps: ev.steps,
+					plan_revision: ev.plan_revision ?? 0
+				};
+				break;
 			case 'context_compacted':
 				lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
 				break;
@@ -840,7 +859,12 @@
 		}
 }
 
-	async function handleComposerSend(payload: { prompt: string; files: string[]; images: ImageAttachmentInput[] }) {
+	async function handleComposerSend(payload: {
+		prompt: string;
+		files: string[];
+		images: ImageAttachmentInput[];
+		expected_plan_revision?: number;
+	}) {
 		const text = payload.prompt.trim();
 		if ((!text && payload.files.length === 0 && payload.images.length === 0) || streaming) return;
 
@@ -923,7 +947,11 @@
 				});
 			} else {
 				// Empty prompt (regenerate/branch) or no ACP: use REST
-				await webApi.streamMessage(sid, text, (ev) => applyStreamEvent(ev, sid), { attachments: payload.files.map((path) => ({ path })), images: payload.images });
+				await webApi.streamMessage(sid, text, (ev) => applyStreamEvent(ev, sid), {
+					attachments: payload.files.map((path) => ({ path })),
+					images: payload.images,
+					expected_plan_revision: payload.expected_plan_revision
+				});
 			}
 		} catch (err) {
 			streamError = err instanceof Error ? err.message : 'Streaming failed';
@@ -1037,6 +1065,13 @@
 						}
 						break;
 					}
+					case 'plan_updated':
+						activePlan = {
+							explanation: ev.explanation ?? null,
+							steps: ev.steps,
+							plan_revision: ev.plan_revision ?? 0
+						};
+						break;
 					case 'context_compacted':
 						lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
 						break;
@@ -1226,6 +1261,13 @@
 						}
 						break;
 					}
+					case 'plan_updated':
+						activePlan = {
+							explanation: ev.explanation ?? null,
+							steps: ev.steps,
+							plan_revision: ev.plan_revision ?? 0
+						};
+						break;
 					case 'context_compacted':
 						lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
 						break;
@@ -1896,6 +1938,12 @@
 					</button>
 				</div>
 			{/if}
+
+			<PlanBar
+				plan={activePlan}
+				showExecute={activeUiMode === 'plan'}
+				onExecute={(rev?: number) => handleExecutePlan(rev)}
+			/>
 
 			<Composer
 				{streaming}

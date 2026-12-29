@@ -1272,8 +1272,47 @@ impl EventSink for TerminalEventSink {
                     role, status, steps_taken
                 );
             }
+            AgentEvent::PlanUpdated {
+                explanation,
+                steps,
+                plan_revision,
+            } => {
+                let plan = crate::plan::PlanState {
+                    explanation: explanation.clone(),
+                    steps: steps.clone(),
+                    plan_revision: *plan_revision,
+                };
+                for line in format_cli_plan_lines(&plan) {
+                    println!("{}", line);
+                }
+            }
         }
     }
+}
+
+/// Format a plan snapshot for CLI/terminal output with all untrusted text
+/// sanitized against ANSI escape injection and embedded newlines.
+fn format_cli_plan_lines(plan: &crate::plan::PlanState) -> Vec<String> {
+    let mut lines = Vec::with_capacity(plan.steps.len() + 2);
+    lines.push(format!(
+        "\x1b[36m📋 Plan ({}/{}):\x1b[0m",
+        plan.completed_count(),
+        plan.total_count()
+    ));
+    if let Some(expl) = plan.explanation.as_deref() {
+        let safe_expl = crate::plan::sanitize_terminal_text(expl);
+        if !safe_expl.trim().is_empty() {
+            lines.push(format!("  {}", safe_expl));
+        }
+    }
+    for step in &plan.steps {
+        lines.push(format!(
+            "  {} {}",
+            step.status.icon(),
+            crate::plan::sanitize_terminal_text(&step.content)
+        ));
+    }
+    lines
 }
 
 /// Interactive terminal `ApprovalHandler` that prompts the user with `[y/N]` on stdin.
@@ -2236,6 +2275,68 @@ async fn process_repl_input(
                     Err(err) => output.error(&err),
                 }
             }
+            Ok(ReplCommand::Execute) => {
+                if agent.approval_mode() == ApprovalMode::ChatOnly {
+                    output.error(
+                        "Cannot run /execute from Chat mode; switch to Plan or Build mode first.",
+                    );
+                    return true;
+                }
+                let Some(plan) = agent.plan_state().filter(|p| !p.is_empty()) else {
+                    output.error(
+                        "No active plan to execute. Create a plan first (e.g. in Plan mode).",
+                    );
+                    return true;
+                };
+                if agent.approval_mode() == ApprovalMode::Plan {
+                    let target = agent.previous_build_mode();
+                    agent.set_approval_mode(target);
+                    agent.persist_ui_state();
+                    if let Some(tx) = output.channel_tx() {
+                        let _ = tx.send(crate::tui::UiUpdate::ApprovalModeChanged(target));
+                    }
+                }
+                output.system(&format!(
+                    "Executing plan in {} mode ({}) ({}/{} completed)...",
+                    agent.approval_mode().label(),
+                    agent.approval_mode().as_str(),
+                    plan.completed_count(),
+                    plan.total_count()
+                ));
+                let exec_prompt = plan.format_for_execution_prompt();
+                let (cancel, ctrl_c_handle) = match output {
+                    ReplOutput::Channel { cancel_slot, .. } => {
+                        let token = CancellationToken::new();
+                        *cancel_slot.lock().unwrap() = Some(token.clone());
+                        (token, None)
+                    }
+                    ReplOutput::Terminal { .. } => {
+                        let token = CancellationToken::new();
+                        let handle = tokio::spawn({
+                            let cancel_inner = token.clone();
+                            async move {
+                                if tokio::signal::ctrl_c().await.is_ok() {
+                                    cancel_inner.cancel();
+                                }
+                            }
+                        });
+                        (token, Some(handle))
+                    }
+                };
+                let turn_res = agent.run_turn_with_cancel(exec_prompt, cancel).await;
+                if let Some(handle) = ctrl_c_handle {
+                    handle.abort();
+                }
+                if let ReplOutput::Channel { cancel_slot, .. } = output {
+                    *cancel_slot.lock().unwrap() = None;
+                }
+                match turn_res {
+                    Ok(outcome) => output.assistant_outcome(&outcome.final_response),
+                    Err(AgentError::Cancelled) => output.turn_cancelled(),
+                    Err(e) => output.turn_error(&e),
+                }
+                return true;
+            }
             Ok(cmd) => {
                 let (msg, should_exit) = execute_repl_command(agent, cmd, sandbox_label).await;
                 if should_exit {
@@ -2985,11 +3086,12 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         )
         .with_subagent_registry(agent.subagent_registry().clone());
         viewport.set_approval_mode(agent.approval_mode());
-        // Rebuild transcript from restored history if resuming
+        // Rebuild transcript and live plan from restored session if resuming
         if resumed {
             if let Some(history) = &restored_history {
                 viewport.rebuild_transcript_from_history(history);
             }
+            viewport.set_plan_state(agent.plan_state());
         }
         // Banner animation only for new sessions (resumed opens at final frame)
         if !resumed && crate::tui::animation_enabled(&|k| std::env::var(k).ok(), true) {
@@ -4493,5 +4595,29 @@ mod tests {
         let models: Vec<&str> = recorded.iter().map(|req| req.model.as_str()).collect();
         assert_eq!(prompts, vec!["stage one", "stage two"]);
         assert_eq!(models, vec!["m1", "base"]);
+    }
+
+    #[test]
+    fn test_cli_plan_renderer_sanitizes_ansi_and_newlines() {
+        use crate::plan::{PlanPriority, PlanState, PlanStep, PlanStepStatus};
+
+        let plan = PlanState {
+            explanation: Some("\x1b[31mExpl\x1b[0m\nsecond".to_string()),
+            steps: vec![PlanStep {
+                content: "\x1b[31mRun cmd\x1b[0m\nfake line\r\n\x1b]0;osc\x07ok".to_string(),
+                status: PlanStepStatus::Pending,
+                priority: PlanPriority::Medium,
+            }],
+            plan_revision: 1,
+        };
+        let lines = format_cli_plan_lines(&plan);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[1], "  Expl second");
+        assert_eq!(lines[2], "  [ ] Run cmd fake line ok");
+        for line in &lines[1..] {
+            assert!(!line.contains('\x1b'));
+            assert!(!line.contains('\n'));
+            assert!(!line.contains('\r'));
+        }
     }
 }

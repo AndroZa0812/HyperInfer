@@ -15,6 +15,7 @@ pub mod init;
 pub mod lsp;
 pub mod memory;
 pub mod models;
+pub mod plan;
 pub mod probe;
 pub mod recipe;
 pub mod session;
@@ -114,6 +115,7 @@ pub use output_filter::{
     FilterOutcome, FilterStats, OutputFilter, OutputFilterConfig, SessionFilterSnapshot,
     SessionFilterStats,
 };
+pub use plan::{PlanPriority, PlanState, PlanStep, PlanStepStatus};
 pub use probe::{
     default_local_probe_targets, probe_local_runtimes, DetectedRuntime, OnboardingProbeResponse,
     ProbeTarget,

@@ -235,6 +235,8 @@ pub struct SessionDetail {
     pub max_cost_usd: Option<f64>,
     #[serde(default)]
     pub gate_results: Vec<crate::gates::GateResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<crate::plan::PlanState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -299,6 +301,13 @@ pub enum WebStreamEvent {
         role: String,
         status: String,
         summary: String,
+    },
+    PlanUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        explanation: Option<String>,
+        steps: Vec<crate::plan::PlanStep>,
+        #[serde(default)]
+        plan_revision: u64,
     },
     ContextCompacted {
         tokens_before: usize,
@@ -390,6 +399,8 @@ struct SendMessageRequest {
     edit_message_index: Option<usize>,
     #[serde(default)]
     regenerate_message_index: Option<usize>,
+    #[serde(default)]
+    expected_plan_revision: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -610,6 +621,7 @@ impl WebSession {
             worktree: self.worktree.as_ref().map(|wt| wt.info().clone()),
             max_cost_usd: self.agent.max_cost_usd(),
             gate_results: self.gate_results.clone(),
+            plan: self.agent.plan_state(),
         }
     }
 }
@@ -1440,6 +1452,8 @@ async fn completions_handler(
 struct WebSessionUiState {
     pub messages: Vec<WebChatMessage>,
     pub command_logs: Vec<WebToolExecution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<crate::plan::PlanState>,
 }
 
 /// Persist a web session to the session store if available.
@@ -1448,6 +1462,7 @@ async fn persist_web_session(state: &WebState, session_id: &str, session: &WebSe
         let ui_state = WebSessionUiState {
             messages: session.messages.clone(),
             command_logs: session.command_logs.clone(),
+            plan: session.agent.plan_state(),
         };
         let ui_state_json = serde_json::to_string(&ui_state).ok();
 
@@ -1486,6 +1501,7 @@ async fn load_persisted_sessions(state: &WebState) {
                         .unwrap_or(WebSessionUiState {
                             messages: vec![],
                             command_logs: vec![],
+                            plan: None,
                         });
 
                     // Create a WebSession from the persisted data. The agent
@@ -2470,6 +2486,15 @@ pub(crate) fn web_event(event: &AgentEvent) -> Option<WebStreamEvent> {
             status: if *is_error { "failed" } else { "completed" }.to_string(),
             summary: format!("{:?} in {} steps", profile, steps_taken),
         }),
+        AgentEvent::PlanUpdated {
+            explanation,
+            steps,
+            plan_revision,
+        } => Some(WebStreamEvent::PlanUpdated {
+            explanation: explanation.clone(),
+            steps: steps.clone(),
+            plan_revision: *plan_revision,
+        }),
         _ => None,
     }
 }
@@ -2824,7 +2849,7 @@ async fn send_message_handler(
     Path(id): Path<String>,
     Json(body): Json<SendMessageRequest>,
 ) -> Response {
-    let prompt = body.prompt.trim().to_string();
+    let mut prompt = body.prompt.trim().to_string();
     if prompt.is_empty()
         && body.attachments.is_empty()
         && body.images.is_empty()
@@ -2833,119 +2858,139 @@ async fn send_message_handler(
         return (StatusCode::BAD_REQUEST, "Prompt must not be empty").into_response();
     }
 
+    let mut is_execute_plan = false;
+
     // Intercept slash commands before they reach the LLM (only when no attachments)
     if body.attachments.is_empty() && body.images.is_empty() {
         if let Some(cmd_res) = parse_repl_command(&prompt) {
-            let session_arc = match state.sessions.read().await.get(&id).cloned() {
-                Some(arc) => arc,
-                None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
-            };
-            let mut session = session_arc.lock().await;
-
-            let command = prompt
-                .split_whitespace()
-                .next()
-                .unwrap_or(&prompt)
-                .to_string();
-            let is_clear = matches!(
-                cmd_res.as_ref().ok(),
-                Some(ReplCommand::Reset | ReplCommand::Clear)
-            );
-            let is_quit = matches!(cmd_res.as_ref().ok(), Some(ReplCommand::Quit));
-
-            let (output, is_error, tokens_before, tokens_after) = match cmd_res {
-                Ok(ReplCommand::Compact) => {
-                    let before = session.agent.estimated_tokens();
-                    let (msg, _) = execute_repl_command(
-                        &mut session.agent,
-                        ReplCommand::Compact,
-                        &state.sandbox_label,
-                    )
-                    .await;
-                    let after = session.agent.estimated_tokens();
-                    (msg, false, Some(before), Some(after))
-                }
-                Ok(cmd) => {
-                    let (msg, _) =
-                        execute_repl_command(&mut session.agent, cmd, &state.sandbox_label).await;
-                    (msg, false, None, None)
-                }
-                Err(err_msg) => (err_msg, true, None, None),
-            };
-
-            // For web, /quit does not clear history; return a friendly message instead
-            let final_output = if is_quit {
-                "Web sessions stay active in the browser; start a New Session or close the tab to leave.".to_string()
+            // `/execute` must claim the turn BEFORE inspecting/transitioning
+            // approval mode so concurrent requests cannot observe a premature
+            // Plan -> Build flip or race with a busy turn.
+            if matches!(cmd_res, Ok(ReplCommand::Execute)) {
+                is_execute_plan = true;
             } else {
-                output
-            };
+                let session_arc = match state.sessions.read().await.get(&id).cloned() {
+                    Some(arc) => arc,
+                    None => return (StatusCode::NOT_FOUND, "Session not found").into_response(),
+                };
+                let mut session = session_arc.lock().await;
+                let command = prompt
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(&prompt)
+                    .to_string();
+                let is_clear = matches!(
+                    cmd_res.as_ref().ok(),
+                    Some(ReplCommand::Reset | ReplCommand::Clear)
+                );
+                let is_quit = matches!(cmd_res.as_ref().ok(), Some(ReplCommand::Quit));
 
-            if is_clear {
-                session.messages.clear();
-                session.command_logs.clear();
-            } else {
-                session.messages.push(WebChatMessage {
-                    id: Uuid::new_v4().to_string(),
-                    role: "user".to_string(),
-                    content: prompt.clone(),
-                    timestamp: Utc::now(),
-                    tool_events: Vec::new(),
-                    attachments: Vec::new(),
-                    image_names: Vec::new(),
-                    branch_index: None,
-                    branch_count: None,
-                });
-                session.messages.push(WebChatMessage {
-                    id: Uuid::new_v4().to_string(),
-                    role: "command".to_string(),
-                    content: final_output.clone(),
-                    timestamp: Utc::now(),
-                    tool_events: Vec::new(),
-                    attachments: Vec::new(),
-                    image_names: Vec::new(),
-                    branch_index: None,
-                    branch_count: None,
-                });
-            }
-            drop(session);
+                let (output, is_error, tokens_before, tokens_after) = match cmd_res {
+                    Ok(ReplCommand::Compact) => {
+                        let before = session.agent.estimated_tokens();
+                        let (msg, _) = execute_repl_command(
+                            &mut session.agent,
+                            ReplCommand::Compact,
+                            &state.sandbox_label,
+                        )
+                        .await;
+                        let after = session.agent.estimated_tokens();
+                        (msg, false, Some(before), Some(after))
+                    }
+                    Ok(cmd) => {
+                        let (msg, _) =
+                            execute_repl_command(&mut session.agent, cmd, &state.sandbox_label)
+                                .await;
+                        (msg, false, None, None)
+                    }
+                    Err(err_msg) => (err_msg, true, None, None),
+                };
 
-            // Build SSE response with CommandResult event
-            let mut body = String::new();
-            let session_for_event = session_arc.lock().await;
-            let model_str = session_for_event.agent.model().to_string();
-            let approval_str = format!("{:?}", session_for_event.agent.approval_mode());
-            drop(session_for_event);
-            let event = WebStreamEvent::CommandResult {
-                command,
-                output: final_output,
-                is_error,
-                cleared: is_clear,
-                model: Some(model_str),
-                approval_mode: Some(approval_str),
-                tokens_before,
-                tokens_after,
-            };
-            let json = serde_json::to_string(&event).unwrap_or_default();
-            body.push_str(&format!("data: {}\n\n", json));
+                // For web, /quit does not clear history; return a friendly message instead
+                let final_output = if is_quit {
+                    "Web sessions stay active in the browser; start a New Session or close the tab to leave.".to_string()
+                } else {
+                    output
+                };
 
-            // If compaction occurred, also emit ContextCompacted
-            if let (Some(before), Some(after)) = (tokens_before, tokens_after) {
-                if before > after {
-                    let compact_event = WebStreamEvent::ContextCompacted {
-                        tokens_before: before,
-                        tokens_after: after,
+                if is_clear {
+                    session.messages.clear();
+                    session.command_logs.clear();
+                    persist_web_session(&state, &id, &session).await;
+                } else {
+                    session.messages.push(WebChatMessage {
+                        id: Uuid::new_v4().to_string(),
+                        role: "user".to_string(),
+                        content: prompt.clone(),
+                        timestamp: Utc::now(),
+                        tool_events: Vec::new(),
+                        attachments: Vec::new(),
+                        image_names: Vec::new(),
+                        branch_index: None,
+                        branch_count: None,
+                    });
+                    session.messages.push(WebChatMessage {
+                        id: Uuid::new_v4().to_string(),
+                        role: "command".to_string(),
+                        content: final_output.clone(),
+                        timestamp: Utc::now(),
+                        tool_events: Vec::new(),
+                        attachments: Vec::new(),
+                        image_names: Vec::new(),
+                        branch_index: None,
+                        branch_count: None,
+                    });
+                }
+                drop(session);
+
+                // Build SSE response with CommandResult event
+                let mut body = String::new();
+                let session_for_event = session_arc.lock().await;
+                let model_str = session_for_event.agent.model().to_string();
+                let approval_str = format!("{:?}", session_for_event.agent.approval_mode());
+                drop(session_for_event);
+                let event = WebStreamEvent::CommandResult {
+                    command,
+                    output: final_output,
+                    is_error,
+                    cleared: is_clear,
+                    model: Some(model_str),
+                    approval_mode: Some(approval_str),
+                    tokens_before,
+                    tokens_after,
+                };
+                let json = serde_json::to_string(&event).unwrap_or_default();
+                body.push_str(&format!("data: {}\n\n", json));
+
+                if is_clear {
+                    let clear_plan_event = WebStreamEvent::PlanUpdated {
+                        explanation: None,
+                        steps: Vec::new(),
+                        plan_revision: 0,
                     };
-                    let json = serde_json::to_string(&compact_event).unwrap_or_default();
+                    let json = serde_json::to_string(&clear_plan_event).unwrap_or_default();
                     body.push_str(&format!("data: {}\n\n", json));
                 }
-            }
 
-            return (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "text/event-stream")],
-                body,
-            )
-                .into_response();
+                // If compaction occurred, also emit ContextCompacted
+                if let (Some(before), Some(after)) = (tokens_before, tokens_after) {
+                    if before > after {
+                        let compact_event = WebStreamEvent::ContextCompacted {
+                            tokens_before: before,
+                            tokens_after: after,
+                        };
+                        let json = serde_json::to_string(&compact_event).unwrap_or_default();
+                        body.push_str(&format!("data: {}\n\n", json));
+                    }
+                }
+
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    body,
+                )
+                    .into_response();
+            }
         }
     }
 
@@ -2957,7 +3002,7 @@ async fn send_message_handler(
         };
 
     // Build effective prompt with file context
-    let effective_prompt = if file_context.is_empty() {
+    let mut effective_prompt = if file_context.is_empty() {
         prompt.clone()
     } else {
         format!("{}\n\n{}", file_context, prompt)
@@ -2998,6 +3043,61 @@ async fn send_message_handler(
         let _claim = TurnClaim(turn);
 
         let mut session = session_arc.lock().await;
+
+        // `/execute` transitions Plan -> Build only after this turn has been
+        // atomically claimed and the session lock is held.
+        if is_execute_plan {
+            if session.agent.approval_mode() == crate::agent::ApprovalMode::ChatOnly {
+                let _ = tx.send(WebStreamEvent::CommandResult {
+                    command: "/execute".to_string(),
+                    output:
+                        "Cannot run /execute from Chat mode; switch to Plan or Build mode first."
+                            .to_string(),
+                    is_error: true,
+                    cleared: false,
+                    model: None,
+                    approval_mode: Some(format!("{:?}", session.agent.approval_mode())),
+                    tokens_before: None,
+                    tokens_after: None,
+                });
+                return;
+            }
+            if let Some(plan) = session.agent.plan_state().filter(|p| !p.is_empty()) {
+                if let Some(expected_rev) = body.expected_plan_revision {
+                    if expected_rev != plan.plan_revision {
+                        let _ = tx.send(WebStreamEvent::Error {
+                            message: format!(
+                                "Plan changed before execution (expected revision {}, current revision {}). Review the updated plan and try again.",
+                                expected_rev, plan.plan_revision
+                            ),
+                        });
+                        return;
+                    }
+                }
+                if session.agent.approval_mode() == crate::agent::ApprovalMode::Plan {
+                    let target = session.agent.previous_build_mode();
+                    session.agent.set_approval_mode(target);
+                    session.agent.persist_ui_state();
+                }
+                let exec_prompt = plan.format_for_execution_prompt();
+                prompt = exec_prompt.clone();
+                effective_prompt = exec_prompt;
+            } else {
+                let _ = tx.send(WebStreamEvent::CommandResult {
+                    command: "/execute".to_string(),
+                    output: "No active plan to execute. Create a plan first (e.g. in Plan mode)."
+                        .to_string(),
+                    is_error: true,
+                    cleared: false,
+                    model: None,
+                    approval_mode: None,
+                    tokens_before: None,
+                    tokens_after: None,
+                });
+                return;
+            }
+        }
+
         if session.title == "New Session" {
             let title_source = if prompt.is_empty() {
                 "Attached files".to_string()
@@ -6661,5 +6761,283 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn test_web_event_maps_plan_updated() {
+        let ev = crate::agent::AgentEvent::PlanUpdated {
+            explanation: Some("Step 1 done".to_string()),
+            steps: vec![crate::plan::PlanStep {
+                content: "Write tests".to_string(),
+                status: crate::plan::PlanStepStatus::Completed,
+                priority: crate::plan::PlanPriority::High,
+            }],
+            plan_revision: 3,
+        };
+        let mapped = web_event(&ev).expect("plan_updated should map to WebStreamEvent");
+        let val = serde_json::to_value(&mapped).unwrap();
+        assert_eq!(val["type"], "plan_updated");
+        assert_eq!(val["explanation"], "Step 1 done");
+        assert_eq!(val["plan_revision"], 3);
+        assert_eq!(val["steps"][0]["content"], "Write tests");
+        assert_eq!(val["steps"][0]["status"], "completed");
+        assert_eq!(val["steps"][0]["priority"], "high");
+    }
+
+    #[tokio::test]
+    async fn test_execute_does_not_flip_mode_when_session_is_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, test_server, token, _backend) = test_web_server(tmp.path());
+
+        let create_resp = test_server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        create_resp.assert_status(StatusCode::CREATED);
+        let session_id = create_resp.json::<serde_json::Value>()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Seed an active plan and switch the session into Plan mode.
+        {
+            let session_arc = server
+                .state
+                .sessions
+                .read()
+                .await
+                .get(&session_id)
+                .cloned()
+                .unwrap();
+            let mut session = session_arc.lock().await;
+            session
+                .agent
+                .set_approval_mode(crate::agent::ApprovalMode::Plan);
+            session.agent.set_plan_state(Some(crate::plan::PlanState {
+                explanation: Some("Plan".to_string()),
+                steps: vec![crate::plan::PlanStep {
+                    content: "Do work".to_string(),
+                    status: crate::plan::PlanStepStatus::Pending,
+                    priority: crate::plan::PlanPriority::High,
+                }],
+                plan_revision: 1,
+            }));
+        }
+
+        // Hold the turn claim to simulate an in-flight turn.
+        let turn = server
+            .state
+            .turns
+            .read()
+            .await
+            .get(&session_id)
+            .cloned()
+            .unwrap();
+        let _active_turn = turn.begin().expect("claim active turn");
+
+        let resp = test_server
+            .post(&format!("/api/sessions/{session_id}/messages"))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "prompt": "/execute" }))
+            .await;
+        resp.assert_status_ok();
+        assert!(
+            resp.text().contains("Session is busy"),
+            "expected busy SSE error, got: {}",
+            resp.text()
+        );
+
+        // Approval mode must still be Plan because the turn was never claimed.
+        let session_arc = server
+            .state
+            .sessions
+            .read()
+            .await
+            .get(&session_id)
+            .cloned()
+            .unwrap();
+        let session = session_arc.lock().await;
+        assert_eq!(
+            session.agent.approval_mode(),
+            crate::agent::ApprovalMode::Plan,
+            "/execute must not flip approval mode when session is busy"
+        );
+        drop(session);
+        turn.end();
+    }
+
+    #[tokio::test]
+    async fn test_clear_and_reset_emit_empty_plan_updated_sse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_server, test_server, token, _backend) = test_web_server(tmp.path());
+
+        let create_resp = test_server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        create_resp.assert_status(StatusCode::CREATED);
+        let session_id = create_resp.json::<serde_json::Value>()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        for cmd in ["/clear", "/reset"] {
+            let resp = test_server
+                .post(&format!("/api/sessions/{session_id}/messages"))
+                .add_header("Authorization", format!("Bearer {token}"))
+                .json(&serde_json::json!({ "prompt": cmd }))
+                .await;
+            resp.assert_status_ok();
+            let body = resp.text();
+            let events: Vec<serde_json::Value> = body
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter_map(|j| serde_json::from_str(j).ok())
+                .collect();
+            assert!(
+                events.iter().any(|ev| {
+                    ev["type"] == "plan_updated"
+                        && ev["steps"].as_array().is_some_and(|s| s.is_empty())
+                }),
+                "{cmd} must emit an empty plan_updated SSE event, got: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_execute_rejects_stale_plan_revision_without_changing_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, test_server, token, _backend) = test_web_server(tmp.path());
+
+        let create_resp = test_server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        create_resp.assert_status(StatusCode::CREATED);
+        let session_id = create_resp.json::<serde_json::Value>()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        {
+            let session_arc = server
+                .state
+                .sessions
+                .read()
+                .await
+                .get(&session_id)
+                .cloned()
+                .unwrap();
+            let mut session = session_arc.lock().await;
+            session
+                .agent
+                .set_approval_mode(crate::agent::ApprovalMode::Plan);
+            session.agent.set_plan_state(Some(crate::plan::PlanState {
+                explanation: Some("Updated plan".to_string()),
+                steps: vec![crate::plan::PlanStep {
+                    content: "Do work".to_string(),
+                    status: crate::plan::PlanStepStatus::Pending,
+                    priority: crate::plan::PlanPriority::High,
+                }],
+                plan_revision: 3,
+            }));
+        }
+
+        let resp = test_server
+            .post(&format!("/api/sessions/{session_id}/messages"))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({
+                "prompt": "/execute",
+                "expected_plan_revision": 2
+            }))
+            .await;
+        resp.assert_status_ok();
+        let body = resp.text();
+        assert!(
+            body.contains("Plan changed before execution"),
+            "expected stale revision SSE error, got: {body}"
+        );
+
+        let session_arc = server
+            .state
+            .sessions
+            .read()
+            .await
+            .get(&session_id)
+            .cloned()
+            .unwrap();
+        let session = session_arc.lock().await;
+        assert_eq!(
+            session.agent.approval_mode(),
+            crate::agent::ApprovalMode::Plan,
+            "stale /execute must not flip approval mode"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_rejected_in_chat_only_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, test_server, token, _backend) = test_web_server(tmp.path());
+
+        let create_resp = test_server
+            .post("/api/sessions")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .await;
+        create_resp.assert_status(StatusCode::CREATED);
+        let session_id = create_resp.json::<serde_json::Value>()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        {
+            let session_arc = server
+                .state
+                .sessions
+                .read()
+                .await
+                .get(&session_id)
+                .cloned()
+                .unwrap();
+            let mut session = session_arc.lock().await;
+            session
+                .agent
+                .set_approval_mode(crate::agent::ApprovalMode::ChatOnly);
+            session.agent.set_plan_state(Some(crate::plan::PlanState {
+                explanation: Some("Plan".to_string()),
+                steps: vec![crate::plan::PlanStep {
+                    content: "Do work".to_string(),
+                    status: crate::plan::PlanStepStatus::Pending,
+                    priority: crate::plan::PlanPriority::High,
+                }],
+                plan_revision: 1,
+            }));
+        }
+
+        let resp = test_server
+            .post(&format!("/api/sessions/{session_id}/messages"))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "prompt": "/execute" }))
+            .await;
+        resp.assert_status_ok();
+        let body = resp.text();
+        assert!(
+            body.contains("Cannot run /execute from Chat mode"),
+            "expected ChatOnly rejection, got: {body}"
+        );
+
+        let session_arc = server
+            .state
+            .sessions
+            .read()
+            .await
+            .get(&session_id)
+            .cloned()
+            .unwrap();
+        let session = session_arc.lock().await;
+        assert_eq!(
+            session.agent.approval_mode(),
+            crate::agent::ApprovalMode::ChatOnly,
+            "/execute in ChatOnly must not escalate mode"
+        );
     }
 }

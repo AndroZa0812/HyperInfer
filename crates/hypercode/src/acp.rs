@@ -96,6 +96,12 @@ impl AcpOutbound {
     }
 }
 
+#[derive(Default)]
+struct PendingPlanFlush {
+    latest: Option<String>,
+    flushing: bool,
+}
+
 /// Event sink that forwards agent events to the ACP client as `session/update`
 /// notifications. Uses `try_send` so a slow client never blocks the agent loop.
 pub struct AcpEventSink {
@@ -109,6 +115,9 @@ pub struct AcpEventSink {
     /// without ToolStarted, and ACP tool_call_update may only update an
     /// existing tool call.
     started: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Coalesced reliable delivery state for `PlanUpdated` snapshots so the
+    /// latest plan is never permanently dropped under outbound backpressure.
+    pending_plan: Arc<Mutex<PendingPlanFlush>>,
 }
 
 impl AcpEventSink {
@@ -128,6 +137,59 @@ impl AcpEventSink {
             extensions,
             protocol_version,
             started: std::sync::Mutex::new(std::collections::HashSet::new()),
+            pending_plan: Arc::new(Mutex::new(PendingPlanFlush::default())),
+        }
+    }
+
+    /// Deliver a `PlanUpdated` notification reliably without blocking the
+    /// synchronous event sink. Fast-paths via `try_send` when capacity is
+    /// available; under backpressure, coalesces to the latest snapshot and
+    /// drains via a single async task using `outbound.send(...).await`.
+    fn send_plan_reliable(&self, payload: String) {
+        let Ok(mut guard) = self.pending_plan.lock() else {
+            return;
+        };
+        if guard.flushing {
+            guard.latest = Some(payload);
+            return;
+        }
+        match self.outbound.tx.try_send(payload) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(payload)) => {
+                guard.latest = Some(payload);
+                guard.flushing = true;
+                drop(guard);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let outbound = self.outbound.clone();
+                    let pending = Arc::clone(&self.pending_plan);
+                    handle.spawn(async move {
+                        loop {
+                            let next = {
+                                let Ok(mut g) = pending.lock() else {
+                                    break;
+                                };
+                                match g.latest.take() {
+                                    Some(msg) => msg,
+                                    None => {
+                                        g.flushing = false;
+                                        break;
+                                    }
+                                }
+                            };
+                            if outbound.send(next).await.is_err() {
+                                if let Ok(mut g) = pending.lock() {
+                                    g.latest = None;
+                                    g.flushing = false;
+                                }
+                                break;
+                            }
+                        }
+                    });
+                } else if let Ok(mut g) = self.pending_plan.lock() {
+                    g.flushing = false;
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
 }
@@ -312,6 +374,28 @@ impl crate::agent::EventSink for AcpEventSink {
             crate::agent::AgentEvent::AssistantDelta { text } => {
                 let msg = chunk_notification(&self.session_id, "agent_message_chunk", text);
                 let _ = self.outbound.try_send(msg.to_string());
+            }
+            crate::agent::AgentEvent::PlanUpdated {
+                explanation,
+                steps,
+                plan_revision,
+            } => {
+                let plan = crate::plan::PlanState {
+                    explanation: explanation.clone(),
+                    steps: steps.clone(),
+                    plan_revision: *plan_revision,
+                };
+                let msg = notification(
+                    "session/update",
+                    json!({
+                        "sessionId": self.session_id,
+                        "update": {
+                            "sessionUpdate": "plan",
+                            "entries": plan.to_acp_entries()
+                        }
+                    }),
+                );
+                self.send_plan_reliable(msg.to_string());
             }
             crate::agent::AgentEvent::ToolStarted { tool_call, target } => {
                 let title = if target.is_empty() {
@@ -1660,6 +1744,8 @@ impl AcpDispatcher {
             ));
         }
 
+        let restored_plan = agent.plan_state();
+
         // Re-check under the same lock as the insert: a prompt claimed between
         // the advisory check above and here must not be orphaned by a
         // replacement handle.
@@ -1730,6 +1816,21 @@ impl AcpDispatcher {
                     &format!("failed to read session history: {e}"),
                     None,
                 ))
+            }
+        }
+        if let Some(plan) = restored_plan.filter(|p| !p.is_empty()) {
+            let note = notification(
+                "session/update",
+                json!({
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "plan",
+                        "entries": plan.to_acp_entries()
+                    }
+                }),
+            );
+            if outbound.send(note.to_string()).await.is_err() {
+                return None;
             }
         }
         if self.is_v2() {

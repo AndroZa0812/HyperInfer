@@ -93,6 +93,12 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
         usage: "/mode [build|plan|chat]",
     },
     SlashCommandSpec {
+        name: "execute",
+        aliases: &["exec"],
+        description: "Switch from Plan mode to Build mode and execute the current plan",
+        usage: "/execute",
+    },
+    SlashCommandSpec {
         name: "mcp",
         aliases: &[],
         description: "Manage MCP servers and deferred tool discovery",
@@ -195,6 +201,7 @@ pub enum ReplCommand {
     Mode {
         mode: Option<ApprovalMode>,
     },
+    Execute,
     Config(ConfigCommand),
     Mcp(crate::mcp::McpSubcommand),
     Resume {
@@ -359,6 +366,7 @@ impl ReplCommand {
                     ReplCommand::Mode { mode: None }
                 }
             }
+            "execute" | "exec" => ReplCommand::Execute,
             "clear" | "c" => ReplCommand::Clear,
             "compact" | "k" => ReplCommand::Compact,
             "tokens" | "t" => ReplCommand::Tokens,
@@ -731,6 +739,37 @@ pub async fn execute_repl_command(
                 }
             };
             (msg, false)
+        }
+        ReplCommand::Execute => {
+            if agent.approval_mode() == ApprovalMode::ChatOnly {
+                return (
+                    "Cannot run /execute from Chat mode; switch to Plan or Build mode first."
+                        .to_string(),
+                    false,
+                );
+            }
+            let Some(plan) = agent.plan_state().filter(|p| !p.is_empty()) else {
+                return (
+                    "No active plan to execute. Create a plan first (e.g. in Plan mode)."
+                        .to_string(),
+                    false,
+                );
+            };
+            if agent.approval_mode() == ApprovalMode::Plan {
+                let target = agent.previous_build_mode();
+                agent.set_approval_mode(target);
+                agent.persist_ui_state();
+            }
+            (
+                format!(
+                    "Switched to {} mode ({}) to execute plan ({}/{} completed).",
+                    agent.approval_mode().label(),
+                    agent.approval_mode().as_str(),
+                    plan.completed_count(),
+                    plan.total_count()
+                ),
+                false,
+            )
         }
         ReplCommand::Status => {
             let msg = format!(
@@ -2392,5 +2431,60 @@ mod tests {
         assert!(output.contains("repo_id:"));
         assert!(output.contains("/config set memory."));
         assert!(output.contains("/memory reindex"));
+    }
+
+    #[tokio::test]
+    async fn test_execute_command_parse_and_mode_transition() {
+        assert_eq!(
+            parse_repl_command("/execute").unwrap().unwrap(),
+            ReplCommand::Execute
+        );
+        assert_eq!(
+            parse_repl_command("/exec").unwrap().unwrap(),
+            ReplCommand::Execute
+        );
+        assert!(find_command("execute").is_some());
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut agent = crate::agent::Agent::new(
+            crate::agent::AgentConfig::default(),
+            std::sync::Arc::new(SkillsDummyBackend),
+            crate::tool::ToolRegistry::new(),
+            crate::tool::ToolContext::new(tmp.path()),
+        );
+        agent.set_approval_mode(ApprovalMode::ApproveMutations);
+        agent.set_approval_mode(ApprovalMode::Plan);
+        assert_eq!(agent.approval_mode(), ApprovalMode::Plan);
+
+        // Without an active plan, /execute reports an informative error and keeps Plan mode.
+        let (msg, should_exit) =
+            execute_repl_command(&mut agent, ReplCommand::Execute, "host").await;
+        assert!(!should_exit);
+        assert!(msg.contains("No active plan"));
+        assert_eq!(agent.approval_mode(), ApprovalMode::Plan);
+
+        // With an active plan, /execute switches Plan -> previous build mode.
+        agent.set_plan_state(Some(crate::plan::PlanState {
+            explanation: Some("Ready".to_string()),
+            steps: vec![crate::plan::PlanStep {
+                content: "Implement feature".to_string(),
+                status: crate::plan::PlanStepStatus::Pending,
+                priority: crate::plan::PlanPriority::High,
+            }],
+            plan_revision: 1,
+        }));
+        let (msg, should_exit) =
+            execute_repl_command(&mut agent, ReplCommand::Execute, "host").await;
+        assert!(!should_exit);
+        assert!(msg.contains("BUILD"));
+        assert_eq!(agent.approval_mode(), ApprovalMode::ApproveMutations);
+
+        // In ChatOnly mode, /execute must be rejected without changing mode.
+        agent.set_approval_mode(ApprovalMode::ChatOnly);
+        let (msg, should_exit) =
+            execute_repl_command(&mut agent, ReplCommand::Execute, "host").await;
+        assert!(!should_exit);
+        assert!(msg.contains("Cannot run /execute from Chat mode"));
+        assert_eq!(agent.approval_mode(), ApprovalMode::ChatOnly);
     }
 }
