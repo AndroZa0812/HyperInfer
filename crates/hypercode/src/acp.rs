@@ -566,6 +566,11 @@ pub trait AttachedTurn: Send + Sync {
     async fn history(&self) -> Option<Vec<hyperinfer_core::ChatMessage>> {
         None
     }
+
+    /// Execute a slash command directly against the live session agent.
+    async fn execute_slash_command(&self, _input: &str) -> crate::acp_slash::AcpSlashAction {
+        crate::acp_slash::AcpSlashAction::NotHandled
+    }
 }
 
 /// A session resolved from a shared source: its turn state plus the runner.
@@ -775,6 +780,228 @@ pub(crate) fn apply_meta_patch(target: &mut serde_json::Map<String, Value>, patc
     }
 }
 
+fn validate_kv_entry(field: &str, key: &str, val: &str) -> Result<(), String> {
+    if key.trim().is_empty() {
+        return Err(format!("invalid {field} entry: empty name"));
+    }
+    if key.contains('\0') || val.contains('\0') {
+        return Err(format!(
+            "invalid {field} entry for '{key}': contains null byte"
+        ));
+    }
+    if field == "headers"
+        && (key.contains('\r') || key.contains('\n') || val.contains('\r') || val.contains('\n'))
+    {
+        return Err(format!(
+            "invalid {field} entry for '{key}': contains newline character"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_kv_pairs(val: Option<&Value>, field: &str) -> Result<HashMap<String, String>, String> {
+    let mut map = HashMap::new();
+    let Some(v) = val else {
+        return Ok(map);
+    };
+    if v.is_null() {
+        return Ok(map);
+    }
+    if let Some(arr) = v.as_array() {
+        for entry in arr {
+            let Some(k) = entry.get("name").and_then(Value::as_str) else {
+                return Err(format!("invalid {field} entry: missing 'name'"));
+            };
+            let Some(val_str) = entry.get("value").and_then(Value::as_str) else {
+                return Err(format!("invalid {field} entry for '{k}': missing 'value'"));
+            };
+            validate_kv_entry(field, k, val_str)?;
+            map.insert(k.to_string(), val_str.to_string());
+        }
+        Ok(map)
+    } else if let Some(obj) = v.as_object() {
+        for (k, val_v) in obj {
+            let Some(val_str) = val_v.as_str() else {
+                return Err(format!("invalid {field} value for '{k}': expected string"));
+            };
+            validate_kv_entry(field, k, val_str)?;
+            map.insert(k.clone(), val_str.to_string());
+        }
+        Ok(map)
+    } else {
+        Err(format!("{field} must be an array or object"))
+    }
+}
+
+fn validate_acp_mcp_url(raw_url: &str, name: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(raw_url)
+        .map_err(|e| format!("invalid URL for MCP server '{name}': {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "unsupported URL scheme '{other}' for MCP server '{name}'"
+            ));
+        }
+    }
+    let Some(host) = parsed.host() else {
+        return Err(format!("URL for MCP server '{name}' is missing a host"));
+    };
+    match host {
+        url::Host::Ipv4(ip) => {
+            if hyperinfer_client::safe_resolver::is_blocked(std::net::IpAddr::V4(ip)) {
+                return Err(format!(
+                    "URL for client-supplied MCP server '{name}' targets blocked IP address {ip}"
+                ));
+            }
+        }
+        url::Host::Ipv6(ip) => {
+            if hyperinfer_client::safe_resolver::is_blocked(std::net::IpAddr::V6(ip)) {
+                return Err(format!(
+                    "URL for client-supplied MCP server '{name}' targets blocked IP address {ip}"
+                ));
+            }
+        }
+        url::Host::Domain(domain) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            if normalized == "localhost"
+                || normalized.ends_with(".localhost")
+                || normalized
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(hyperinfer_client::safe_resolver::is_blocked)
+            {
+                return Err(format!(
+                    "URL for client-supplied MCP server '{name}' targets blocked host '{domain}'"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parse and validate ACP `params.mcpServers` into `McpServerConfig` entries.
+pub(crate) fn parse_acp_mcp_servers(
+    params: &Value,
+    allow_stdio: bool,
+) -> Result<Vec<crate::mcp::McpServerConfig>, String> {
+    let Some(raw) = params.get("mcpServers") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(list) = raw.as_array() else {
+        return Err("mcpServers must be an array".to_string());
+    };
+    let mut configs = Vec::with_capacity(list.len());
+    for entry in list {
+        let Some(obj) = entry.as_object() else {
+            return Err("each mcpServers entry must be an object".to_string());
+        };
+        let name = obj.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        crate::mcp::config::validate_server_name(name)?;
+        let transport_type = obj.get("type").and_then(Value::as_str);
+        let transport = match transport_type {
+            Some("http") | Some("streamable_http") => {
+                let url = obj
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                validate_acp_mcp_url(&url, name)?;
+                let headers = parse_kv_pairs(obj.get("headers"), "headers")?;
+                crate::mcp::McpTransport::StreamableHttp { url, headers }
+            }
+            Some("sse") => {
+                let url = obj
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                validate_acp_mcp_url(&url, name)?;
+                let headers = parse_kv_pairs(obj.get("headers"), "headers")?;
+                crate::mcp::McpTransport::Sse { url, headers }
+            }
+            None | Some("stdio") => {
+                if !allow_stdio {
+                    return Err(format!(
+                        "client-supplied stdio MCP server '{name}' is disabled; start HyperCode with --acp-allow-client-stdio or HYPERCODE_ACP_ALLOW_CLIENT_STDIO=1 to opt in"
+                    ));
+                }
+                let command = obj
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let mut args = Vec::new();
+                if let Some(raw_args) = obj.get("args") {
+                    if !raw_args.is_null() {
+                        let Some(arr) = raw_args.as_array() else {
+                            return Err(format!("args for MCP server '{name}' must be an array"));
+                        };
+                        for a in arr {
+                            let Some(s) = a.as_str() else {
+                                return Err(format!(
+                                    "args for MCP server '{name}' must be strings"
+                                ));
+                            };
+                            if s.contains('\0') {
+                                return Err(format!(
+                                    "args for MCP server '{name}' contain null byte"
+                                ));
+                            }
+                            args.push(s.to_string());
+                        }
+                    }
+                }
+                let env = parse_kv_pairs(obj.get("env"), "env")?;
+                crate::mcp::McpTransport::Stdio { command, args, env }
+            }
+            Some(other) => {
+                return Err(format!(
+                    "unsupported transport type '{other}' for MCP server '{name}'"
+                ));
+            }
+        };
+        crate::mcp::config::validate_transport(&transport)?;
+        configs.push(crate::mcp::McpServerConfig {
+            name: name.to_string(),
+            transport,
+            enabled: true,
+            // `apply_acp_mcp_servers` spawns the connection task explicitly, so
+            // leave `auto_load` false to avoid duplicate startup connections.
+            auto_load: false,
+        });
+    }
+    Ok(configs)
+}
+
+/// Register client-supplied MCP servers in memory and spawn bounded-timeout
+/// background connections so `session/new` never blocks on slow servers.
+pub(crate) async fn apply_acp_mcp_servers(
+    mcp: Arc<crate::mcp::McpManager>,
+    servers: Vec<crate::mcp::McpServerConfig>,
+) {
+    for mut cfg in servers {
+        cfg.auto_load = false;
+        let name = cfg.name.clone();
+        if let Err(e) = mcp.register_ephemeral_server(cfg).await {
+            tracing::warn!("Failed to register ACP MCP server '{}': {}", name, e);
+            continue;
+        }
+        let mcp_clone = mcp.clone();
+        tokio::spawn(async move {
+            match tokio::time::timeout(Duration::from_secs(15), mcp_clone.connect_server(&name))
+                .await
+            {
+                Ok(Ok(_)) => tracing::info!("ACP MCP server '{}' connected", name),
+                Ok(Err(e)) => tracing::warn!("ACP MCP server '{}' connect failed: {}", name, e),
+                Err(_) => tracing::warn!("ACP MCP server '{}' connect timed out", name),
+            }
+        });
+    }
+}
+
 /// ACP permission request handler: sends `session/request_permission` to the
 /// client and waits for the reply. Uses `send` (not `try_send`) so a burst of
 /// streamed chunks never silently drops a permission prompt.
@@ -935,6 +1162,8 @@ pub struct AcpDispatcher {
     initialized: Arc<AtomicBool>,
     /// Negotiated protocol version (1 by default for legacy callers).
     negotiated_version: Arc<AtomicI64>,
+    /// Explicit opt-in required before accepting client-supplied stdio MCP servers.
+    allow_client_mcp_stdio: bool,
 }
 
 impl AcpDispatcher {
@@ -959,7 +1188,13 @@ impl AcpDispatcher {
             require_initialize: false,
             initialized: Arc::new(AtomicBool::new(false)),
             negotiated_version: Arc::new(AtomicI64::new(ACP_PROTOCOL_VERSION)),
+            allow_client_mcp_stdio: false,
         }
+    }
+
+    pub fn with_allow_client_mcp_stdio(mut self, allow: bool) -> Self {
+        self.allow_client_mcp_stdio = allow;
+        self
     }
 
     pub fn with_available_models(mut self, models: Vec<String>) -> Self {
@@ -995,8 +1230,16 @@ impl AcpDispatcher {
         current_model: &str,
         current_mode: crate::agent::ApprovalMode,
     ) -> Value {
+        Self::build_config_options_from(&self.available_models, current_model, current_mode)
+    }
+
+    fn build_config_options_from(
+        available_models: &[AcpModelOption],
+        current_model: &str,
+        current_mode: crate::agent::ApprovalMode,
+    ) -> Value {
         let mut models: Vec<AcpModelOption> = Vec::new();
-        for m in &self.available_models {
+        for m in available_models {
             if !m.value.is_empty() && !models.iter().any(|x| x.value == m.value) {
                 models.push(m.clone());
             }
@@ -1310,6 +1553,8 @@ impl AcpDispatcher {
         let mut capabilities = json!({"loadSession": self.store.is_some()});
         if negotiated >= ACP_PROTOCOL_VERSION_V2 {
             capabilities["sessionCapabilities"] = json!({"list": {}, "resume": {}, "close": {}});
+            capabilities["mcpCapabilities"] =
+                json!({"http": self.session_source.is_none(), "sse": false});
         }
         if extensions && negotiated == ACP_PROTOCOL_VERSION {
             capabilities["_meta"] = json!({"hypercode": {"extensions": [EXTENSION_UPDATE_METHOD]}});
@@ -1338,12 +1583,26 @@ impl AcpDispatcher {
             Some(c) => c,
             None => return error_response(id, errors::INVALID_PARAMS, "missing cwd", None),
         };
-        // mcpServers is parsed and ignored in v1.
+        let mcp_servers = match parse_acp_mcp_servers(
+            &params,
+            self.session_source.is_some() || self.allow_client_mcp_stdio,
+        ) {
+            Ok(servers) => servers,
+            Err(msg) => return error_response(id, errors::INVALID_PARAMS, &msg, None),
+        };
         let cwd = match self.confine_cwd(cwd) {
             Ok(p) => p,
             Err(msg) => return error_response(id, errors::INVALID_PARAMS, &msg, None),
         };
         if let Some(source) = &self.session_source {
+            if !mcp_servers.is_empty() {
+                return error_response(
+                    id,
+                    errors::INVALID_PARAMS,
+                    "client-supplied mcpServers are not supported on shared-source sessions",
+                    None,
+                );
+            }
             return match source.create(&cwd).await {
                 Ok((session_id, _attached)) => {
                     self.closed_sessions
@@ -1370,6 +1629,9 @@ impl AcpDispatcher {
             };
         }
         let mut agent = (self.factory)(cwd.clone());
+        if !mcp_servers.is_empty() {
+            apply_acp_mcp_servers(agent.mcp_manager().clone(), mcp_servers).await;
+        }
         let current_model = agent.model().to_string();
         let current_mode = agent.approval_mode();
         let session_id = uuid::Uuid::new_v4().to_string();
@@ -1495,7 +1757,22 @@ impl AcpDispatcher {
                 ))
             }
         };
+        let mcp_servers = match parse_acp_mcp_servers(
+            &params,
+            self.session_source.is_some() || self.allow_client_mcp_stdio,
+        ) {
+            Ok(servers) => servers,
+            Err(msg) => return Some(error_response(id, errors::INVALID_PARAMS, &msg, None)),
+        };
         if let Some(source) = &self.session_source {
+            if !mcp_servers.is_empty() {
+                return Some(error_response(
+                    id,
+                    errors::INVALID_PARAMS,
+                    "client-supplied mcpServers are not supported on shared-source sessions",
+                    None,
+                ));
+            }
             return match source.load(&session_id, &cwd).await {
                 Ok(attached) => {
                     // Replay the live conversation before the response so a
@@ -1617,6 +1894,9 @@ impl AcpDispatcher {
         // Replaying to the CLIENT is not enough: the agent itself must carry
         // the restored conversation or the next prompt starts from nothing.
         let mut agent = (self.factory)(cwd.clone());
+        if !mcp_servers.is_empty() {
+            apply_acp_mcp_servers(agent.mcp_manager().clone(), mcp_servers).await;
+        }
         if !persisted_record.model.is_empty() {
             agent.set_model(persisted_record.model.clone());
         }
@@ -2173,10 +2453,44 @@ impl AcpDispatcher {
                     connection_turns.clone(),
                     session_id.clone(),
                 );
-                let outcome = attached
-                    .runner
-                    .run_turn_with_io(prompt, token, sink, handler)
-                    .await;
+                let effective_prompt = prompt;
+                let outcome = if effective_prompt.trim_start().starts_with('/') {
+                    match attached
+                        .runner
+                        .execute_slash_command(&effective_prompt)
+                        .await
+                    {
+                        crate::acp_slash::AcpSlashAction::Executed { output, .. } => {
+                            let note =
+                                chunk_notification(&session_id, "agent_message_chunk", &output);
+                            let _ = outbound.send(note.to_string()).await;
+                            Ok(crate::agent::TurnOutcome {
+                                final_response: output,
+                                steps_taken: 0,
+                                tool_calls_executed: 0,
+                                total_usage: hyperinfer_core::Usage::default(),
+                                gate_results: Vec::new(),
+                            })
+                        }
+                        crate::acp_slash::AcpSlashAction::ExpandedPrompt(expanded) => {
+                            attached
+                                .runner
+                                .run_turn_with_io(expanded, token, sink, handler)
+                                .await
+                        }
+                        crate::acp_slash::AcpSlashAction::NotHandled => {
+                            attached
+                                .runner
+                                .run_turn_with_io(effective_prompt, token, sink, handler)
+                                .await
+                        }
+                    }
+                } else {
+                    attached
+                        .runner
+                        .run_turn_with_io(effective_prompt, token, sink, handler)
+                        .await
+                };
                 // (the guard above releases the turn even on panic)
                 if is_request {
                     let _ = outbound.send(turn_reply(id, outcome).to_string()).await;
@@ -2271,6 +2585,8 @@ impl AcpDispatcher {
             let outbound = outbound.clone();
             let session_id_for_task = session_id.clone();
             let connection_turns = connection_turns.clone();
+            let available_models = self.available_models.clone();
+            let store_for_task = self.store.clone();
             tokio::spawn(async move {
                 struct TurnGuard {
                     session: Arc<AcpSession>,
@@ -2303,9 +2619,100 @@ impl AcpDispatcher {
                 let mut accumulated_usage = hyperinfer_core::Usage::default();
                 loop {
                     let mut agent = session.agent.lock().await;
-                    let mut outcome = agent
-                        .run_turn_with_cancel(current_prompt, current_token.clone())
-                        .await;
+                    let mut outcome = if current_prompt.trim_start().starts_with('/') {
+                        match crate::acp_slash::handle_acp_slash_command(
+                            &mut agent,
+                            &session.cwd,
+                            &current_prompt,
+                        )
+                        .await
+                        {
+                            crate::acp_slash::AcpSlashAction::Executed {
+                                output,
+                                config_changed,
+                            } => {
+                                let note = chunk_notification(
+                                    &session_id_for_task,
+                                    "agent_message_chunk",
+                                    &output,
+                                );
+                                let _ = outbound.send(note.to_string()).await;
+                                if config_changed {
+                                    let updated_model = agent.model().to_string();
+                                    let updated_mode = agent.approval_mode();
+                                    let config_options = Self::build_config_options_from(
+                                        &available_models,
+                                        &updated_model,
+                                        updated_mode,
+                                    );
+                                    if let Some(store) = &store_for_task {
+                                        if let Ok(Some(mut record)) =
+                                            store.get_session(&session_id_for_task)
+                                        {
+                                            record.model = updated_model;
+                                            let mut ui_state = record
+                                                .ui_state_json
+                                                .as_deref()
+                                                .and_then(|s| {
+                                                    serde_json::from_str::<
+                                                        serde_json::Map<String, Value>,
+                                                    >(
+                                                        s
+                                                    )
+                                                    .ok()
+                                                })
+                                                .unwrap_or_default();
+                                            ui_state.insert(
+                                                "approval_mode".to_string(),
+                                                Value::String(
+                                                    crate::config::approval_mode_to_str(
+                                                        updated_mode,
+                                                    )
+                                                    .to_string(),
+                                                ),
+                                            );
+                                            record.ui_state_json =
+                                                Some(Value::Object(ui_state).to_string());
+                                            record.updated_at = chrono::Utc::now();
+                                            let _ = store.upsert_session(&record);
+                                        }
+                                    }
+                                    let cfg_note = notification(
+                                        "session/update",
+                                        json!({
+                                            "sessionId": session_id_for_task,
+                                            "update": {
+                                                "sessionUpdate": "config_option_update",
+                                                "configOptions": config_options
+                                            }
+                                        }),
+                                    );
+                                    let _ = outbound.send(cfg_note.to_string()).await;
+                                }
+                                Ok(crate::agent::TurnOutcome {
+                                    final_response: output,
+                                    steps_taken: 0,
+                                    tool_calls_executed: 0,
+                                    total_usage: hyperinfer_core::Usage::default(),
+                                    gate_results: Vec::new(),
+                                })
+                            }
+                            crate::acp_slash::AcpSlashAction::ExpandedPrompt(expanded) => {
+                                agent
+                                    .run_turn_with_cancel(expanded, current_token.clone())
+                                    .await
+                            }
+                            crate::acp_slash::AcpSlashAction::NotHandled => {
+                                agent
+                                    .run_turn_with_cancel(current_prompt, current_token.clone())
+                                    .await
+                            }
+                        }
+                    } else {
+                        agent
+                            .run_turn_with_cancel(current_prompt, current_token.clone())
+                            .await
+                    };
                     // Drain any steering that arrived as the turn ended.
                     while outcome.is_ok() && !current_token.is_cancelled() {
                         let queued: Vec<String> = session
@@ -2574,6 +2981,7 @@ impl AcpDispatcher {
         // Detached turn: the read loop stays live for cancel and (HYP-130)
         // permission replies. The response is written from the task.
         let outbound = outbound.clone();
+        let session_id_v1 = session_id.clone();
         tokio::spawn(async move {
             // The guard releases busy and clears the token even if the turn
             // panics: a session must never stay busy forever.
@@ -2585,7 +2993,32 @@ impl AcpDispatcher {
             }
             let _guard = TurnGuard(session.clone());
             let mut agent = session.agent.lock().await;
-            let outcome = agent.run_turn_with_cancel(prompt, token).await;
+            let outcome = if prompt.trim_start().starts_with('/') {
+                match crate::acp_slash::handle_acp_slash_command(&mut agent, &session.cwd, &prompt)
+                    .await
+                {
+                    crate::acp_slash::AcpSlashAction::Executed { output, .. } => {
+                        let note =
+                            chunk_notification(&session_id_v1, "agent_message_chunk", &output);
+                        let _ = outbound.send(note.to_string()).await;
+                        Ok(crate::agent::TurnOutcome {
+                            final_response: output,
+                            steps_taken: 0,
+                            tool_calls_executed: 0,
+                            total_usage: hyperinfer_core::Usage::default(),
+                            gate_results: Vec::new(),
+                        })
+                    }
+                    crate::acp_slash::AcpSlashAction::ExpandedPrompt(expanded) => {
+                        agent.run_turn_with_cancel(expanded, token).await
+                    }
+                    crate::acp_slash::AcpSlashAction::NotHandled => {
+                        agent.run_turn_with_cancel(prompt, token).await
+                    }
+                }
+            } else {
+                agent.run_turn_with_cancel(prompt, token).await
+            };
             drop(agent);
             let reply = turn_reply(id, outcome);
             if is_request {

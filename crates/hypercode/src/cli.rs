@@ -277,6 +277,7 @@ pub struct CliOptions {
     pub a2a_token: Option<String>,
     pub a2a_stdio: bool,
     pub acp: bool,
+    pub acp_allow_client_stdio: bool,
     pub web_port: Option<u16>,
     pub web_token: Option<String>,
     pub web_no_open: bool,
@@ -301,6 +302,9 @@ impl Default for CliOptions {
         let use_rtk = std::env::var("HYPERCODE_USE_RTK")
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"))
             .unwrap_or(false);
+        let acp_allow_client_stdio = std::env::var("HYPERCODE_ACP_ALLOW_CLIENT_STDIO")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"))
+            .unwrap_or(false);
         Self {
             model: None,
             editor_model: std::env::var("HYPERCODE_EDITOR_MODEL").ok(),
@@ -317,6 +321,7 @@ impl Default for CliOptions {
             a2a_token: std::env::var("HYPERCODE_A2A_TOKEN").ok(),
             a2a_stdio: false,
             acp: false,
+            acp_allow_client_stdio,
             web_port: None,
             web_token: std::env::var("HYPERCODE_WEB_TOKEN").ok(),
             web_no_open: false,
@@ -479,6 +484,9 @@ impl CliOptions {
                 }
                 "--acp" => {
                     opts.acp = true;
+                }
+                "--acp-allow-client-stdio" => {
+                    opts.acp_allow_client_stdio = true;
                 }
                 "run"
                     if opts.prompt.is_none()
@@ -920,6 +928,7 @@ OPTIONS:
         --a2a-token <TOKEN>    Bearer token for A2A auth (or set HYPERCODE_A2A_TOKEN)
         --a2a-stdio              Start an A2A JSON-RPC 2.0 server over stdin/stdout
         --acp                    Start an ACP JSON-RPC 2.0 server over stdin/stdout
+        --acp-allow-client-stdio Allow client-supplied stdio MCP servers in ACP mode (or set HYPERCODE_ACP_ALLOW_CLIENT_STDIO=1)
         --use-rtk                Wrap bash commands with rtk (requires rtk on PATH)
         --resume [id]            Resume a previous session (default: latest)
         --worktree [NAME]        Create isolated git worktree (default: auto-generated name)
@@ -2352,6 +2361,24 @@ pub async fn run_recipe_plan(agent: &mut Agent, plan: &RecipePlan) -> Result<Vec
     result.map(|_| responses)
 }
 
+/// Spawn non-blocking background connections for all enabled `auto_load` MCP servers.
+pub(crate) fn spawn_auto_load_mcp(mcp: Arc<crate::mcp::McpManager>) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let names = mcp.auto_load_server_names().await;
+            for name in names {
+                let mcp = mcp.clone();
+                tokio::spawn(async move {
+                    match mcp.connect_server(&name).await {
+                        Ok(_) => tracing::info!("MCP server '{}' connected", name),
+                        Err(e) => tracing::warn!("MCP server '{}' auto_load failed: {}", name, e),
+                    }
+                });
+            }
+        });
+    }
+}
+
 pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
     if opts.show_help {
         println!("{}", CliOptions::help_text());
@@ -2550,6 +2577,9 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         let acp_root = ws_context.workspace_root.clone();
         let factory_root = acp_root.clone();
         let factory_config = agent_config.clone();
+        let acp_memory = memory_runtime
+            .as_ref()
+            .map(|m| (m.store.clone(), m.write_approval));
         let factory = Arc::new(move |cwd: PathBuf| {
             // Keep the CLI's configured context (sandbox runner, LSP, output
             // filters) and only re-root it at the (confined) session cwd.
@@ -2563,13 +2593,18 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
                 child_ctx.lsp = None;
             }
             let ws = WorkspaceContext::discover(&cwd);
-            Agent::new(
+            let mut agent = Agent::new(
                 factory_config.clone(),
                 client.clone(),
                 ToolRegistry::with_default_agent_tools(),
                 child_ctx,
             )
-            .with_discovered_context(&ws)
+            .with_discovered_context(&ws);
+            if let Some((ref store, write_approval)) = acp_memory {
+                agent = agent.with_memory_store(store.clone(), write_approval);
+            }
+            spawn_auto_load_mcp(agent.mcp_manager().clone());
+            agent
         });
         let store = SessionStore::open_default().ok().map(Arc::new);
         let default_endpoint_name =
@@ -2649,7 +2684,8 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         }
         let dispatcher = AcpDispatcher::new(factory, store, ws_context.workspace_root.clone())
             .with_model_options(model_options)
-            .with_require_initialize(true);
+            .with_require_initialize(true)
+            .with_allow_client_mcp_stdio(opts.acp_allow_client_stdio);
         let mut inbound = StdioInbound::new();
         let (outbound, writer) = spawn_stdio_writer();
         dispatcher.serve(&mut inbound, outbound).await;

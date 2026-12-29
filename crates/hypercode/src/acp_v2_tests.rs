@@ -1015,3 +1015,542 @@ async fn test_session_close_detaches_attached_session() {
     );
     shared_turn.end();
 }
+
+#[tokio::test]
+async fn test_v2_slash_commands_execute_without_calling_llm() {
+    let mut h = start(0, false, vec!["mock".into(), "gpt-4o".into()]).await;
+    let init = h.initialize(json!(2)).await;
+    assert_eq!(init["result"]["protocolVersion"], 2);
+    assert_eq!(
+        init["result"]["agentCapabilities"]["mcpCapabilities"],
+        json!({"http": true, "sse": false})
+    );
+
+    h.send(request(
+        json!(2),
+        "session/new",
+        json!({"cwd": h.root().to_string_lossy()}),
+    ))
+    .await;
+    let (_notes, created) = h.collect().await;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+
+    let mut req_id = 10;
+    for (cmd, expected_substr, expect_cfg_update) in [
+        ("/help", "Available slash commands", false),
+        ("/status", "Model: mock", false),
+        ("/mcp", "MCP", false),
+        ("/skills", "", false),
+        ("/model gpt-4o", "gpt-4o", true),
+        ("/mode plan", "PLAN", true),
+        ("/clear", "cleared", false),
+    ] {
+        req_id += 1;
+        h.send(request(
+            json!(req_id),
+            "session/prompt",
+            json!({"sessionId": session_id, "prompt": [{"type": "text", "text": cmd}]}),
+        ))
+        .await;
+        let (_pre, resp) = h.collect().await;
+        assert!(resp["result"]["messageId"].is_string(), "{cmd}: {resp}");
+
+        let mut chunks = String::new();
+        let mut saw_cfg_update = false;
+        let mut saw_idle = false;
+        for _ in 0..30 {
+            let msg = h.reply().await;
+            let Some(update) = msg.get("params").and_then(|p| p.get("update")) else {
+                continue;
+            };
+            match update["sessionUpdate"].as_str() {
+                Some("agent_message_chunk") => {
+                    if let Some(t) = update["content"]["text"].as_str() {
+                        chunks.push_str(t);
+                    }
+                }
+                Some("config_option_update") => saw_cfg_update = true,
+                Some("state_update") if update["state"] == "idle" => {
+                    assert_eq!(update["stopReason"], "end_turn", "{cmd}: {msg}");
+                    assert!(
+                        update["usage"].get("totalTokens").is_some(),
+                        "{cmd} must include usage.totalTokens: {msg}"
+                    );
+                    saw_idle = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_idle, "{cmd} never emitted idle state_update");
+        assert!(!chunks.is_empty(), "{cmd} produced empty output");
+        if !expected_substr.is_empty() {
+            assert!(
+                chunks.contains(expected_substr),
+                "{cmd} output '{chunks}' did not contain '{expected_substr}'"
+            );
+        }
+        if expect_cfg_update {
+            assert!(saw_cfg_update, "{cmd} should emit config_option_update");
+        }
+    }
+
+    assert_eq!(
+        h.backend.calls.load(Ordering::SeqCst),
+        0,
+        "built-in slash commands must not call the LLM backend"
+    );
+}
+
+#[tokio::test]
+async fn test_v2_skill_slash_expansion_and_symlink_safety() {
+    let mut h = start(0, false, vec![]).await;
+    let skills_dir = h.root().join(".hypercode/skills");
+    std::fs::create_dir_all(&skills_dir).unwrap();
+    std::fs::write(
+        skills_dir.join("review-pr.md"),
+        "---\nname: review-pr\ndescription: Review a PR\n---\n\nCheck security and tests carefully.",
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            outside.path(),
+            "---\nname: secret-leak\n---\nTOP_SECRET_BODY",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), skills_dir.join("secret-leak.md")).unwrap();
+        assert!(
+            crate::conventions::load_skill(&h.root(), "secret-leak").is_none(),
+            "symlinked flat skill file must be rejected"
+        );
+    }
+
+    let init = h.initialize(json!(2)).await;
+    assert_eq!(init["result"]["protocolVersion"], 2);
+    h.send(request(
+        json!(2),
+        "session/new",
+        json!({"cwd": h.root().to_string_lossy()}),
+    ))
+    .await;
+    let (_notes, created) = h.collect().await;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+
+    h.send(request(
+        json!(3),
+        "session/prompt",
+        json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "/review-pr focus on auth"}]}),
+    ))
+    .await;
+    let (_pre, resp) = h.collect().await;
+    assert!(resp["result"]["messageId"].is_string());
+
+    for _ in 0..30 {
+        let msg = h.reply().await;
+        if msg["params"]["update"]["sessionUpdate"] == "state_update"
+            && msg["params"]["update"]["state"] == "idle"
+        {
+            break;
+        }
+    }
+
+    assert_eq!(h.backend.calls.load(Ordering::SeqCst), 1);
+    let reqs = h.backend.requests.lock().unwrap();
+    let user_text = reqs[0]
+        .iter()
+        .find(|m| m.role == hyperinfer_core::MessageRole::User)
+        .map(|m| m.content.as_str())
+        .unwrap_or("");
+    assert!(
+        user_text.contains("Check security and tests carefully."),
+        "expanded skill body missing: {user_text}"
+    );
+    assert!(
+        user_text.contains("focus on auth"),
+        "skill args missing: {user_text}"
+    );
+}
+
+#[tokio::test]
+async fn test_v2_session_new_mcp_servers_validation_and_registration() {
+    let mut h = start(0, false, vec![]).await;
+    let init = h.initialize(json!(2)).await;
+    assert_eq!(init["result"]["protocolVersion"], 2);
+
+    // Invalid/empty server names are rejected with INVALID_PARAMS (-32602).
+    for bad_name in ["", "   ", "bad__name", "bad name!"] {
+        h.send(request(
+            json!(10),
+            "session/new",
+            json!({
+                "cwd": h.root().to_string_lossy(),
+                "mcpServers": [{"name": bad_name, "command": "echo"}]
+            }),
+        ))
+        .await;
+        let err = h.next_response().await;
+        assert_eq!(
+            err["error"]["code"],
+            errors::INVALID_PARAMS,
+            "expected INVALID_PARAMS for name '{bad_name}': {err}"
+        );
+    }
+
+    // Client-supplied stdio MCP servers are rejected by default without explicit opt-in.
+    h.send(request(
+        json!(15),
+        "session/new",
+        json!({
+            "cwd": h.root().to_string_lossy(),
+            "mcpServers": [
+                {
+                    "name": "local-stdio",
+                    "command": "/nonexistent-acp-mcp-binary",
+                    "args": ["--flag"],
+                    "env": [{"name": "API_KEY", "value": "secret"}]
+                }
+            ]
+        }),
+    ))
+    .await;
+    let stdio_err = h.next_response().await;
+    assert_eq!(
+        stdio_err["error"]["code"],
+        errors::INVALID_PARAMS,
+        "stdio MCP server must be rejected without explicit opt-in: {stdio_err}"
+    );
+
+    // Client-supplied HTTP/SSE MCP servers targeting loopback/private/link-local
+    // addresses or localhost are rejected to prevent SSRF.
+    for blocked_url in [
+        "http://127.0.0.1:1/mcp",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://localhost:8080/mcp",
+        "http://[::1]:8080/mcp",
+    ] {
+        h.send(request(
+            json!(15),
+            "session/new",
+            json!({
+                "cwd": h.root().to_string_lossy(),
+                "mcpServers": [
+                    {
+                        "type": "http",
+                        "name": "blocked-http",
+                        "url": blocked_url
+                    }
+                ]
+            }),
+        ))
+        .await;
+        let blocked_err = h.next_response().await;
+        assert_eq!(
+            blocked_err["error"]["code"],
+            errors::INVALID_PARAMS,
+            "blocked URL '{blocked_url}' must be rejected: {blocked_err}"
+        );
+    }
+
+    // Public HTTP client-supplied MCP servers are still accepted by default without opt-in.
+    h.send(request(
+        json!(16),
+        "session/new",
+        json!({
+            "cwd": h.root().to_string_lossy(),
+            "mcpServers": [
+                {
+                    "type": "http",
+                    "name": "remote-http",
+                    "url": "https://mcp.invalid/mcp",
+                    "headers": {"Authorization": "Bearer tok"}
+                }
+            ]
+        }),
+    ))
+    .await;
+    let (_notes, http_created) = h.collect().await;
+    assert!(
+        http_created["result"]["sessionId"].is_string(),
+        "HTTP client MCP server should be accepted by default: {http_created}"
+    );
+    assert!(
+        !h.root().join(".hypercode/mcp.json").exists(),
+        "client-supplied mcpServers must not be persisted to disk"
+    );
+
+    // With explicit opt-in, valid stdio + http descriptors register in-memory without writing mcp.json.
+    let workspace_opt = tempfile::TempDir::new().unwrap();
+    let root_opt = workspace_opt.path().to_path_buf();
+    let backend_opt = Arc::new(MockBackend {
+        delay_ms: 0,
+        calls: AtomicUsize::new(0),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let store_opt = Arc::new(SessionStore::in_memory().unwrap());
+    let (fr, fb) = (root_opt.clone(), backend_opt.clone());
+    let factory_opt: AgentFactory = Arc::new(move |_cwd: PathBuf| {
+        Agent::new(
+            AgentConfig {
+                model: "mock".into(),
+                api_key_id: "k".into(),
+                max_steps: 5,
+                approval_mode: ApprovalMode::AutoApprove,
+                ..Default::default()
+            },
+            fb.clone(),
+            ToolRegistry::with_read_only_tools(),
+            ToolContext::new(fr.clone()),
+        )
+    });
+    let dispatcher_opt = Arc::new(
+        AcpDispatcher::new(factory_opt, Some(store_opt.clone()), root_opt.clone())
+            .with_allow_client_mcp_stdio(true),
+    );
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(32);
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel(32);
+    tokio::spawn(async move {
+        let mut inbound = ChannelInbound { rx: in_rx };
+        dispatcher_opt
+            .serve(&mut inbound, AcpOutbound::new(out_tx))
+            .await;
+    });
+    let mut h_opt = Harness {
+        in_tx,
+        out_rx,
+        store: store_opt,
+        workspace: workspace_opt,
+        backend: backend_opt,
+    };
+    let _ = h_opt.initialize(json!(2)).await;
+
+    h_opt
+        .send(request(
+            json!(20),
+            "session/new",
+            json!({
+                "cwd": h_opt.root().to_string_lossy(),
+                "mcpServers": [
+                    {
+                        "name": "local-stdio",
+                        "command": "/nonexistent-acp-mcp-binary",
+                        "args": ["--flag"],
+                        "env": [{"name": "API_KEY", "value": "secret"}]
+                    },
+                    {
+                        "type": "http",
+                        "name": "remote-http",
+                        "url": "https://mcp.invalid/mcp",
+                        "headers": {"Authorization": "Bearer tok"}
+                    }
+                ]
+            }),
+        ))
+        .await;
+    let (_notes, created) = h_opt.collect().await;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+
+    // Ephemeral registration must NOT create `.hypercode/mcp.json` on disk.
+    assert!(
+        !h_opt.root().join(".hypercode/mcp.json").exists(),
+        "client-supplied mcpServers must not be persisted to disk"
+    );
+
+    // Verify both servers are registered on the session's McpManager via `/mcp list`.
+    h_opt
+        .send(request(
+            json!(21),
+            "session/prompt",
+            json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "/mcp list"}]}),
+        ))
+        .await;
+    let (_pre, resp) = h_opt.collect().await;
+    assert!(resp["result"]["messageId"].is_string());
+
+    let mut chunks = String::new();
+    for _ in 0..30 {
+        let msg = h_opt.reply().await;
+        let Some(update) = msg.get("params").and_then(|p| p.get("update")) else {
+            continue;
+        };
+        if update["sessionUpdate"] == "agent_message_chunk" {
+            if let Some(t) = update["content"]["text"].as_str() {
+                chunks.push_str(t);
+            }
+        }
+        if update["sessionUpdate"] == "state_update" && update["state"] == "idle" {
+            break;
+        }
+    }
+    assert!(
+        chunks.contains("local-stdio"),
+        "expected local-stdio in /mcp list: {chunks}"
+    );
+    assert!(
+        chunks.contains("remote-http"),
+        "expected remote-http in /mcp list: {chunks}"
+    );
+}
+
+#[tokio::test]
+async fn test_shared_source_rejects_client_mcp_servers() {
+    struct DummyRunner;
+    #[async_trait]
+    impl AttachedTurn for DummyRunner {
+        async fn run_turn_with_io(
+            &self,
+            _prompt: String,
+            _token: tokio_util::sync::CancellationToken,
+            _sink: Arc<dyn crate::agent::EventSink>,
+            _handler: Arc<dyn crate::agent::ApprovalHandler>,
+        ) -> Result<crate::agent::TurnOutcome, crate::agent::AgentError> {
+            unreachable!()
+        }
+    }
+
+    struct DummySource {
+        session: AttachedSession,
+    }
+    #[async_trait]
+    impl SessionSource for DummySource {
+        async fn resolve(&self, id: &str) -> Option<AttachedSession> {
+            (id == "shared-1").then(|| self.session.clone())
+        }
+        async fn create(
+            &self,
+            _cwd: &std::path::Path,
+        ) -> Result<(String, AttachedSession), String> {
+            Ok(("shared-1".into(), self.session.clone()))
+        }
+        async fn load(&self, id: &str, _cwd: &std::path::Path) -> Result<AttachedSession, String> {
+            self.resolve(id).await.ok_or_else(|| "not found".into())
+        }
+    }
+
+    let workspace = tempfile::TempDir::new().unwrap();
+    let root = workspace.path().to_path_buf();
+    let source = Arc::new(DummySource {
+        session: AttachedSession {
+            turn: Arc::new(TurnHandle::new()),
+            runner: Arc::new(DummyRunner),
+        },
+    });
+    let dispatcher = Arc::new(AcpDispatcher::from_source(source, root.clone()));
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut inbound = ChannelInbound { rx: in_rx };
+        dispatcher
+            .serve(&mut inbound, AcpOutbound::new(out_tx))
+            .await;
+    });
+
+    // session/new with non-empty mcpServers must be rejected on shared-source sessions.
+    in_tx
+        .send(
+            request(
+                json!(1),
+                "session/new",
+                json!({
+                    "cwd": root.to_string_lossy(),
+                    "mcpServers": [{
+                        "type": "http",
+                        "name": "remote-http",
+                        "url": "http://127.0.0.1:1/mcp"
+                    }]
+                }),
+            )
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let new_reply: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+    assert_eq!(new_reply["error"]["code"], errors::INVALID_PARAMS);
+
+    // session/load with non-empty mcpServers must also be rejected on shared-source sessions.
+    in_tx
+        .send(
+            request(
+                json!(2),
+                "session/load",
+                json!({
+                    "sessionId": "shared-1",
+                    "cwd": root.to_string_lossy(),
+                    "mcpServers": [{
+                        "type": "http",
+                        "name": "remote-http",
+                        "url": "http://127.0.0.1:1/mcp"
+                    }]
+                }),
+            )
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let load_reply: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+    assert_eq!(load_reply["error"]["code"], errors::INVALID_PARAMS);
+}
+
+#[tokio::test]
+async fn test_auto_load_mcp_wiring() {
+    let ws = tempfile::TempDir::new().unwrap();
+    let cfg = crate::mcp::McpFileConfig {
+        catalog_mode: true,
+        servers: vec![
+            crate::mcp::McpServerConfig {
+                name: "auto-srv".to_string(),
+                transport: crate::mcp::McpTransport::Stdio {
+                    command: "/nonexistent-auto-load-mcp-bin".to_string(),
+                    args: Vec::new(),
+                    env: std::collections::HashMap::new(),
+                },
+                enabled: true,
+                auto_load: true,
+            },
+            crate::mcp::McpServerConfig {
+                name: "manual-srv".to_string(),
+                transport: crate::mcp::McpTransport::Stdio {
+                    command: "/nonexistent-manual-mcp-bin".to_string(),
+                    args: Vec::new(),
+                    env: std::collections::HashMap::new(),
+                },
+                enabled: true,
+                auto_load: false,
+            },
+        ],
+    };
+    let mcp = Arc::new(crate::mcp::McpManager::with_config(ws.path(), cfg));
+    crate::cli::spawn_auto_load_mcp(mcp.clone());
+
+    let mut auto_attempted = false;
+    for _ in 0..40 {
+        let views = mcp.list_servers().await;
+        let auto_v = views.iter().find(|v| v.name == "auto-srv").unwrap();
+        let manual_v = views.iter().find(|v| v.name == "manual-srv").unwrap();
+        assert_eq!(
+            manual_v.status,
+            crate::mcp::McpConnectionStatus::Disconnected,
+            "auto_load=false server must not be connected automatically"
+        );
+        if matches!(auto_v.status, crate::mcp::McpConnectionStatus::Error { .. }) {
+            auto_attempted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        auto_attempted,
+        "spawn_auto_load_mcp should attempt connection for enabled auto_load servers"
+    );
+}

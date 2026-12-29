@@ -216,31 +216,74 @@ pub fn user_skills_dir() -> Option<PathBuf> {
 ///
 /// Supports both flat `<name>.md` files and Agent Skills / Antigravity / Claude
 /// Code directory layouts (`<name>/SKILL.md`).
-fn read_skill_dir(dir: &Path) -> Vec<SkillDescriptor> {
+///
+/// When `confined_root` is `Some(root)`, both `dir` and every discovered skill
+/// file must be non-symlinks whose canonical paths resolve beneath canonical
+/// `root` (preventing symlinked `.hypercode` parents or skill entries from
+/// escaping the workspace). When `confined_root` is `None` (user `~/.hypercode/skills`),
+/// dotfile symlinks are preserved.
+fn read_skill_dir(dir: &Path, confined_root: Option<&Path>) -> Vec<SkillDescriptor> {
     let mut skills = Vec::new();
-    if !dir.is_dir() {
-        return skills;
-    }
+    let canon_root = match confined_root {
+        Some(root) => {
+            let Ok(canon) = std::fs::canonicalize(root) else {
+                return skills;
+            };
+            // Reject symlinked skill root directories or symlinked parent
+            // directories (e.g. `.hypercode -> /etc`) that escape the workspace.
+            if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+                return skills;
+            }
+            if !std::fs::canonicalize(dir).is_ok_and(|p| p.starts_with(&canon)) {
+                return skills;
+            }
+            Some(canon)
+        }
+        None => {
+            if !dir.is_dir() {
+                return skills;
+            }
+            None
+        }
+    };
 
     // Collect candidate (skill_file_path, fallback_name) pairs from flat files
     // and `<subdir>/SKILL.md` directories, sorted deterministically.
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
-    for path in list_dir_files(dir) {
-        let fallback = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        candidates.push((path, fallback));
-    }
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
-            // Reject symlinked skill subdirectories and symlinked `SKILL.md`
-            // files so a checked-out repo cannot read arbitrary host files.
-            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                let sub = entry.path();
-                let skill_md = sub.join("SKILL.md");
-                if std::fs::symlink_metadata(&skill_md).is_ok_and(|m| m.is_file()) {
-                    let fallback = sub
+            let path = entry.path();
+            let is_flat_file = if let Some(ref root) = canon_root {
+                std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+                    && std::fs::canonicalize(&path).is_ok_and(|p| p.starts_with(root))
+            } else {
+                path.is_file()
+            };
+            if is_flat_file && !path.to_string_lossy().ends_with(".bak") {
+                let fallback = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                candidates.push((path, fallback));
+                continue;
+            }
+
+            let is_subdir = if let Some(ref root) = canon_root {
+                entry.file_type().is_ok_and(|ft| ft.is_dir())
+                    && std::fs::canonicalize(&path).is_ok_and(|p| p.starts_with(root))
+            } else {
+                path.is_dir()
+            };
+            if is_subdir {
+                let skill_md = path.join("SKILL.md");
+                let is_skill_file = if let Some(ref root) = canon_root {
+                    std::fs::symlink_metadata(&skill_md).is_ok_and(|m| m.is_file())
+                        && std::fs::canonicalize(&skill_md).is_ok_and(|p| p.starts_with(root))
+                } else {
+                    skill_md.is_file()
+                };
+                if is_skill_file {
+                    let fallback = path
                         .file_name()
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_default();
@@ -270,7 +313,7 @@ fn read_skill_dir(dir: &Path) -> Vec<SkillDescriptor> {
 /// Discover user-level skills from `~/.hypercode/skills/`.
 pub fn discover_user_skills() -> Vec<SkillDescriptor> {
     user_skills_dir()
-        .map(|dir| read_skill_dir(&dir))
+        .map(|dir| read_skill_dir(&dir, None))
         .unwrap_or_default()
 }
 
@@ -422,7 +465,10 @@ fn list_dir_files(dir: &Path) -> Vec<PathBuf> {
         Ok(entries) => entries
             .filter_map(|e| e.ok())
             .map(|e| e.path())
-            .filter(|p| p.is_file() && !p.to_string_lossy().ends_with(".bak"))
+            .filter(|p| {
+                std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+                    && !p.to_string_lossy().ends_with(".bak")
+            })
             .collect(),
         Err(_) => Vec::new(),
     }
@@ -435,7 +481,7 @@ impl HypercodeConventions {
         let instructions_path = hypercode_dir.join("instructions.md");
         let instructions = read_file_if_exists(&instructions_path);
 
-        let skills = read_skill_dir(&hypercode_dir.join("skills"));
+        let skills = read_skill_dir(&hypercode_dir.join("skills"), Some(workspace_root));
 
         let mut agents = Vec::new();
         let agents_dir = hypercode_dir.join("agents");
@@ -894,7 +940,7 @@ mod tests {
         )
         .unwrap();
 
-        let discovered = read_skill_dir(&skills_dir);
+        let discovered = read_skill_dir(&skills_dir, Some(tmp.path()));
         let names: Vec<&str> = discovered.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"code-review"), "names: {names:?}");
         assert!(names.contains(&"dir-fallback"), "names: {names:?}");
@@ -902,5 +948,61 @@ mod tests {
         let cr = discovered.iter().find(|s| s.name == "code-review").unwrap();
         assert_eq!(cr.description, "Thorough code review checklist");
         assert!(cr.body.contains("Review body."));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_project_skills_reject_symlinked_hypercode_parent() {
+        let workspace = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let outside_skills = outside.path().join("skills");
+        fs::create_dir_all(&outside_skills).unwrap();
+        fs::write(
+            outside_skills.join("escaped.md"),
+            "---\nname: escaped\ndescription: Outside\n---\n\nLeaked body.",
+        )
+        .unwrap();
+
+        // Symlink `<workspace>/.hypercode` -> `<outside>` so `.hypercode/skills`
+        // itself is a real directory, but its parent escapes the workspace.
+        std::os::unix::fs::symlink(outside.path(), workspace.path().join(".hypercode")).unwrap();
+
+        let conventions = HypercodeConventions::discover(workspace.path());
+        assert!(
+            conventions.skills.is_empty(),
+            "skills under symlinked .hypercode parent escaping workspace must be rejected: {:?}",
+            conventions.skills
+        );
+        assert!(
+            load_skill(workspace.path(), "escaped").is_none(),
+            "load_skill must reject skill under symlinked .hypercode parent"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_user_skills_preserve_dotfile_symlinks() {
+        let home = TempDir::new().unwrap();
+        let dotfiles = TempDir::new().unwrap();
+        let dotfiles_skills = dotfiles.path().join("skills");
+        fs::create_dir_all(&dotfiles_skills).unwrap();
+        fs::write(
+            dotfiles_skills.join("dotfile-skill.md"),
+            "---\nname: dotfile-skill\ndescription: From dotfiles\n---\n\nDotfile body.",
+        )
+        .unwrap();
+
+        fs::create_dir_all(home.path().join(".hypercode")).unwrap();
+        std::os::unix::fs::symlink(&dotfiles_skills, home.path().join(".hypercode/skills"))
+            .unwrap();
+
+        let _home_lock = HOME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = HomeGuard::set(home.path());
+
+        let skills = discover_user_skills();
+        assert!(
+            skills.iter().any(|s| s.name == "dotfile-skill"),
+            "user dotfile symlinked skills dir must still work: {skills:?}"
+        );
     }
 }
