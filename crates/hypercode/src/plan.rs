@@ -94,6 +94,8 @@ pub struct PlanState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explanation: Option<String>,
     pub steps: Vec<PlanStep>,
+    #[serde(default)]
+    pub plan_revision: u64,
 }
 
 impl PlanState {

@@ -1047,6 +1047,7 @@ async fn test_v2_plan_updated_emits_session_update_plan() {
                 priority: PlanPriority::High,
             },
         ],
+        plan_revision: 1,
     });
 
     let raw = rx.recv().await.expect("plan notification");
@@ -1140,6 +1141,7 @@ async fn test_v2_plan_updated_not_dropped_under_backpressure() {
             status: PlanStepStatus::Pending,
             priority: PlanPriority::Low,
         }],
+        plan_revision: 1,
     });
     sink.on_event(&AgentEvent::PlanUpdated {
         explanation: None,
@@ -1148,6 +1150,7 @@ async fn test_v2_plan_updated_not_dropped_under_backpressure() {
             status: PlanStepStatus::Completed,
             priority: PlanPriority::High,
         }],
+        plan_revision: 2,
     });
 
     assert_eq!(rx.recv().await.as_deref(), Some("filler"));

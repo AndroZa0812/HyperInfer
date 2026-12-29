@@ -48,7 +48,7 @@
         <span class="chevron">{expanded ? '▾' : '▸'}</span>
       </button>
       {#if showExecute && onExecute}
-        <button type="button" class="execute-btn" onclick={() => onExecute()}>Execute Plan</button>
+        <button type="button" class="execute-btn" onclick={() => onExecute(plan?.plan_revision)}>Execute Plan</button>
       {/if}
     </div>
 

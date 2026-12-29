@@ -741,6 +741,13 @@ pub async fn execute_repl_command(
             (msg, false)
         }
         ReplCommand::Execute => {
+            if agent.approval_mode() == ApprovalMode::ChatOnly {
+                return (
+                    "Cannot run /execute from Chat mode; switch to Plan or Build mode first."
+                        .to_string(),
+                    false,
+                );
+            }
             let Some(plan) = agent.plan_state().filter(|p| !p.is_empty()) else {
                 return (
                     "No active plan to execute. Create a plan first (e.g. in Plan mode)."
@@ -748,10 +755,7 @@ pub async fn execute_repl_command(
                     false,
                 );
             };
-            if matches!(
-                agent.approval_mode(),
-                ApprovalMode::Plan | ApprovalMode::ChatOnly
-            ) {
+            if agent.approval_mode() == ApprovalMode::Plan {
                 let target = agent.previous_build_mode();
                 agent.set_approval_mode(target);
                 agent.persist_ui_state();
@@ -2467,11 +2471,20 @@ mod tests {
                 status: crate::plan::PlanStepStatus::Pending,
                 priority: crate::plan::PlanPriority::High,
             }],
+            plan_revision: 1,
         }));
         let (msg, should_exit) =
             execute_repl_command(&mut agent, ReplCommand::Execute, "host").await;
         assert!(!should_exit);
         assert!(msg.contains("BUILD"));
         assert_eq!(agent.approval_mode(), ApprovalMode::ApproveMutations);
+
+        // In ChatOnly mode, /execute must be rejected without changing mode.
+        agent.set_approval_mode(ApprovalMode::ChatOnly);
+        let (msg, should_exit) =
+            execute_repl_command(&mut agent, ReplCommand::Execute, "host").await;
+        assert!(!should_exit);
+        assert!(msg.contains("Cannot run /execute from Chat mode"));
+        assert_eq!(agent.approval_mode(), ApprovalMode::ChatOnly);
     }
 }

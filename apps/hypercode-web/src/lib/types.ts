@@ -52,6 +52,7 @@ export interface PlanStep {
 export interface PlanState {
 	explanation?: string | null;
 	steps: PlanStep[];
+	plan_revision?: number;
 }
 
 // HYP-151 Part 3: Subagent visibility types (match crates/hypercode/src/subagent_registry.rs)
@@ -352,6 +353,7 @@ export type WebStreamEvent =
 			type: 'plan_updated';
 			explanation?: string | null;
 			steps: PlanStep[];
+			plan_revision?: number;
 	  }
 	| { type: 'context_compacted'; tokens_before: number; tokens_after: number }
 	| {

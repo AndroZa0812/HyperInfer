@@ -236,6 +236,7 @@ export const webApi = {
 			images?: ImageAttachmentInput[];
 			edit_message_index?: number;
 			regenerate_message_index?: number;
+			expected_plan_revision?: number;
 		}
 	): Promise<void> {
 		const body: Record<string, unknown> = {
@@ -252,6 +253,9 @@ export const webApi = {
 		}
 		if (options?.regenerate_message_index !== undefined) {
 			body.regenerate_message_index = options.regenerate_message_index;
+		}
+		if (options?.expected_plan_revision !== undefined) {
+			body.expected_plan_revision = options.expected_plan_revision;
 		}
 		const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
 			method: 'POST',

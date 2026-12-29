@@ -125,8 +125,21 @@ impl Tool for UpdatePlanTool {
             });
         }
 
-        let state = PlanState { explanation, steps };
-        *ctx.plan_state.lock().unwrap_or_else(|p| p.into_inner()) = Some(state.clone());
+        let state = {
+            let mut guard = ctx.plan_state.lock().unwrap_or_else(|p| p.into_inner());
+            let next_revision = guard
+                .as_ref()
+                .map(|p| p.plan_revision)
+                .unwrap_or(0)
+                .saturating_add(1);
+            let next_state = PlanState {
+                explanation,
+                steps,
+                plan_revision: next_revision,
+            };
+            *guard = Some(next_state.clone());
+            next_state
+        };
         if let Some(cb) = &ctx.on_plan_updated {
             cb(&state);
         }

@@ -375,10 +375,15 @@ impl crate::agent::EventSink for AcpEventSink {
                 let msg = chunk_notification(&self.session_id, "agent_message_chunk", text);
                 let _ = self.outbound.try_send(msg.to_string());
             }
-            crate::agent::AgentEvent::PlanUpdated { explanation, steps } => {
+            crate::agent::AgentEvent::PlanUpdated {
+                explanation,
+                steps,
+                plan_revision,
+            } => {
                 let plan = crate::plan::PlanState {
                     explanation: explanation.clone(),
                     steps: steps.clone(),
+                    plan_revision: *plan_revision,
                 };
                 let msg = notification(
                     "session/update",

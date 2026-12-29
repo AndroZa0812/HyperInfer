@@ -159,6 +159,7 @@ fn test_plan_state_acp_entries_mapping() {
                 priority: PlanPriority::Medium,
             },
         ],
+        plan_revision: 1,
     };
     assert_eq!(
         plan.to_acp_entries(),
@@ -168,4 +169,47 @@ fn test_plan_state_acp_entries_mapping() {
             json!({ "content": "C", "priority": "medium", "status": "in_progress" }),
         ]
     );
+}
+
+#[tokio::test]
+async fn test_update_plan_increments_plan_revision_monotonically() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = ToolContext::new(tmp.path());
+    let tool = UpdatePlanTool;
+
+    let out1 = tool
+        .execute(
+            json!({
+                "steps": [{ "content": "First", "status": "pending" }]
+            }),
+            &ctx,
+        )
+        .await;
+    assert!(!out1.is_error);
+    let rev1 = ctx
+        .plan_state
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .plan_revision;
+    assert_eq!(rev1, 1);
+
+    let out2 = tool
+        .execute(
+            json!({
+                "steps": [{ "content": "First", "status": "completed" }]
+            }),
+            &ctx,
+        )
+        .await;
+    assert!(!out2.is_error);
+    let rev2 = ctx
+        .plan_state
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .plan_revision;
+    assert_eq!(rev2, 2);
 }

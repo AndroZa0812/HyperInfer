@@ -304,6 +304,7 @@ pub enum AgentEvent {
     PlanUpdated {
         explanation: Option<String>,
         steps: Vec<crate::plan::PlanStep>,
+        plan_revision: u64,
     },
 }
 
@@ -759,6 +760,7 @@ impl Agent {
             sink.on_event(&AgentEvent::PlanUpdated {
                 explanation: plan.explanation.clone(),
                 steps: plan.steps.clone(),
+                plan_revision: plan.plan_revision,
             });
         }));
     }
@@ -1075,14 +1077,15 @@ impl Agent {
         self.session_store.as_ref()
     }
 
-    /// Persist the current approval mode and live plan to the session store's ui_state_json.
-    /// Best-effort: ignores errors if the store is unavailable or the write fails.
+    /// Persist the current approval mode, previous build mode, and live plan to
+    /// the session store's ui_state_json. Best-effort: ignores errors if the
+    /// store is unavailable or the write fails.
     pub fn persist_ui_state(&self) {
         let (store, sid) = match (&self.session_store, &self.session_id) {
             (Some(s), Some(id)) => (s, id),
             _ => return,
         };
-        let mode_str = match self.approval_mode() {
+        let mode_to_key = |mode: ApprovalMode| match mode {
             ApprovalMode::AutoApprove => "auto",
             ApprovalMode::SmartSandbox => "smart",
             ApprovalMode::ApproveMutations => "mutations",
@@ -1090,6 +1093,8 @@ impl Agent {
             ApprovalMode::ChatOnly => "chat",
             ApprovalMode::Plan => "plan",
         };
+        let mode_str = mode_to_key(self.approval_mode());
+        let prev_build_str = mode_to_key(self.previous_build_mode);
         let mut obj = store
             .get_session(sid)
             .ok()
@@ -1102,6 +1107,10 @@ impl Agent {
         obj.insert(
             "approval_mode".to_string(),
             serde_json::Value::String(mode_str.to_string()),
+        );
+        obj.insert(
+            "previous_build_mode".to_string(),
+            serde_json::Value::String(prev_build_str.to_string()),
         );
         if let Some(plan) = self.plan_state() {
             if let Ok(val) = serde_json::to_value(&plan) {
@@ -1133,15 +1142,31 @@ impl Agent {
         store: &SessionStore,
         session_id: &str,
     ) -> Result<usize, SessionError> {
-        // Verify session exists and restore persisted plan if present
+        // Verify session exists and restore persisted plan and previous_build_mode if present
         let persisted = store.get_session(session_id)?;
-        let restored_plan = persisted
+        let ui_state = persisted
             .as_ref()
             .and_then(|rec| rec.ui_state_json.as_deref())
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        let restored_plan = ui_state
+            .as_ref()
             .and_then(|v| v.get("plan").cloned())
             .and_then(|p| serde_json::from_value::<crate::plan::PlanState>(p).ok());
         self.set_plan_state(restored_plan);
+        if let Some(prev_mode) = ui_state
+            .as_ref()
+            .and_then(|v| v.get("previous_build_mode"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| match s {
+                "auto" => Some(ApprovalMode::AutoApprove),
+                "smart" => Some(ApprovalMode::SmartSandbox),
+                "mutations" => Some(ApprovalMode::ApproveMutations),
+                "all" => Some(ApprovalMode::ApproveAll),
+                _ => None,
+            })
+        {
+            self.previous_build_mode = prev_mode;
+        }
 
         // If there's a latest step, restore its history
         if let Some(step) = store.latest_step(session_id)? {
@@ -3227,4 +3252,67 @@ impl ChatBackend for MockCostBackend {
             })
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn test_persist_and_resume_restores_previous_build_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(SessionStore::open(tmp.path().join("sessions.db")).unwrap());
+    let now = chrono::Utc::now();
+    store
+        .upsert_session(&crate::session::PersistedSession {
+            id: "sess-prev-mode".to_string(),
+            title: "Prev mode test".to_string(),
+            model: "mock".to_string(),
+            workspace: tmp.path().to_string_lossy().to_string(),
+            status: crate::session::SessionStatus::Active,
+            pending_approval: None,
+            ui_state_json: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+    let backend = Arc::new(MockCostBackend {
+        call_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let mut agent = Agent::new(
+        AgentConfig {
+            approval_mode: ApprovalMode::ApproveAll,
+            ..AgentConfig::default()
+        },
+        backend.clone(),
+        ToolRegistry::new(),
+        ToolContext::new(tmp.path()),
+    )
+    .with_session_store(store.clone(), "sess-prev-mode");
+
+    // Switch ApproveAll -> Plan and persist UI state
+    agent.set_approval_mode(ApprovalMode::Plan);
+    agent.persist_ui_state();
+    assert_eq!(agent.previous_build_mode(), ApprovalMode::ApproveAll);
+
+    // Reopen in a fresh Agent initialized with Plan mode (default fallback would be ApproveMutations)
+    let mut resumed = Agent::new(
+        AgentConfig {
+            approval_mode: ApprovalMode::Plan,
+            ..AgentConfig::default()
+        },
+        backend,
+        ToolRegistry::new(),
+        ToolContext::new(tmp.path()),
+    );
+    assert_eq!(
+        resumed.previous_build_mode(),
+        ApprovalMode::ApproveMutations
+    );
+    resumed
+        .resume_from_store(&store, "sess-prev-mode")
+        .expect("resume_from_store");
+    assert_eq!(
+        resumed.previous_build_mode(),
+        ApprovalMode::ApproveAll,
+        "resuming a session in Plan mode must restore previous_build_mode"
+    );
 }

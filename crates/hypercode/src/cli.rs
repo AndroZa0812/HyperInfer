@@ -1272,10 +1272,15 @@ impl EventSink for TerminalEventSink {
                     role, status, steps_taken
                 );
             }
-            AgentEvent::PlanUpdated { explanation, steps } => {
+            AgentEvent::PlanUpdated {
+                explanation,
+                steps,
+                plan_revision,
+            } => {
                 let plan = crate::plan::PlanState {
                     explanation: explanation.clone(),
                     steps: steps.clone(),
+                    plan_revision: *plan_revision,
                 };
                 for line in format_cli_plan_lines(&plan) {
                     println!("{}", line);
@@ -2268,16 +2273,19 @@ async fn process_repl_input(
                 }
             }
             Ok(ReplCommand::Execute) => {
+                if agent.approval_mode() == ApprovalMode::ChatOnly {
+                    output.error(
+                        "Cannot run /execute from Chat mode; switch to Plan or Build mode first.",
+                    );
+                    return true;
+                }
                 let Some(plan) = agent.plan_state().filter(|p| !p.is_empty()) else {
                     output.error(
                         "No active plan to execute. Create a plan first (e.g. in Plan mode).",
                     );
                     return true;
                 };
-                if matches!(
-                    agent.approval_mode(),
-                    ApprovalMode::Plan | ApprovalMode::ChatOnly
-                ) {
+                if agent.approval_mode() == ApprovalMode::Plan {
                     let target = agent.previous_build_mode();
                     agent.set_approval_mode(target);
                     agent.persist_ui_state();
@@ -4597,6 +4605,7 @@ mod tests {
                 status: PlanStepStatus::Pending,
                 priority: PlanPriority::Medium,
             }],
+            plan_revision: 1,
         };
         let lines = format_cli_plan_lines(&plan);
         assert_eq!(lines.len(), 3);

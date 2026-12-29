@@ -655,6 +655,15 @@
 		await handleComposerSend({ prompt: '/' + cmd.name, files: [], images: [] });
 	}
 
+	async function handleExecutePlan(expectedPlanRevision?: number) {
+		await handleComposerSend({
+			prompt: '/execute',
+			files: [],
+			images: [],
+			expected_plan_revision: expectedPlanRevision
+		});
+	}
+
 	async function refreshGatewayStatus() {
 		try {
 			gatewayStatus = await webApi.getGatewayStatus();
@@ -750,7 +759,11 @@
 				break;
 			}
 			case 'plan_updated':
-				activePlan = { explanation: ev.explanation ?? null, steps: ev.steps };
+				activePlan = {
+					explanation: ev.explanation ?? null,
+					steps: ev.steps,
+					plan_revision: ev.plan_revision ?? 0
+				};
 				break;
 			case 'context_compacted':
 				lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
@@ -846,7 +859,12 @@
 		}
 }
 
-	async function handleComposerSend(payload: { prompt: string; files: string[]; images: ImageAttachmentInput[] }) {
+	async function handleComposerSend(payload: {
+		prompt: string;
+		files: string[];
+		images: ImageAttachmentInput[];
+		expected_plan_revision?: number;
+	}) {
 		const text = payload.prompt.trim();
 		if ((!text && payload.files.length === 0 && payload.images.length === 0) || streaming) return;
 
@@ -929,7 +947,11 @@
 				});
 			} else {
 				// Empty prompt (regenerate/branch) or no ACP: use REST
-				await webApi.streamMessage(sid, text, (ev) => applyStreamEvent(ev, sid), { attachments: payload.files.map((path) => ({ path })), images: payload.images });
+				await webApi.streamMessage(sid, text, (ev) => applyStreamEvent(ev, sid), {
+					attachments: payload.files.map((path) => ({ path })),
+					images: payload.images,
+					expected_plan_revision: payload.expected_plan_revision
+				});
 			}
 		} catch (err) {
 			streamError = err instanceof Error ? err.message : 'Streaming failed';
@@ -1044,7 +1066,11 @@
 						break;
 					}
 					case 'plan_updated':
-						activePlan = { explanation: ev.explanation ?? null, steps: ev.steps };
+						activePlan = {
+							explanation: ev.explanation ?? null,
+							steps: ev.steps,
+							plan_revision: ev.plan_revision ?? 0
+						};
 						break;
 					case 'context_compacted':
 						lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
@@ -1236,7 +1262,11 @@
 						break;
 					}
 					case 'plan_updated':
-						activePlan = { explanation: ev.explanation ?? null, steps: ev.steps };
+						activePlan = {
+							explanation: ev.explanation ?? null,
+							steps: ev.steps,
+							plan_revision: ev.plan_revision ?? 0
+						};
 						break;
 					case 'context_compacted':
 						lastCompacted = { before: ev.tokens_before, after: ev.tokens_after };
@@ -1912,7 +1942,7 @@
 			<PlanBar
 				plan={activePlan}
 				showExecute={activeUiMode === 'plan'}
-				onExecute={() => handleRunSlashCommand('/execute')}
+				onExecute={(rev?: number) => handleExecutePlan(rev)}
 			/>
 
 			<Composer

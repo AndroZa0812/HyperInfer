@@ -1244,7 +1244,8 @@ impl TuiViewport {
         self.plan_visible = !self.plan_visible;
     }
 
-    /// Render the pinned live execution plan panel (empty when hidden or no steps).
+    /// Render the pinned live execution plan panel (empty when hidden, no steps,
+    /// or terminal height is too small to preserve transcript rows).
     pub fn plan_lines(&self) -> Vec<String> {
         if !self.plan_visible {
             return Vec::new();
@@ -1252,6 +1253,20 @@ impl TuiViewport {
         let Some(plan) = self.plan_state.as_ref().filter(|p| !p.is_empty()) else {
             return Vec::new();
         };
+        // Reserve rows for separators (2), prompt, status bar, active picker
+        // panel, and at least 2 transcript rows so the plan panel never
+        // overflows short panes.
+        const MIN_TRANSCRIPT_ROWS: usize = 2;
+        let reserved = 2
+            + self.prompt_lines().len()
+            + self.status_lines().len()
+            + self.panel_height()
+            + MIN_TRANSCRIPT_ROWS;
+        let max_plan_rows = (self.size.rows as usize).saturating_sub(reserved);
+        if max_plan_rows == 0 {
+            return Vec::new();
+        }
+
         let cols = (self.size.cols as usize).max(1);
         let mut lines = Vec::new();
         let header_plain = format!("Plan ({}/{})", plan.completed_count(), plan.total_count());
@@ -1263,9 +1278,13 @@ impl TuiViewport {
         lines.push(format!("\x1b[1;36m{}\x1b[0m", header_fit));
 
         const MAX_VISIBLE_STEPS: usize = 6;
+        let max_step_rows = max_plan_rows.saturating_sub(1).min(MAX_VISIBLE_STEPS);
+        if max_step_rows == 0 {
+            return lines;
+        }
         let total = plan.steps.len();
-        let show_count = if total > MAX_VISIBLE_STEPS {
-            MAX_VISIBLE_STEPS - 1
+        let show_count = if total > max_step_rows {
+            max_step_rows.saturating_sub(1)
         } else {
             total
         };
@@ -1286,7 +1305,7 @@ impl TuiViewport {
             };
             lines.push(format!("{}{}\x1b[0m", color, fit));
         }
-        if total > MAX_VISIBLE_STEPS {
+        if total > max_step_rows {
             let more_plain = format!("  … (+{} more)", total - show_count);
             let fit = if str_display_width(&more_plain) > cols {
                 truncate_to_width(&more_plain, cols)
@@ -3252,8 +3271,16 @@ impl UiLoopState {
                     format!("🤖 Subagent {} {}: {} steps", role, status, steps_taken),
                 );
             }
-            AgentEvent::PlanUpdated { explanation, steps } => {
-                viewport.set_plan_state(Some(crate::plan::PlanState { explanation, steps }));
+            AgentEvent::PlanUpdated {
+                explanation,
+                steps,
+                plan_revision,
+            } => {
+                viewport.set_plan_state(Some(crate::plan::PlanState {
+                    explanation,
+                    steps,
+                    plan_revision,
+                }));
             }
         }
     }
@@ -6206,6 +6233,7 @@ mod tests {
                         priority: PlanPriority::High,
                     },
                 ],
+                plan_revision: 1,
             }),
         );
 
@@ -6239,6 +6267,7 @@ mod tests {
                 status: PlanStepStatus::InProgress,
                 priority: PlanPriority::High,
             }],
+            plan_revision: 1,
         }));
 
         let lines = vp.plan_lines();
@@ -6253,5 +6282,35 @@ mod tests {
             "injected escape sequences must be stripped: {step_line:?}"
         );
         assert_eq!(strip_ansi(step_line), "  [▶] Injected Line2 Tail");
+    }
+
+    #[test]
+    fn test_tui_plan_lines_capped_and_hidden_on_short_viewport() {
+        use crate::plan::{PlanPriority, PlanStep, PlanStepStatus};
+
+        let mut vp = TuiViewport::new("test", TerminalSize { cols: 80, rows: 24 });
+        let steps: Vec<PlanStep> = (1..=6)
+            .map(|i| PlanStep {
+                content: format!("Step {i}"),
+                status: PlanStepStatus::Pending,
+                priority: PlanPriority::Medium,
+            })
+            .collect();
+        vp.set_plan_state(Some(crate::plan::PlanState {
+            explanation: None,
+            steps,
+            plan_revision: 1,
+        }));
+
+        // Short terminal: 9 rows -> 2 separators + 1 prompt + 1 status + 2 min transcript = 6 reserved
+        // leaving at most 3 rows for the plan panel and >= 2 transcript rows.
+        vp.on_resize(80, 9);
+        assert!(vp.plan_lines().len() <= 3);
+        assert!(vp.available_transcript_rows() >= 2);
+
+        // Ultra-short terminal: 6 rows -> plan panel hides completely so transcript isn't starved.
+        vp.on_resize(80, 6);
+        assert!(vp.plan_lines().is_empty());
+        assert!(vp.available_transcript_rows() >= 2);
     }
 }
