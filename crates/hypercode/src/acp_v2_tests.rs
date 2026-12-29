@@ -1229,7 +1229,38 @@ async fn test_v2_session_new_mcp_servers_validation_and_registration() {
         "stdio MCP server must be rejected without explicit opt-in: {stdio_err}"
     );
 
-    // HTTP client-supplied MCP servers are still accepted by default without opt-in.
+    // Client-supplied HTTP/SSE MCP servers targeting loopback/private/link-local
+    // addresses or localhost are rejected to prevent SSRF.
+    for blocked_url in [
+        "http://127.0.0.1:1/mcp",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://localhost:8080/mcp",
+        "http://[::1]:8080/mcp",
+    ] {
+        h.send(request(
+            json!(15),
+            "session/new",
+            json!({
+                "cwd": h.root().to_string_lossy(),
+                "mcpServers": [
+                    {
+                        "type": "http",
+                        "name": "blocked-http",
+                        "url": blocked_url
+                    }
+                ]
+            }),
+        ))
+        .await;
+        let blocked_err = h.next_response().await;
+        assert_eq!(
+            blocked_err["error"]["code"],
+            errors::INVALID_PARAMS,
+            "blocked URL '{blocked_url}' must be rejected: {blocked_err}"
+        );
+    }
+
+    // Public HTTP client-supplied MCP servers are still accepted by default without opt-in.
     h.send(request(
         json!(16),
         "session/new",
@@ -1239,7 +1270,7 @@ async fn test_v2_session_new_mcp_servers_validation_and_registration() {
                 {
                     "type": "http",
                     "name": "remote-http",
-                    "url": "http://127.0.0.1:1/mcp",
+                    "url": "https://mcp.invalid/mcp",
                     "headers": {"Authorization": "Bearer tok"}
                 }
             ]
@@ -1317,7 +1348,7 @@ async fn test_v2_session_new_mcp_servers_validation_and_registration() {
                     {
                         "type": "http",
                         "name": "remote-http",
-                        "url": "http://127.0.0.1:1/mcp",
+                        "url": "https://mcp.invalid/mcp",
                         "headers": {"Authorization": "Bearer tok"}
                     }
                 ]

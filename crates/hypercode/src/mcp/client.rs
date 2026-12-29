@@ -1,6 +1,6 @@
 //! MCP client manager for loading, connecting, and calling tools.
 
-use crate::mcp::client_ops::{call_tool, connect_server, disconnect_server, ServerRuntime};
+use crate::mcp::client_ops::{call_tool, disconnect_server, fetch_server_tools, ServerRuntime};
 use crate::mcp::config::{McpConnectionStatus, McpFileConfig, McpServerConfig, McpServerView};
 use crate::mcp::config_ops::{add_server, remove_server, set_catalog_mode, set_enabled};
 use crate::mcp::tools::McpToolInfo;
@@ -22,6 +22,10 @@ pub struct McpManager {
     runtime: Arc<RwLock<HashMap<String, ServerRuntime>>>,
     loaded_skills: Arc<RwLock<HashSet<String>>>,
     http: reqwest::Client,
+    /// Restricted HTTP client for session-scoped ephemeral (client-supplied)
+    /// MCP servers: disables redirects and enforces `SafeResolver` to block
+    /// DNS rebinding / SSRF against loopback, private, and link-local IPs.
+    ephemeral_http: reqwest::Client,
     timeout: Duration,
     /// Set to true whenever a server connects, disconnects, or is reloaded.
     /// The agent checks this before each turn and syncs tools if dirty.
@@ -32,6 +36,14 @@ pub struct McpManager {
 }
 
 impl McpManager {
+    fn build_ephemeral_http_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(hyperinfer_client::safe_resolver::SafeResolver))
+            .build()
+            .expect("failed to build restricted HTTP client for ephemeral MCP servers")
+    }
+
     /// Create an empty MCP manager with no servers configured.
     /// Used for subagents that don't need MCP tools.
     pub fn empty() -> Self {
@@ -45,6 +57,7 @@ impl McpManager {
             runtime: Arc::new(RwLock::new(HashMap::new())),
             loaded_skills: Arc::new(RwLock::new(HashSet::new())),
             http: reqwest::Client::new(),
+            ephemeral_http: Self::build_ephemeral_http_client(),
             timeout: Duration::from_secs(30),
             mcp_tools_dirty: Arc::new(AtomicBool::new(false)),
             config_generation: Arc::new(AtomicU64::new(0)),
@@ -67,6 +80,7 @@ impl McpManager {
             runtime: Arc::new(RwLock::new(HashMap::new())),
             loaded_skills: Arc::new(RwLock::new(HashSet::new())),
             http: reqwest::Client::new(),
+            ephemeral_http: Self::build_ephemeral_http_client(),
             timeout: Duration::from_secs(30),
             mcp_tools_dirty: Arc::new(AtomicBool::new(false)),
             config_generation: Arc::new(AtomicU64::new(0)),
@@ -111,10 +125,10 @@ impl McpManager {
     }
 
     /// Resolve a server configuration by name, checking the ephemeral overlay
-    /// first and falling back to persistent config.
-    async fn resolve_server(&self, name: &str) -> Option<McpServerConfig> {
+    /// first and falling back to persistent config. Returns `(config, is_ephemeral)`.
+    async fn resolve_server_with_source(&self, name: &str) -> Option<(McpServerConfig, bool)> {
         if let Some(ephemeral) = self.ephemeral_servers.read().await.get(name) {
-            return Some(ephemeral.clone());
+            return Some((ephemeral.clone(), true));
         }
         self.config
             .read()
@@ -123,6 +137,7 @@ impl McpManager {
             .iter()
             .find(|s| s.name == name)
             .cloned()
+            .map(|cfg| (cfg, false))
     }
 
     /// List all configured MCP servers (persistent + ephemeral overlay).
@@ -189,20 +204,27 @@ impl McpManager {
     pub async fn register_ephemeral_server(&self, cfg: McpServerConfig) -> Result<(), String> {
         crate::mcp::config::validate_server_name(&cfg.name)?;
         crate::mcp::config::validate_transport(&cfg.transport)?;
+        let name = cfg.name.clone();
         self.ephemeral_servers
             .write()
             .await
-            .insert(cfg.name.clone(), cfg);
+            .insert(name.clone(), cfg);
         self.config_generation.fetch_add(1, Ordering::SeqCst);
+        self.runtime.write().await.remove(&name);
         self.mark_dirty();
         Ok(())
     }
 
     /// Remove an MCP server by name.
+    ///
+    /// If an ephemeral overlay entry exists for `name`, only that overlay is
+    /// removed so any shadowed persistent server on disk remains intact.
     pub async fn remove_server(&self, name: &str) -> Result<bool, String> {
-        let removed_ephemeral = self.ephemeral_servers.write().await.remove(name).is_some();
-        let removed_persistent = remove_server(&self.config, &self.workspace_root, name).await?;
-        let removed = removed_ephemeral || removed_persistent;
+        let removed = if self.ephemeral_servers.write().await.remove(name).is_some() {
+            true
+        } else {
+            remove_server(&self.config, &self.workspace_root, name).await?
+        };
         if removed {
             self.config_generation.fetch_add(1, Ordering::SeqCst);
             self.runtime.write().await.remove(name);
@@ -240,24 +262,72 @@ impl McpManager {
 
     /// Connect to an MCP server and load its tools.
     pub async fn connect_server(&self, name: &str) -> Result<Vec<McpToolInfo>, String> {
-        let (server, generation) = {
-            let server = self
-                .resolve_server(name)
+        let (server, is_ephemeral, generation) = {
+            let (server, is_ephemeral) = self
+                .resolve_server_with_source(name)
                 .await
                 .ok_or(format!("Server '{}' not found", name))?;
-            (server, self.config_generation.load(Ordering::SeqCst))
+            (
+                server,
+                is_ephemeral,
+                self.config_generation.load(Ordering::SeqCst),
+            )
         };
-        let result = connect_server(name, &server, &self.runtime, &self.http, self.timeout).await;
-        if self.config_generation.load(Ordering::SeqCst) != generation {
-            let still_enabled = self.resolve_server(name).await.is_some_and(|s| s.enabled);
-            if !still_enabled {
-                let _ = disconnect_server(name, &self.runtime).await;
-                self.runtime.write().await.remove(name);
-                self.mark_dirty();
-                return Err(format!(
-                    "Server '{}' was removed or disabled while connecting",
-                    name
-                ));
+        let http = if is_ephemeral {
+            &self.ephemeral_http
+        } else {
+            &self.http
+        };
+        let result = fetch_server_tools(name, &server, http, self.timeout).await;
+
+        // Atomically verify the effective server config has not been removed,
+        // disabled, or replaced before publishing connection state to `runtime`.
+        // Lock order matches `list_servers`: `config` -> `ephemeral_servers` -> `runtime`.
+        {
+            let config = self.config.read().await;
+            let ephemeral = self.ephemeral_servers.read().await;
+            let mut runtime = self.runtime.write().await;
+
+            if self.config_generation.load(Ordering::SeqCst) != generation {
+                let current = if let Some(ep) = ephemeral.get(name) {
+                    Some((ep, true))
+                } else {
+                    config
+                        .servers
+                        .iter()
+                        .find(|s| s.name == name)
+                        .map(|s| (s, false))
+                };
+                let matches = current.is_some_and(|(cur, cur_ep)| {
+                    cur.enabled && cur_ep == is_ephemeral && cur == &server
+                });
+                if !matches {
+                    return Err(format!(
+                        "Server '{}' configuration changed while connecting",
+                        name
+                    ));
+                }
+            }
+
+            match &result {
+                Ok(tools) => {
+                    runtime.insert(
+                        name.to_string(),
+                        ServerRuntime {
+                            status: McpConnectionStatus::Connected,
+                            tools: tools.clone(),
+                        },
+                    );
+                }
+                Err(e) => {
+                    runtime.insert(
+                        name.to_string(),
+                        ServerRuntime {
+                            status: McpConnectionStatus::Error { message: e.clone() },
+                            tools: Vec::new(),
+                        },
+                    );
+                }
             }
         }
         self.mark_dirty();
@@ -383,19 +453,17 @@ impl McpManager {
         }
         let server_name = parts[0];
 
-        let server = self
-            .resolve_server(server_name)
+        let (server, is_ephemeral) = self
+            .resolve_server_with_source(server_name)
             .await
             .ok_or(format!("Server '{}' not found", server_name))?;
+        let http = if is_ephemeral {
+            &self.ephemeral_http
+        } else {
+            &self.http
+        };
 
-        call_tool(
-            namespaced_name,
-            arguments,
-            &server,
-            &self.http,
-            self.timeout,
-        )
-        .await
+        call_tool(namespaced_name, arguments, &server, http, self.timeout).await
     }
 }
 
@@ -471,5 +539,157 @@ mod tests {
             .map(|v| v.name)
             .collect();
         assert_eq!(listed, vec!["ephemeral-http", "persistent-http"]);
+    }
+
+    #[tokio::test]
+    async fn test_remove_shadowed_ephemeral_server_preserves_persistent_on_disk() {
+        let ws = tempfile::TempDir::new().unwrap();
+        let manager = McpManager::with_config(
+            ws.path(),
+            McpFileConfig {
+                servers: Vec::new(),
+                catalog_mode: false,
+            },
+        );
+
+        manager
+            .add_server(McpServerConfig {
+                name: "shared".to_string(),
+                transport: McpTransport::StreamableHttp {
+                    url: "http://127.0.0.1:8888/persistent".to_string(),
+                    headers: HashMap::new(),
+                },
+                enabled: true,
+                auto_load: false,
+            })
+            .await
+            .unwrap();
+
+        manager
+            .register_ephemeral_server(McpServerConfig {
+                name: "shared".to_string(),
+                transport: McpTransport::StreamableHttp {
+                    url: "https://mcp.invalid/ephemeral".to_string(),
+                    headers: HashMap::new(),
+                },
+                enabled: true,
+                auto_load: false,
+            })
+            .await
+            .unwrap();
+
+        // Removing the shadowed server must only drop the ephemeral overlay.
+        assert!(manager.remove_server("shared").await.unwrap());
+
+        let disk_path = ws.path().join(".hypercode/mcp.json");
+        let raw = std::fs::read_to_string(&disk_path).expect("mcp.json exists");
+        assert!(
+            raw.contains("http://127.0.0.1:8888/persistent"),
+            "persistent server must remain intact on disk: {raw}"
+        );
+
+        let listed = manager.list_servers().await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "shared");
+        assert_eq!(
+            listed[0].url.as_deref(),
+            Some("http://127.0.0.1:8888/persistent")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stale_connect_does_not_overwrite_replaced_ephemeral_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let release_srv = release.clone();
+        let accepted_srv = accepted.clone();
+
+        // Mock HTTP server that pauses after accepting the first request
+        // (initialize) until the test replaces the server config, then answers
+        // initialize + tools/list so the in-flight connect_server would succeed
+        // if not guarded by the generation + config identity check.
+        tokio::spawn(async move {
+            for i in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                if i == 0 {
+                    accepted_srv.notify_one();
+                    release_srv.notified().await;
+                }
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = if i == 0 {
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}"#
+                } else {
+                    r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"stale_tool","description":"stale","inputSchema":{}}]}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let ws = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(McpManager::with_config(
+            ws.path(),
+            McpFileConfig {
+                servers: vec![McpServerConfig {
+                    name: "svc".to_string(),
+                    transport: McpTransport::StreamableHttp {
+                        url: format!("http://{}/mcp", addr),
+                        headers: HashMap::new(),
+                    },
+                    enabled: true,
+                    auto_load: false,
+                }],
+                catalog_mode: false,
+            },
+        ));
+
+        let mgr_connect = manager.clone();
+        let connect_task = tokio::spawn(async move { mgr_connect.connect_server("svc").await });
+
+        // Wait until the initial connect request is in-flight.
+        accepted.notified().await;
+
+        // Replace `svc` with a new ephemeral config while the old connect is in-flight.
+        manager
+            .register_ephemeral_server(McpServerConfig {
+                name: "svc".to_string(),
+                transport: McpTransport::StreamableHttp {
+                    url: "https://mcp.invalid/new".to_string(),
+                    headers: HashMap::new(),
+                },
+                enabled: true,
+                auto_load: false,
+            })
+            .await
+            .unwrap();
+
+        // Let the stale handshake finish.
+        release.notify_one();
+
+        let err = connect_task
+            .await
+            .unwrap()
+            .expect_err("stale connect must be rejected");
+        assert!(
+            err.contains("configuration changed"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            manager.list_tools(Some("svc")).await.is_empty(),
+            "stale tools must not be published after ephemeral replacement"
+        );
+        let views = manager.list_servers().await;
+        assert_eq!(views[0].status, McpConnectionStatus::Disconnected);
     }
 }

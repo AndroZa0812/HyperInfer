@@ -833,6 +833,52 @@ fn parse_kv_pairs(val: Option<&Value>, field: &str) -> Result<HashMap<String, St
     }
 }
 
+fn validate_acp_mcp_url(raw_url: &str, name: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(raw_url)
+        .map_err(|e| format!("invalid URL for MCP server '{name}': {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "unsupported URL scheme '{other}' for MCP server '{name}'"
+            ));
+        }
+    }
+    let Some(host) = parsed.host() else {
+        return Err(format!("URL for MCP server '{name}' is missing a host"));
+    };
+    match host {
+        url::Host::Ipv4(ip) => {
+            if hyperinfer_client::safe_resolver::is_blocked(std::net::IpAddr::V4(ip)) {
+                return Err(format!(
+                    "URL for client-supplied MCP server '{name}' targets blocked IP address {ip}"
+                ));
+            }
+        }
+        url::Host::Ipv6(ip) => {
+            if hyperinfer_client::safe_resolver::is_blocked(std::net::IpAddr::V6(ip)) {
+                return Err(format!(
+                    "URL for client-supplied MCP server '{name}' targets blocked IP address {ip}"
+                ));
+            }
+        }
+        url::Host::Domain(domain) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            if normalized == "localhost"
+                || normalized.ends_with(".localhost")
+                || normalized
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(hyperinfer_client::safe_resolver::is_blocked)
+            {
+                return Err(format!(
+                    "URL for client-supplied MCP server '{name}' targets blocked host '{domain}'"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Parse and validate ACP `params.mcpServers` into `McpServerConfig` entries.
 pub(crate) fn parse_acp_mcp_servers(
     params: &Value,
@@ -862,6 +908,7 @@ pub(crate) fn parse_acp_mcp_servers(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                validate_acp_mcp_url(&url, name)?;
                 let headers = parse_kv_pairs(obj.get("headers"), "headers")?;
                 crate::mcp::McpTransport::StreamableHttp { url, headers }
             }
@@ -871,6 +918,7 @@ pub(crate) fn parse_acp_mcp_servers(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                validate_acp_mcp_url(&url, name)?;
                 let headers = parse_kv_pairs(obj.get("headers"), "headers")?;
                 crate::mcp::McpTransport::Sse { url, headers }
             }
@@ -920,7 +968,9 @@ pub(crate) fn parse_acp_mcp_servers(
             name: name.to_string(),
             transport,
             enabled: true,
-            auto_load: true,
+            // `apply_acp_mcp_servers` spawns the connection task explicitly, so
+            // leave `auto_load` false to avoid duplicate startup connections.
+            auto_load: false,
         });
     }
     Ok(configs)
@@ -932,7 +982,8 @@ pub(crate) async fn apply_acp_mcp_servers(
     mcp: Arc<crate::mcp::McpManager>,
     servers: Vec<crate::mcp::McpServerConfig>,
 ) {
-    for cfg in servers {
+    for mut cfg in servers {
+        cfg.auto_load = false;
         let name = cfg.name.clone();
         if let Err(e) = mcp.register_ephemeral_server(cfg).await {
             tracing::warn!("Failed to register ACP MCP server '{}': {}", name, e);
@@ -1502,7 +1553,8 @@ impl AcpDispatcher {
         let mut capabilities = json!({"loadSession": self.store.is_some()});
         if negotiated >= ACP_PROTOCOL_VERSION_V2 {
             capabilities["sessionCapabilities"] = json!({"list": {}, "resume": {}, "close": {}});
-            capabilities["mcpCapabilities"] = json!({"http": true, "sse": false});
+            capabilities["mcpCapabilities"] =
+                json!({"http": self.session_source.is_none(), "sse": false});
         }
         if extensions && negotiated == ACP_PROTOCOL_VERSION {
             capabilities["_meta"] = json!({"hypercode": {"extensions": [EXTENSION_UPDATE_METHOD]}});

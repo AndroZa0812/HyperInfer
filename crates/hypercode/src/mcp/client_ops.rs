@@ -15,11 +15,10 @@ pub struct ServerRuntime {
     pub tools: Vec<McpToolInfo>,
 }
 
-/// Connect to an MCP server and load its tools.
-pub async fn connect_server(
+/// Perform the MCP handshake and fetch tool definitions without mutating runtime state.
+pub async fn fetch_server_tools(
     name: &str,
     server: &crate::mcp::config::McpServerConfig,
-    runtime: &RwLock<HashMap<String, ServerRuntime>>,
     http: &reqwest::Client,
     timeout: Duration,
 ) -> Result<Vec<McpToolInfo>, String> {
@@ -46,27 +45,8 @@ pub async fn connect_server(
     };
 
     match result {
-        Ok(resp) => {
-            let tools = parse_tools_result(name, &resp)?;
-            runtime.write().await.insert(
-                name.to_string(),
-                ServerRuntime {
-                    status: McpConnectionStatus::Connected,
-                    tools: tools.clone(),
-                },
-            );
-            Ok(tools)
-        }
-        Err(e) => {
-            runtime.write().await.insert(
-                name.to_string(),
-                ServerRuntime {
-                    status: McpConnectionStatus::Error { message: e.clone() },
-                    tools: Vec::new(),
-                },
-            );
-            Err(e)
-        }
+        Ok(resp) => parse_tools_result(name, &resp),
+        Err(e) => Err(e),
     }
 }
 
