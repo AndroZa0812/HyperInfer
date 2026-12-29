@@ -1545,6 +1545,23 @@ fn run_git(root: &std::path::Path, args: &[&str]) -> String {
     }
 }
 
+/// Format a clean, terminal-safe single-line display title (stripping control
+/// characters and collapsing whitespace).
+fn sanitize_display_title(raw: &str) -> String {
+    let stripped: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let single_line: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let char_count = single_line.chars().count();
+    if char_count > 72 {
+        let prefix: String = single_line.chars().take(71).collect();
+        format!("{}…", prefix)
+    } else {
+        single_line
+    }
+}
+
 /// Format a clean single-line display title for a saved session.
 pub(crate) fn session_display_title(s: &crate::session::SessionListEntry) -> String {
     let raw_title = s.title.trim();
@@ -1561,13 +1578,11 @@ pub(crate) fn session_display_title(s: &crate::session::SessionListEntry) -> Str
     } else {
         "(untitled session)"
     };
-    let single_line: String = chosen.split_whitespace().collect::<Vec<_>>().join(" ");
-    let char_count = single_line.chars().count();
-    if char_count > 72 {
-        let prefix: String = single_line.chars().take(71).collect();
-        format!("{}…", prefix)
+    let clean = sanitize_display_title(chosen);
+    if clean.is_empty() {
+        "(untitled session)".to_string()
     } else {
-        single_line
+        clean
     }
 }
 
@@ -1714,9 +1729,8 @@ pub(crate) fn execute_resume(agent: &mut Agent, target: Option<String>) -> (Stri
         );
     };
 
-    // 1. Resolve session ID via: "latest", 1-based numeric index, ID prefix, or title/keyword search.
-    // Check numeric indices before ID prefixes so `/resume 1` always selects row 1
-    // rather than an unrelated UUID starting with '1'.
+    // 1. Resolve session ID via: "latest", short 1-based numeric index (<8 digits),
+    // ID prefix (including 8-char all-digit prefixes), or workspace-scoped title/keyword search.
     let resolved: Option<(String, String)> = if raw_target.eq_ignore_ascii_case("latest") {
         match list_resumable_sessions(&store, &ws, 1) {
             Ok(list) => list
@@ -1725,7 +1739,11 @@ pub(crate) fn execute_resume(agent: &mut Agent, target: Option<String>) -> (Stri
                 .map(|s| (s.id.clone(), session_display_title(&s))),
             Err(e) => return (format!("Failed to list sessions: {}", e), false),
         }
-    } else if let Ok(n) = raw_target.parse::<usize>() {
+    } else if let Some(n) = raw_target
+        .parse::<usize>()
+        .ok()
+        .filter(|_| raw_target.len() < 8)
+    {
         let sessions = match list_resumable_sessions(&store, &ws, 100) {
             Ok(s) => s,
             Err(e) => return (format!("Failed to list sessions: {}", e), false),
@@ -1744,9 +1762,9 @@ pub(crate) fn execute_resume(agent: &mut Agent, target: Option<String>) -> (Stri
             );
         }
     } else if let Ok(Some(s)) = store.find_by_prefix(&raw_target, Some(&ws)) {
-        Some((s.id.clone(), s.title.clone()))
+        Some((s.id.clone(), sanitize_display_title(&s.title)))
     } else if let Ok(Some(s)) = store.find_by_prefix(&raw_target, None) {
-        Some((s.id.clone(), s.title.clone()))
+        Some((s.id.clone(), sanitize_display_title(&s.title)))
     } else {
         let sessions = match list_resumable_sessions(&store, &ws, 100) {
             Ok(s) => s,
@@ -1756,18 +1774,10 @@ pub(crate) fn execute_resume(agent: &mut Agent, target: Option<String>) -> (Stri
             .split_whitespace()
             .map(|k| k.to_lowercase())
             .collect();
-        let mut matches: Vec<crate::session::SessionListEntry> = sessions
+        let matches: Vec<crate::session::SessionListEntry> = sessions
             .into_iter()
             .filter(|s| matches_session_keywords(s, &keywords))
             .collect();
-        if matches.is_empty() {
-            if let Ok(global) = store.list_sessions(None, Some(100)) {
-                matches = global
-                    .into_iter()
-                    .filter(|s| matches_session_keywords(s, &keywords))
-                    .collect();
-            }
-        }
         match matches.len() {
             0 => None,
             1 => {
