@@ -169,6 +169,8 @@ pub fn to_chat_request(req: AnthropicMessagesRequest) -> ChatRequest {
         tool_choice: None,
         response_format: None,
         prompt_caching: None,
+        reasoning_effort: None,
+        thinking_budget: None,
     }
 }
 

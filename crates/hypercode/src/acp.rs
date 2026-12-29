@@ -989,11 +989,12 @@ impl AcpDispatcher {
         }
     }
 
-    /// ACP v2 `configOptions` for the model and approval mode.
+    /// ACP v2 `configOptions` for the model, approval mode, and reasoning effort.
     fn build_config_options(
         &self,
         current_model: &str,
         current_mode: crate::agent::ApprovalMode,
+        current_effort: Option<hyperinfer_core::ReasoningEffort>,
     ) -> Value {
         let mut models: Vec<AcpModelOption> = Vec::new();
         for m in &self.available_models {
@@ -1014,6 +1015,15 @@ impl AcpDispatcher {
                 obj
             })
             .collect();
+        let mut effort_options: Vec<Value> = vec![json!({ "value": "default", "name": "Default" })];
+        for level in crate::effort::supported_effort_levels_for_model(current_model, None) {
+            let mut name = level.as_str().to_string();
+            let mut chars = name.chars();
+            if let Some(first) = chars.next() {
+                name = first.to_ascii_uppercase().to_string() + chars.as_str();
+            }
+            effort_options.push(json!({ "value": level.as_str(), "name": name }));
+        }
         json!([
             {
                 "id": "model",
@@ -1030,6 +1040,14 @@ impl AcpDispatcher {
                 "type": "select",
                 "currentValue": crate::config::approval_mode_to_str(current_mode),
                 "options": APPROVAL_MODE_CATALOG.iter().map(|(id, name, _)| json!({ "value": id, "name": name })).collect::<Vec<Value>>()
+            },
+            {
+                "id": "effort",
+                "name": "Reasoning Effort",
+                "category": "reasoning",
+                "type": "select",
+                "currentValue": current_effort.map(|e| e.as_str()).unwrap_or("default"),
+                "options": effort_options
             }
         ])
     }
@@ -1357,7 +1375,8 @@ impl AcpDispatcher {
                                 "sessionId": session_id,
                                 "configOptions": self.build_config_options(
                                     "",
-                                    crate::agent::ApprovalMode::SmartSandbox
+                                    crate::agent::ApprovalMode::SmartSandbox,
+                                    None
                                 ),
                                 "modes": Self::build_modes(crate::agent::ApprovalMode::SmartSandbox)
                             }),
@@ -1372,6 +1391,7 @@ impl AcpDispatcher {
         let mut agent = (self.factory)(cwd.clone());
         let current_model = agent.model().to_string();
         let current_mode = agent.approval_mode();
+        let current_effort = agent.effort();
         let session_id = uuid::Uuid::new_v4().to_string();
         // Persist the session so it stays resumable (CLI and ACP alike).
         if let Some(store) = &self.store {
@@ -1431,7 +1451,7 @@ impl AcpDispatcher {
                 id,
                 json!({
                     "sessionId": session_id,
-                    "configOptions": self.build_config_options(&current_model, current_mode),
+                    "configOptions": self.build_config_options(&current_model, current_mode, current_effort),
                     "modes": Self::build_modes(current_mode)
                 }),
             )
@@ -1547,7 +1567,7 @@ impl AcpDispatcher {
                         Some(response(
                             id,
                             json!({
-                                "configOptions": self.build_config_options("", crate::agent::ApprovalMode::SmartSandbox),
+                                "configOptions": self.build_config_options("", crate::agent::ApprovalMode::SmartSandbox, None),
                                 "modes": Self::build_modes(crate::agent::ApprovalMode::SmartSandbox)
                             }),
                         ))
@@ -1756,16 +1776,28 @@ impl AcpDispatcher {
                 match session {
                     Some(session) => match session.agent.try_lock() {
                         Ok(agent) => (
-                            self.build_config_options(agent.model(), agent.approval_mode()),
+                            self.build_config_options(
+                                agent.model(),
+                                agent.approval_mode(),
+                                agent.effort(),
+                            ),
                             Self::build_modes(agent.approval_mode()),
                         ),
                         Err(_) => (
-                            self.build_config_options("", crate::agent::ApprovalMode::SmartSandbox),
+                            self.build_config_options(
+                                "",
+                                crate::agent::ApprovalMode::SmartSandbox,
+                                None,
+                            ),
                             Self::build_modes(crate::agent::ApprovalMode::SmartSandbox),
                         ),
                     },
                     None => (
-                        self.build_config_options("", crate::agent::ApprovalMode::SmartSandbox),
+                        self.build_config_options(
+                            "",
+                            crate::agent::ApprovalMode::SmartSandbox,
+                            None,
+                        ),
                         Self::build_modes(crate::agent::ApprovalMode::SmartSandbox),
                     ),
                 }
@@ -1835,6 +1867,37 @@ impl AcpDispatcher {
                     )
                 }
             },
+            "effort" => {
+                if value.eq_ignore_ascii_case("default") || value.eq_ignore_ascii_case("none") {
+                    agent.set_effort(None);
+                } else {
+                    match hyperinfer_core::ReasoningEffort::parse_str(&value) {
+                        None => {
+                            return error_response(
+                                id,
+                                errors::INVALID_PARAMS,
+                                &format!("unknown reasoning effort: {value}"),
+                                None,
+                            )
+                        }
+                        Some(level)
+                            if !crate::effort::is_effort_supported(agent.model(), None, level) =>
+                        {
+                            return error_response(
+                                id,
+                                errors::INVALID_PARAMS,
+                                &format!(
+                                    "effort '{value}' not supported for model '{}' (supported: {})",
+                                    agent.model(),
+                                    crate::effort::format_supported_levels(agent.model(), None)
+                                ),
+                                None,
+                            )
+                        }
+                        Some(level) => agent.set_effort(Some(level)),
+                    }
+                }
+            }
             other => {
                 return error_response(
                     id,
@@ -1851,7 +1914,9 @@ impl AcpDispatcher {
         }
         let updated_model = agent.model().to_string();
         let updated_mode = agent.approval_mode();
-        let config_options = self.build_config_options(&updated_model, updated_mode);
+        let updated_effort = agent.effort();
+        let config_options =
+            self.build_config_options(&updated_model, updated_mode, updated_effort);
         let modes = Self::build_modes(updated_mode);
         drop(agent);
         // Persist updated model and approval_mode so session/resume restores them.

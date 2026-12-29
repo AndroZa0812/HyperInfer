@@ -1364,6 +1364,7 @@ async fn completions_handler(
 
     // Add configured models
     let agent_cfg = state.agent_config.read().await;
+    let agent_cfg_model = agent_cfg.model.clone();
     if !models.contains(&agent_cfg.model) {
         models.push(agent_cfg.model.clone());
     }
@@ -1414,6 +1415,7 @@ async fn completions_handler(
     let ctx = crate::completions::CompletionContext {
         workspace_root: Some(state.workspace_ctx.workspace_root.clone()),
         models,
+        current_model: Some(agent_cfg_model),
         mcp_servers,
         skills: crate::conventions::list_skills(&state.workspace_ctx.workspace_root)
             .into_iter()

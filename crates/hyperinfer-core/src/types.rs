@@ -39,6 +39,67 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// Reasoning effort level requested from a model that supports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReasoningEffort::Minimal => "minimal",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+            ReasoningEffort::XHigh => "xhigh",
+            ReasoningEffort::Max => "max",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "minimal" => Some(ReasoningEffort::Minimal),
+            "low" => Some(ReasoningEffort::Low),
+            "medium" => Some(ReasoningEffort::Medium),
+            "high" => Some(ReasoningEffort::High),
+            "xhigh" | "x-high" | "x_high" => Some(ReasoningEffort::XHigh),
+            "max" => Some(ReasoningEffort::Max),
+            _ => None,
+        }
+    }
+
+    pub fn step_down(self) -> Option<Self> {
+        match self {
+            ReasoningEffort::Max | ReasoningEffort::XHigh => Some(ReasoningEffort::High),
+            ReasoningEffort::High => Some(ReasoningEffort::Medium),
+            ReasoningEffort::Medium => Some(ReasoningEffort::Low),
+            ReasoningEffort::Low => Some(ReasoningEffort::Minimal),
+            ReasoningEffort::Minimal => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl std::str::FromStr for ReasoningEffort {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        ReasoningEffort::parse_str(s).ok_or_else(|| format!("invalid reasoning effort: {s:?}"))
+    }
+}
+
 /// A chat request to an LLM provider
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ChatRequest {
@@ -66,6 +127,12 @@ pub struct ChatRequest {
     /// When `true`, emit provider-native prompt prefix caching breakpoints (e.g. Anthropic `cache_control`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_caching: Option<bool>,
+    /// Reasoning effort level for models that support it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Token budget for thinking/reasoning, where supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<u32>,
 }
 
 /// A single streamed token delta from a provider SSE event.
@@ -558,6 +625,8 @@ mod tests {
             tool_choice: None,
             response_format: None,
             prompt_caching: None,
+            reasoning_effort: None,
+            thinking_budget: None,
         };
 
         assert!(request.validate().is_err());
@@ -576,6 +645,8 @@ mod tests {
             tool_choice: None,
             response_format: None,
             prompt_caching: None,
+            reasoning_effort: None,
+            thinking_budget: None,
         };
 
         assert!(request.validate().is_err());
@@ -594,6 +665,8 @@ mod tests {
             tool_choice: None,
             response_format: None,
             prompt_caching: None,
+            reasoning_effort: None,
+            thinking_budget: None,
         };
 
         assert!(request.validate().is_ok());
@@ -1063,5 +1136,119 @@ mod tests {
         assert!(debug_str.contains("gpt-4"));
         assert!(debug_str.contains("100"));
         assert!(debug_str.contains("50"));
+    }
+
+    #[test]
+    fn test_reasoning_effort_parse_str() {
+        assert_eq!(
+            ReasoningEffort::parse_str("minimal"),
+            Some(ReasoningEffort::Minimal)
+        );
+        assert_eq!(
+            ReasoningEffort::parse_str(" LOW "),
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(
+            ReasoningEffort::parse_str("Medium"),
+            Some(ReasoningEffort::Medium)
+        );
+        assert_eq!(
+            ReasoningEffort::parse_str("high"),
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(
+            ReasoningEffort::parse_str("xhigh"),
+            Some(ReasoningEffort::XHigh)
+        );
+        assert_eq!(
+            ReasoningEffort::parse_str("x-high"),
+            Some(ReasoningEffort::XHigh)
+        );
+        assert_eq!(
+            ReasoningEffort::parse_str("X_HIGH"),
+            Some(ReasoningEffort::XHigh)
+        );
+        assert_eq!(
+            ReasoningEffort::parse_str("max"),
+            Some(ReasoningEffort::Max)
+        );
+        assert_eq!(ReasoningEffort::parse_str("bogus"), None);
+        assert_eq!(ReasoningEffort::parse_str(""), None);
+    }
+
+    #[test]
+    fn test_reasoning_effort_from_str_and_display() {
+        let effort: ReasoningEffort = "x-high".parse().unwrap();
+        assert_eq!(effort, ReasoningEffort::XHigh);
+        assert_eq!(effort.to_string(), "xhigh");
+        assert_eq!(ReasoningEffort::Max.to_string(), "max");
+        assert_eq!(ReasoningEffort::Minimal.as_str(), "minimal");
+        assert!("bogus".parse::<ReasoningEffort>().is_err());
+    }
+
+    #[test]
+    fn test_reasoning_effort_step_down() {
+        assert_eq!(
+            ReasoningEffort::Max.step_down(),
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(
+            ReasoningEffort::XHigh.step_down(),
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(
+            ReasoningEffort::High.step_down(),
+            Some(ReasoningEffort::Medium)
+        );
+        assert_eq!(
+            ReasoningEffort::Medium.step_down(),
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(
+            ReasoningEffort::Low.step_down(),
+            Some(ReasoningEffort::Minimal)
+        );
+        assert_eq!(ReasoningEffort::Minimal.step_down(), None);
+    }
+
+    #[test]
+    fn test_reasoning_effort_serde() {
+        assert_eq!(
+            serde_json::to_string(&ReasoningEffort::XHigh).unwrap(),
+            "\"xhigh\""
+        );
+        let effort: ReasoningEffort = serde_json::from_str("\"max\"").unwrap();
+        assert_eq!(effort, ReasoningEffort::Max);
+    }
+
+    #[test]
+    fn test_chat_request_omits_none_reasoning_fields() {
+        let request = ChatRequest {
+            model: "gpt-4".to_string(),
+            messages: vec![ChatMessage::user("Hello")],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(!json.contains("reasoning_effort"));
+        assert!(!json.contains("thinking_budget"));
+
+        let request = ChatRequest {
+            reasoning_effort: Some(ReasoningEffort::High),
+            thinking_budget: Some(1024),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains("\"reasoning_effort\":\"high\""));
+        assert!(json.contains("\"thinking_budget\":1024"));
+    }
+
+    #[test]
+    fn test_chat_request_deserializes_without_reasoning_fields() {
+        let request: ChatRequest = serde_json::from_str(
+            r#"{"model":"gpt-4","messages":[{"role":"user","content":"Hello"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(request.reasoning_effort, None);
+        assert_eq!(request.thinking_budget, None);
     }
 }

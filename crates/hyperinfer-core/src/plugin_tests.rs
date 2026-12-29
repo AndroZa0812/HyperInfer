@@ -65,6 +65,8 @@ mod tests {
             response_format: None,
             prompt_caching: None,
             stop: None,
+            reasoning_effort: None,
+            thinking_budget: None,
         }
     }
 

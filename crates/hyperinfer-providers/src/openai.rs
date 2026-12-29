@@ -64,6 +64,10 @@ impl OpenAiProvider {
         &self.extra_headers
     }
 
+    fn is_official_openai(&self) -> bool {
+        self.base_url.eq_ignore_ascii_case("https://api.openai.com")
+    }
+
     fn v1_endpoint(&self, path: &str) -> String {
         let base = self.base_url.trim_end_matches('/');
         if base.ends_with("/v1") {
@@ -114,7 +118,15 @@ impl Clone for OpenAiProvider {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn chat_request_to_openai_body(request: &ChatRequest) -> serde_json::Value {
+    chat_request_to_openai_body_with_compat(request, false)
+}
+
+pub(crate) fn chat_request_to_openai_body_with_compat(
+    request: &ChatRequest,
+    allow_compat_extensions: bool,
+) -> serde_json::Value {
     let mut body = serde_json::Map::new();
     body.insert("model".to_string(), serde_json::json!(request.model));
 
@@ -209,6 +221,23 @@ pub(crate) fn chat_request_to_openai_body(request: &ChatRequest) -> serde_json::
     }
     if let Some(ref response_format) = request.response_format {
         body.insert("response_format".to_string(), response_format.clone());
+    }
+    if let Some(effort) = request.reasoning_effort {
+        let effort_str =
+            if !allow_compat_extensions && effort == hyperinfer_core::ReasoningEffort::Max {
+                "xhigh"
+            } else {
+                effort.as_str()
+            };
+        body.insert(
+            "reasoning_effort".to_string(),
+            serde_json::json!(effort_str),
+        );
+    }
+    if allow_compat_extensions {
+        if let Some(budget) = request.thinking_budget {
+            body.insert("thinking_budget".to_string(), serde_json::json!(budget));
+        }
     }
     serde_json::Value::Object(body)
 }
@@ -420,7 +449,7 @@ impl LlmProvider for OpenAiProvider {
         api_key: &str,
     ) -> Result<ChatResponse, HyperInferError> {
         let url = format!("{}/v1/chat/completions", self.base_url);
-        let body = chat_request_to_openai_body(request);
+        let body = chat_request_to_openai_body_with_compat(request, !self.is_official_openai());
 
         let mut req_builder = self
             .http_client
@@ -550,7 +579,8 @@ impl LlmProvider for OpenAiProvider {
         api_key: &str,
     ) -> Pin<Box<dyn Stream<Item = Result<ChatChunk, HyperInferError>> + Send + 'static>> {
         let url = format!("{}/v1/chat/completions", self.base_url);
-        let mut body_val = chat_request_to_openai_body(request);
+        let mut body_val =
+            chat_request_to_openai_body_with_compat(request, !self.is_official_openai());
         if let Some(body) = body_val.as_object_mut() {
             body.insert("stream".to_string(), serde_json::json!(true));
             body.insert(
@@ -948,6 +978,34 @@ mod tests {
             "https://example.com/img.png"
         );
         assert_eq!(content[1]["image_url"]["detail"], "high");
+    }
+
+    #[test]
+    fn test_openai_strict_omits_thinking_budget_and_maps_max_to_xhigh() {
+        let req = ChatRequest {
+            model: "gpt-5".to_string(),
+            messages: vec![ChatMessage::user("Hello")],
+            reasoning_effort: Some(hyperinfer_core::ReasoningEffort::Max),
+            thinking_budget: Some(1024),
+            ..Default::default()
+        };
+        let body = chat_request_to_openai_body_with_compat(&req, false);
+        assert_eq!(body["reasoning_effort"], "xhigh");
+        assert!(body.get("thinking_budget").is_none());
+    }
+
+    #[test]
+    fn test_openai_compat_includes_reasoning_effort_and_thinking_budget() {
+        let req = ChatRequest {
+            model: "gpt-5".to_string(),
+            messages: vec![ChatMessage::user("Hello")],
+            reasoning_effort: Some(hyperinfer_core::ReasoningEffort::Max),
+            thinking_budget: Some(1024),
+            ..Default::default()
+        };
+        let body = chat_request_to_openai_body_with_compat(&req, true);
+        assert_eq!(body["reasoning_effort"], "max");
+        assert_eq!(body["thinking_budget"], 1024);
     }
 
     #[test]

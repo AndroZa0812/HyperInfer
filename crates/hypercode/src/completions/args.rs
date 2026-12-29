@@ -185,6 +185,25 @@ pub(super) fn complete_slash_args(
                 );
             }
         }
+        "effort" => {
+            if arg_idx == 0 {
+                let mut levels: Vec<&str> = crate::effort::supported_effort_levels_for_model(
+                    ctx.current_model.as_deref().unwrap_or(""),
+                    None,
+                )
+                .iter()
+                .map(|e| e.as_str())
+                .collect();
+                levels.push("default");
+                candidates = arg_candidates(
+                    &levels,
+                    arg_query,
+                    CompletionKind::Argument,
+                    replace_start,
+                    replace_end,
+                );
+            }
+        }
         "config" => {
             if arg_idx == 0 {
                 let subcmds = ["list", "set", "unset", "path"];
@@ -205,6 +224,7 @@ pub(super) fn complete_slash_args(
                         "editor_model",
                         "compaction_model",
                         "approval_mode",
+                        "effort",
                         "local_url",
                         "gateway_url",
                         "custom_base_url",
@@ -251,6 +271,21 @@ pub(super) fn complete_slash_args(
                         || key.as_ref().map(|s| s.as_str()) == Some("compaction_model")
                     {
                         candidates = model_candidates(ctx, arg_query, replace_start, replace_end);
+                    } else if key.as_ref().map(|s| s.as_str()) == Some("effort") {
+                        let levels: Vec<&str> = crate::effort::supported_effort_levels_for_model(
+                            ctx.current_model.as_deref().unwrap_or(""),
+                            None,
+                        )
+                        .iter()
+                        .map(|e| e.as_str())
+                        .collect();
+                        candidates = arg_candidates(
+                            &levels,
+                            arg_query,
+                            CompletionKind::Argument,
+                            replace_start,
+                            replace_end,
+                        );
                     }
                 }
             }

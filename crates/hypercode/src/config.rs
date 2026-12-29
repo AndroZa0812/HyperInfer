@@ -155,6 +155,9 @@ pub struct HyperCodeSettings {
     /// Context compaction configuration.
     #[serde(default)]
     pub compaction: crate::context::CompactionConfig,
+    /// Default reasoning effort level for models that support it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<hyperinfer_core::ReasoningEffort>,
 }
 
 /// API keys and secrets.
@@ -330,6 +333,9 @@ pub struct RedactedConfigView {
     /// The endpoint bare ids route to (`providers use <name>`), if set.
     #[serde(default)]
     pub default_endpoint: Option<String>,
+    /// Resolved reasoning effort level (`HYPERCODE_EFFORT` > persisted).
+    #[serde(default)]
+    pub effort: Option<hyperinfer_core::ReasoningEffort>,
     pub providers: RedactedProviders,
 }
 
@@ -767,6 +773,15 @@ impl ConfigStore {
                 upsert_slot_url(&mut cfg, "custom", url, "custom");
             }
             "default_endpoint" => cfg.settings.default_endpoint = Some(value.to_string()),
+            "effort" => {
+                cfg.settings.effort = Some(
+                    hyperinfer_core::ReasoningEffort::parse_str(value).ok_or_else(|| {
+                        format!(
+                            "Invalid reasoning effort '{value}'. Valid levels: minimal, low, medium, high, xhigh, max"
+                        )
+                    })?,
+                );
+            }
             "openai_api_key" => cfg.credentials.openai_api_key = Some(value.to_string()),
             "anthropic_api_key" => cfg.credentials.anthropic_api_key = Some(value.to_string()),
             "gemini_api_key" => cfg.credentials.gemini_api_key = Some(value.to_string()),
@@ -871,6 +886,7 @@ impl ConfigStore {
                 remove_endpoint(&mut cfg, "custom")?;
             }
             "default_endpoint" => cfg.settings.default_endpoint = None,
+            "effort" => cfg.settings.effort = None,
             "openai_api_key" => cfg.credentials.openai_api_key = None,
             "anthropic_api_key" => cfg.credentials.anthropic_api_key = None,
             "gemini_api_key" => cfg.credentials.gemini_api_key = None,
@@ -948,6 +964,9 @@ impl ConfigStore {
             non_empty_env("HYPERCODE_COMPACTION_MODEL").or(cfg.settings.compaction_model.clone());
         let approval_mode = non_empty_env("HYPERCODE_APPROVAL_MODE")
             .unwrap_or_else(|| cfg.settings.approval_mode.clone());
+        let effort = non_empty_env("HYPERCODE_EFFORT")
+            .and_then(|s| hyperinfer_core::ReasoningEffort::parse_str(&s))
+            .or(cfg.settings.effort);
 
         // Named endpoints drive the local/gateway/custom slot views (the
         // provider-based store); env overrides win as before.
@@ -1064,6 +1083,7 @@ impl ConfigStore {
             custom_base_url,
             endpoints,
             default_endpoint: cfg.settings.default_endpoint.clone(),
+            effort,
             providers,
         })
     }
@@ -1154,6 +1174,7 @@ pub struct CliConfigOverrides {
     pub compaction_model: Option<String>,
     pub approval_mode: Option<ApprovalMode>,
     pub local_url: Option<String>,
+    pub effort: Option<hyperinfer_core::ReasoningEffort>,
 }
 
 /// One resolved OpenAI-compatible endpoint for the session.
@@ -1207,6 +1228,8 @@ pub struct EffectiveRuntimeConfig {
     pub endpoints: Vec<EffectiveEndpoint>,
     /// The endpoint bare model ids route to (`providers use <name>`).
     pub default_endpoint: Option<String>,
+    /// Resolved reasoning effort level (CLI > `HYPERCODE_EFFORT` > persisted).
+    pub effort: Option<hyperinfer_core::ReasoningEffort>,
     pub credentials: HyperCodeCredentials,
 }
 
@@ -1260,6 +1283,15 @@ pub fn resolve_effective_config<F: Fn(&str) -> Option<String>>(
             }
         })
         .unwrap_or(ApprovalMode::SmartSandbox);
+
+    // Reasoning effort: CLI > Env > Persisted
+    let effort = cli
+        .effort
+        .or_else(|| {
+            non_empty_env("HYPERCODE_EFFORT")
+                .and_then(|s| hyperinfer_core::ReasoningEffort::parse_str(&s))
+        })
+        .or(persisted.settings.effort);
 
     // Endpoints: the persisted [[endpoints]] store, plus session overrides
     // on the legacy slot names (CLI --local-url and the HYPERCODE_* env
@@ -1372,6 +1404,7 @@ pub fn resolve_effective_config<F: Fn(&str) -> Option<String>>(
         approval_mode,
         endpoints,
         default_endpoint: persisted.settings.default_endpoint.clone(),
+        effort,
         credentials,
     })
 }
@@ -1739,6 +1772,7 @@ mod tests {
                 source: "file",
             }],
             default_endpoint: None,
+            effort: None,
             credentials: HyperCodeCredentials {
                 openai_api_key: None,
                 anthropic_api_key: None,
@@ -2656,5 +2690,40 @@ mod tests {
         store.unset_key("compaction.ratio").unwrap();
         let cfg = store.load().unwrap();
         assert_eq!(cfg.settings.compaction.compaction_ratio, 0.85);
+    }
+
+    #[test]
+    fn effort_set_unset_and_effective_precedence() {
+        use hyperinfer_core::ReasoningEffort;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = ConfigStore::new(dir.path().to_path_buf());
+        store.set_key("effort", "high").unwrap();
+        assert_eq!(
+            store.load().unwrap().settings.effort,
+            Some(ReasoningEffort::High)
+        );
+        assert!(store.set_key("effort", "bogus").is_err());
+        store.unset_key("effort").unwrap();
+        assert_eq!(store.load().unwrap().settings.effort, None);
+
+        let mut persisted = PersistedConfig::default();
+        persisted.settings.effort = Some(ReasoningEffort::Low);
+        let env = |k: &str| (k == "HYPERCODE_EFFORT").then(|| "medium".to_string());
+        let eff =
+            resolve_effective_config(&persisted, &CliConfigOverrides::default(), env).unwrap();
+        assert_eq!(
+            eff.effort,
+            Some(ReasoningEffort::Medium),
+            "env beats persisted"
+        );
+        let cli = CliConfigOverrides {
+            effort: Some(ReasoningEffort::Max),
+            ..Default::default()
+        };
+        let eff = resolve_effective_config(&persisted, &cli, env).unwrap();
+        assert_eq!(eff.effort, Some(ReasoningEffort::Max), "cli beats env");
+        let eff =
+            resolve_effective_config(&persisted, &CliConfigOverrides::default(), |_| None).unwrap();
+        assert_eq!(eff.effort, Some(ReasoningEffort::Low), "persisted fallback");
     }
 }

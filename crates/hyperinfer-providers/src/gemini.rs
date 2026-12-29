@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use hyperinfer_core::{
     ChatChunk, ChatMessage, ChatRequest, ChatResponse, Choice, EmbeddingData, EmbeddingInput,
-    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, HyperInferError, MessageRole, ToolCall,
-    Usage,
+    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, HyperInferError, MessageRole,
+    ReasoningEffort, ToolCall, Usage,
 };
 use reqwest::Client;
 use std::pin::Pin;
@@ -251,6 +251,23 @@ pub(crate) fn build_gemini_request_body(request: &ChatRequest) -> serde_json::Va
     }
     if let Some(ref stop) = request.stop {
         gen_config.insert("stopSequences".to_string(), serde_json::json!(stop));
+    }
+    if let Some(budget) = request.thinking_budget {
+        gen_config.insert(
+            "thinkingConfig".to_string(),
+            serde_json::json!({ "thinkingBudget": budget }),
+        );
+    } else if let Some(effort) = request.reasoning_effort {
+        let level = match effort {
+            ReasoningEffort::Minimal => "MINIMAL",
+            ReasoningEffort::Low => "LOW",
+            ReasoningEffort::Medium => "MEDIUM",
+            ReasoningEffort::High | ReasoningEffort::XHigh | ReasoningEffort::Max => "HIGH",
+        };
+        gen_config.insert(
+            "thinkingConfig".to_string(),
+            serde_json::json!({ "thinkingLevel": level }),
+        );
     }
     if !gen_config.is_empty() {
         body.insert(
@@ -1403,5 +1420,60 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].len(), 100);
         assert_eq!(chunks[1].len(), 50);
+    }
+
+    #[test]
+    fn test_gemini_reasoning_effort_maps_to_thinking_level() {
+        let req = ChatRequest {
+            model: "gemini-2.5-pro".to_string(),
+            messages: vec![ChatMessage::user("Hello")],
+            reasoning_effort: Some(ReasoningEffort::High),
+            thinking_budget: None,
+            ..Default::default()
+        };
+
+        let body = build_gemini_request_body(&req);
+
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "HIGH"
+        );
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"].get("thinkingBudget"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_gemini_thinking_budget_maps_to_thinking_budget() {
+        let req = ChatRequest {
+            model: "gemini-2.5-pro".to_string(),
+            messages: vec![ChatMessage::user("Hello")],
+            reasoning_effort: None,
+            thinking_budget: Some(1024),
+            ..Default::default()
+        };
+
+        let body = build_gemini_request_body(&req);
+
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            1024
+        );
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"].get("thinkingLevel"),
+            None
+        );
+
+        let req_none = ChatRequest {
+            model: "gemini-2.5-pro".to_string(),
+            messages: vec![ChatMessage::user("Hello")],
+            temperature: Some(0.7),
+            reasoning_effort: None,
+            thinking_budget: None,
+            ..Default::default()
+        };
+        let body_none = build_gemini_request_body(&req_none);
+        assert_eq!(body_none["generationConfig"].get("thinkingConfig"), None);
     }
 }

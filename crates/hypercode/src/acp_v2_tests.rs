@@ -1015,3 +1015,90 @@ async fn test_session_close_detaches_attached_session() {
     );
     shared_turn.end();
 }
+
+#[tokio::test]
+async fn test_v2_effort_config_option_is_provider_aware() {
+    let mut h = start(0, false, vec!["mock".into(), "gpt-5".into()]).await;
+    let init = h.initialize(json!(2)).await;
+    assert_eq!(init["result"]["protocolVersion"], 2);
+    h.send(request(
+        json!(2),
+        "session/new",
+        json!({"cwd": h.root().to_string_lossy()}),
+    ))
+    .await;
+    let (_notes, created) = h.collect().await;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+    let effort_opt = |reply: &Value| {
+        reply["result"]["configOptions"]
+            .as_array()
+            .expect("configOptions")
+            .iter()
+            .find(|o| o["id"] == "effort")
+            .expect("effort option")
+            .clone()
+    };
+    let initial = effort_opt(&created);
+    assert_eq!(initial["name"], "Reasoning Effort");
+    assert_eq!(initial["category"], "reasoning");
+    assert_eq!(initial["type"], "select");
+    assert_eq!(initial["currentValue"], "default");
+    // "mock" is self-hosted: low/medium/high/max, no minimal/xhigh.
+    let values: Vec<&str> = initial["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(values, vec!["default", "low", "medium", "high", "max"]);
+    // Switching to gpt-5 (OpenAI) swaps the advertised levels.
+    h.send(request(
+        json!(3),
+        "session/set_config_option",
+        json!({"sessionId": session_id, "configId": "model", "value": "gpt-5"}),
+    ))
+    .await;
+    let (_notes, model_reply) = h.collect().await;
+    let model_effort = effort_opt(&model_reply);
+    let values: Vec<&str> = model_effort["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(values, vec!["default", "low", "medium", "high", "xhigh"]);
+    // Setting a supported effort updates currentValue.
+    h.send(request(
+        json!(4),
+        "session/set_config_option",
+        json!({"sessionId": session_id, "configId": "effort", "value": "high"}),
+    ))
+    .await;
+    let (_notes, set_reply) = h.collect().await;
+    assert_eq!(effort_opt(&set_reply)["currentValue"], "high");
+    // "default" resets it.
+    h.send(request(
+        json!(5),
+        "session/set_config_option",
+        json!({"sessionId": session_id, "configId": "effort", "value": "default"}),
+    ))
+    .await;
+    let (_notes, reset_reply) = h.collect().await;
+    assert_eq!(effort_opt(&reset_reply)["currentValue"], "default");
+    // "max" is not supported for gpt-5.
+    h.send(request(
+        json!(6),
+        "session/set_config_option",
+        json!({"sessionId": session_id, "configId": "effort", "value": "max"}),
+    ))
+    .await;
+    let bad = h.next_response().await;
+    assert_eq!(
+        bad["error"]["code"],
+        errors::INVALID_PARAMS,
+        "unsupported effort: {bad}"
+    );
+}

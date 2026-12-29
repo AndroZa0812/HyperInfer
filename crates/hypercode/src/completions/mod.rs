@@ -40,6 +40,8 @@ pub struct CompletionContext {
     pub mcp_servers: Vec<String>,
     /// Skill names available to `/skills <name>` and `/docs <name>`.
     pub skills: Vec<String>,
+    /// Current model, used for provider-aware completions (e.g. `/effort`).
+    pub current_model: Option<String>,
     pub max_results: usize,
 }
 

@@ -294,6 +294,7 @@ pub struct CliOptions {
     pub worktree: Option<String>,
     pub max_cost_usd: Option<f64>,
     pub run_command: Option<RunCommand>,
+    pub effort: Option<hyperinfer_core::ReasoningEffort>,
 }
 
 impl Default for CliOptions {
@@ -334,6 +335,7 @@ impl Default for CliOptions {
             worktree: None,
             max_cost_usd: None,
             run_command: None,
+            effort: None,
         }
     }
 }
@@ -448,6 +450,20 @@ impl CliOptions {
                     opts.max_steps = raw
                         .parse::<usize>()
                         .map_err(|_| format!("Invalid --max-steps value: '{}'", raw))?;
+                }
+                "--effort" => {
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("Missing value for --effort".to_string());
+                    }
+                    let raw = &args[i];
+                    let effort = hyperinfer_core::ReasoningEffort::parse_str(raw).ok_or_else(|| {
+                        format!(
+                            "Invalid --effort value '{}'. Valid levels: minimal, low, medium, high, xhigh, max",
+                            raw
+                        )
+                    })?;
+                    opts.effort = Some(effort);
                 }
                 "--a2a-port" => {
                     i += 1;
@@ -915,6 +931,7 @@ OPTIONS:
         --openshell <NAME>       Run bash commands inside an NVIDIA OpenShell sandbox
         --local-url <URL>        OpenAI-compatible local endpoint (e.g. http://localhost:11434)
         --max-steps <N>          Max ReAct tool-calling iterations per turn (default: 50)
+        --effort <LEVEL>         Reasoning effort: minimal, low, medium, high, xhigh, max
         --a2a-port <PORT>        Start an A2A HTTP/SSE JSON-RPC server on 127.0.0.1:<PORT>
         --a2a-bind <ADDR>      Bind address for A2A server (default: 127.0.0.1)
         --a2a-token <TOKEN>    Bearer token for A2A auth (or set HYPERCODE_A2A_TOKEN)
@@ -1424,6 +1441,9 @@ pub fn format_redacted_config(view: &crate::config::RedactedConfigView) -> Strin
         view.compaction_model
     ));
     out.push_str(&format!("  approval_mode = {}\n", view.approval_mode));
+    if let Some(effort) = view.effort {
+        out.push_str(&format!("  effort = {}\n", effort));
+    }
     out.push_str(&format!("  local_url = {:?}\n", view.local_url));
     out.push_str(&format!("  gateway_url = {:?}\n", view.gateway_url));
     out.push_str(&format!("  custom_base_url = {:?}\n", view.custom_base_url));
@@ -1661,6 +1681,7 @@ pub async fn build_client_and_model(
             None
         },
         local_url: opts.local_url.clone(),
+        effort: opts.effort,
     };
 
     let eff = resolve_effective_config(&persisted, &cli_overrides, |key| std::env::var(key).ok())?;
@@ -2408,6 +2429,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
             None
         },
         local_url: opts.local_url.clone(),
+        effort: opts.effort,
     };
 
     // Handle models discovery subcommand
@@ -2525,6 +2547,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         compaction_model: eff.compaction_model.clone(),
         max_steps: opts.max_steps,
         approval_mode: eff.approval_mode,
+        effort: eff.effort,
         compaction: loaded_settings.compaction,
         max_cost_usd: opts.max_cost_usd,
         subagents: loaded_settings.subagents,
@@ -3004,6 +3027,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         viewport.set_completion_context(crate::completions::CompletionContext {
             workspace_root: Some(ws_context.workspace_root.clone()),
             models: vec![model.clone()],
+            current_model: Some(model.clone()),
             mcp_servers: Vec::new(),
             skills: crate::conventions::list_skills(&ws_context.workspace_root)
                 .into_iter()
@@ -3180,6 +3204,7 @@ mod tests {
             custom_base_url: None,
             endpoints: Vec::new(),
             default_endpoint: None,
+            effort: None,
             providers: RedactedProviders {
                 openai: ProviderSecretStatus {
                     configured: true,
@@ -3351,6 +3376,13 @@ mod tests {
         // Test default a2a_bind
         let opts_default = CliOptions::parse_from(["--a2a-port", "41241"]).unwrap();
         assert_eq!(opts_default.a2a_bind, "127.0.0.1");
+    }
+
+    #[test]
+    fn test_parse_effort_flag() {
+        let opts = CliOptions::parse_from(["--effort", "high"]).unwrap();
+        assert_eq!(opts.effort, Some(hyperinfer_core::ReasoningEffort::High));
+        assert!(CliOptions::parse_from(["--effort", "bogus"]).is_err());
     }
 
     #[test]

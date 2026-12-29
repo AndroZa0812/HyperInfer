@@ -848,6 +848,7 @@ mod tests {
                 source: "file",
             }],
             default_endpoint: None,
+            effort: None,
             credentials: crate::config::HyperCodeCredentials {
                 openai_api_key: None,
                 anthropic_api_key: None,
@@ -931,6 +932,7 @@ mod tests {
                 },
             ],
             default_endpoint: None,
+            effort: None,
             credentials: crate::config::HyperCodeCredentials {
                 openai_api_key: None,
                 anthropic_api_key: None,
