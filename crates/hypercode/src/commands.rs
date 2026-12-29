@@ -87,6 +87,12 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
         usage: "/approval [auto|smart|mutations|all|chat|plan]",
     },
     SlashCommandSpec {
+        name: "effort",
+        aliases: &[],
+        description: "Show or set reasoning effort level",
+        usage: "/effort [minimal|low|medium|high|xhigh|max|default]",
+    },
+    SlashCommandSpec {
         name: "mode",
         aliases: &[],
         description: "Cycle or set agent mode (build/plan/chat)",
@@ -192,6 +198,7 @@ pub enum ReplCommand {
     Approval {
         mode: Option<ApprovalMode>,
     },
+    Effort(Option<String>),
     Mode {
         mode: Option<ApprovalMode>,
     },
@@ -357,6 +364,16 @@ impl ReplCommand {
                     }
                 } else {
                     ReplCommand::Mode { mode: None }
+                }
+            }
+            "effort" => {
+                if let Some(raw) = args {
+                    if raw.split_whitespace().count() > 1 {
+                        return Some(Err("Usage: /effort [level|default]".to_string()));
+                    }
+                    ReplCommand::Effort(Some(raw.to_string()))
+                } else {
+                    ReplCommand::Effort(None)
                 }
             }
             "clear" | "c" => ReplCommand::Clear,
@@ -714,6 +731,49 @@ pub async fn execute_repl_command(
                     agent.set_approval_mode(new_mode);
                     format!("Approval mode set to: {}", new_mode.as_str())
                 }
+            };
+            (msg, false)
+        }
+        ReplCommand::Effort(raw) => {
+            let msg = match raw {
+                None => format!(
+                    "Current reasoning effort: {} (model: {})\nSupported levels for {}: {}",
+                    agent.effort().map(|e| e.as_str()).unwrap_or("default"),
+                    agent.model(),
+                    agent.model(),
+                    crate::effort::format_supported_levels(agent.model(), None)
+                ),
+                Some(raw)
+                    if raw.eq_ignore_ascii_case("default")
+                        || raw.eq_ignore_ascii_case("none")
+                        || raw.eq_ignore_ascii_case("reset")
+                        || raw.eq_ignore_ascii_case("auto") =>
+                {
+                    agent.set_effort(None);
+                    "Reasoning effort reset to default.".to_string()
+                }
+                Some(raw) => match hyperinfer_core::ReasoningEffort::parse_str(&raw) {
+                    None => format!(
+                        "Invalid reasoning effort '{}'. Supported levels for {}: {}",
+                        raw,
+                        agent.model(),
+                        crate::effort::format_supported_levels(agent.model(), None)
+                    ),
+                    Some(level)
+                        if !crate::effort::is_effort_supported(agent.model(), None, level) =>
+                    {
+                        format!(
+                            "Reasoning effort '{}' is not supported for model '{}'. Supported levels: {}",
+                            level.as_str(),
+                            agent.model(),
+                            crate::effort::format_supported_levels(agent.model(), None)
+                        )
+                    }
+                    Some(level) => {
+                        agent.set_effort(Some(level));
+                        format!("Reasoning effort set to: {}", level.as_str())
+                    }
+                },
             };
             (msg, false)
         }
@@ -1721,6 +1781,23 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_effort() {
+        assert_eq!(
+            parse_repl_command("/effort").unwrap().unwrap(),
+            ReplCommand::Effort(None)
+        );
+        assert_eq!(
+            parse_repl_command("/effort high").unwrap().unwrap(),
+            ReplCommand::Effort(Some("high".to_string()))
+        );
+        assert_eq!(
+            parse_repl_command("/effort default").unwrap().unwrap(),
+            ReplCommand::Effort(Some("default".to_string()))
+        );
+        assert!(parse_repl_command("/effort high low").unwrap().is_err());
+    }
+
+    #[test]
     fn test_filter_commands() {
         let results = filter_commands("he");
         assert!(!results.is_empty());
@@ -2375,6 +2452,55 @@ mod tests {
             }
             other => panic!("expected Memory setup, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_execute_effort() {
+        use crate::agent::{Agent, AgentConfig};
+        use crate::tool::{ToolContext, ToolRegistry};
+        use std::sync::Arc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = AgentConfig {
+            model: "gpt-5".to_string(),
+            ..Default::default()
+        };
+        let mut agent = Agent::new(
+            cfg,
+            Arc::new(SkillsDummyBackend),
+            ToolRegistry::new(),
+            ToolContext::new(tmp.path()),
+        );
+
+        let (msg, _) = execute_repl_command(&mut agent, ReplCommand::Effort(None), "test").await;
+        assert!(msg.contains("default"), "show: {msg}");
+        assert!(msg.contains("xhigh"), "show: {msg}");
+
+        let (msg, _) =
+            execute_repl_command(&mut agent, ReplCommand::Effort(Some("high".into())), "test")
+                .await;
+        assert!(msg.contains("high"), "set: {msg}");
+        assert_eq!(agent.effort(), Some(hyperinfer_core::ReasoningEffort::High));
+
+        let (msg, _) =
+            execute_repl_command(&mut agent, ReplCommand::Effort(Some("max".into())), "test").await;
+        assert!(msg.contains("not supported"), "unsupported: {msg}");
+        assert_eq!(agent.effort(), Some(hyperinfer_core::ReasoningEffort::High));
+
+        let (msg, _) = execute_repl_command(
+            &mut agent,
+            ReplCommand::Effort(Some("default".into())),
+            "test",
+        )
+        .await;
+        assert!(msg.contains("default"), "reset: {msg}");
+        assert_eq!(agent.effort(), None);
+
+        agent.set_model("gemini-2.5-pro");
+        let (msg, _) =
+            execute_repl_command(&mut agent, ReplCommand::Effort(Some("max".into())), "test").await;
+        assert!(msg.contains("not supported"), "gemini: {msg}");
+        assert!(msg.contains("minimal"), "gemini: {msg}");
     }
 
     #[test]

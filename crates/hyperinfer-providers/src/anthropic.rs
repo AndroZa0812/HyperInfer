@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use hyperinfer_core::{
     ChatChunk, ChatMessage, ChatRequest, ChatResponse, Choice, HyperInferError, MessageRole,
-    ToolCall, Usage,
+    ReasoningEffort, ToolCall, Usage,
 };
 use reqwest::Client;
 use std::pin::Pin;
@@ -246,9 +246,51 @@ pub(crate) fn build_anthropic_request_body(
         }
     }
 
+    let thinking_enabled = matches!(request.thinking_budget, Some(budget) if budget > 0);
+
     if let Some(t) = request.temperature {
-        body.insert("temperature".to_string(), serde_json::json!(t));
+        if !thinking_enabled {
+            body.insert("temperature".to_string(), serde_json::json!(t));
+        }
     }
+
+    if let Some(budget) = request.thinking_budget {
+        if budget > 0 {
+            body.insert(
+                "thinking".to_string(),
+                serde_json::json!({
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                }),
+            );
+            let current_max_tokens = body
+                .get("max_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1024);
+            if current_max_tokens <= budget as u64 {
+                body.insert(
+                    "max_tokens".to_string(),
+                    serde_json::json!(budget.saturating_add(1024)),
+                );
+            }
+        }
+    }
+
+    if let Some(effort) = request.reasoning_effort {
+        let effort_str = match effort {
+            ReasoningEffort::Minimal => "low",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+            ReasoningEffort::XHigh => "xhigh",
+            ReasoningEffort::Max => "max",
+        };
+        body.insert(
+            "output_config".to_string(),
+            serde_json::json!({ "effort": effort_str }),
+        );
+    }
+
     if let Some(stop) = &request.stop {
         body.insert("stop_sequences".to_string(), serde_json::json!(stop));
     }
@@ -983,5 +1025,44 @@ mod tests {
         // No cache_control on message content
         let last_msg = &body["messages"][0];
         assert_eq!(last_msg["content"], "Read Cargo.toml");
+    }
+
+    #[test]
+    fn test_anthropic_no_thinking_or_output_config_when_none() {
+        let req = ChatRequest {
+            model: "claude-sonnet-4-20250514".to_string(),
+            messages: vec![ChatMessage::user("Hello")],
+            temperature: Some(0.7),
+            reasoning_effort: None,
+            thinking_budget: None,
+            ..Default::default()
+        };
+
+        let (_s, _m, body) = build_anthropic_request_body(&req, false);
+
+        assert_eq!(body.get("thinking"), None);
+        assert_eq!(body.get("output_config"), None);
+        assert_eq!(body["temperature"], 0.7);
+    }
+
+    #[test]
+    fn test_anthropic_reasoning_effort_and_thinking_budget() {
+        let req = ChatRequest {
+            model: "claude-sonnet-4-20250514".to_string(),
+            messages: vec![ChatMessage::user("Hello")],
+            temperature: Some(0.7),
+            max_tokens: Some(1024),
+            reasoning_effort: Some(ReasoningEffort::High),
+            thinking_budget: Some(2048),
+            ..Default::default()
+        };
+
+        let (_s, _m, body) = build_anthropic_request_body(&req, false);
+
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["thinking"]["budget_tokens"], 2048);
+        assert_eq!(body["output_config"]["effort"], "high");
+        assert_eq!(body["max_tokens"], 3072);
+        assert_eq!(body.get("temperature"), None);
     }
 }

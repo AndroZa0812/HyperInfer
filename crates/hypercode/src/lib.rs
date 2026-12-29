@@ -8,6 +8,7 @@ pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod conventions;
+pub mod effort;
 pub mod gates;
 pub mod gateway;
 pub mod hooks;
@@ -34,6 +35,10 @@ pub use conventions::{
     HookDescriptor, HypercodeConventions, SkillDescriptor, SkillListing, SkillSource,
     BUILTIN_SKILLS, HYPERCODE_CONVENTIONS_DOCS,
 };
+pub use effort::{
+    format_supported_levels, is_effort_supported, is_self_hosted_model, resolve_self_hosted_quotas,
+    supported_effort_levels_for_model,
+};
 pub use gates::{
     format_repair_prompt, load_gates_from_workspace, run_all_gates, run_gate, GateResult,
     GatesFile, VerificationGate,
@@ -43,6 +48,7 @@ pub use gateway::{
     GatewayModelEntry, GatewayStatus, RolePreset, TrajectorySyncEvent, TrajectorySyncPayload,
 };
 pub use hooks::{HookDefinition, HookEvent, HookMatcher, HookOutcome, HookPayload, HookRunner};
+pub use hyperinfer_core::ReasoningEffort;
 pub use init::{generate_project_instructions, InitResult};
 pub use models::{
     discover_models, discover_models_detailed, discover_models_from_config, filter_models,

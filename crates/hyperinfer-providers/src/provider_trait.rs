@@ -47,6 +47,8 @@ pub trait LlmProvider: dyn_clone::DynClone + Send + Sync {
             tool_choice: None,
             response_format: None,
             prompt_caching: None,
+            reasoning_effort: None,
+            thinking_budget: None,
         };
         self.chat(&request, api_key).await?;
         Ok(())

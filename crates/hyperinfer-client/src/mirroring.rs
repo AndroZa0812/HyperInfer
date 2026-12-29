@@ -222,6 +222,8 @@ mod tests {
             tool_choice: None,
             response_format: None,
             prompt_caching: None,
+            reasoning_effort: None,
+            thinking_budget: None,
         };
 
         maybe_mirror(handle, registry, router, config, "key".to_string(), request);
@@ -248,6 +250,8 @@ mod tests {
             tool_choice: None,
             response_format: None,
             prompt_caching: None,
+            reasoning_effort: None,
+            thinking_budget: None,
         };
 
         maybe_mirror(handle, registry, router, config, "key".to_string(), request);
@@ -276,6 +280,8 @@ mod tests {
             tool_choice: None,
             response_format: None,
             prompt_caching: None,
+            reasoning_effort: None,
+            thinking_budget: None,
         };
 
         maybe_mirror(handle, registry, router, config, "key".to_string(), request);
@@ -321,6 +327,8 @@ mod tests {
             tool_choice: None,
             response_format: None,
             prompt_caching: None,
+            reasoning_effort: None,
+            thinking_budget: None,
         };
 
         maybe_mirror(handle, registry, router, config, "key".to_string(), request);

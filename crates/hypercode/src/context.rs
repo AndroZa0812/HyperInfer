@@ -917,6 +917,8 @@ pub async fn compact_history_with_llm_usage(
         tool_choice: None,
         response_format: None,
         prompt_caching: None,
+        reasoning_effort: None,
+        thinking_budget: None,
     };
 
     let resp = backend.chat(api_key_id, sum_request).await?;

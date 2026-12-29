@@ -9,6 +9,7 @@ fn ctx() -> CompletionContext {
         models: vec!["gpt-4".into(), "claude-3".into()],
         mcp_servers: vec!["fs".into(), "web".into()],
         skills: Vec::new(),
+        current_model: None,
         max_results: 0,
     }
 }
@@ -230,6 +231,48 @@ fn apply_completion_utf8_safety() {
     assert!(new_input.starts_with("héllo "));
     assert!(new_input.contains("@src/main.rs"));
     assert_eq!(new_cursor, new_input.chars().count());
+}
+
+#[test]
+fn effort_completion_is_provider_aware() {
+    let mut c = ctx();
+    c.current_model = Some("gemini-2.5-pro".into());
+    let labels: Vec<String> = complete("/effort ", 8, &c)
+        .into_iter()
+        .map(|x| x.label)
+        .collect();
+    assert!(labels.contains(&"minimal".to_string()), "got: {labels:?}");
+    assert!(labels.contains(&"default".to_string()), "got: {labels:?}");
+    assert!(!labels.contains(&"max".to_string()), "got: {labels:?}");
+
+    c.current_model = Some("claude-sonnet-4".into());
+    let labels: Vec<String> = complete("/effort ", 8, &c)
+        .into_iter()
+        .map(|x| x.label)
+        .collect();
+    assert!(labels.contains(&"max".to_string()), "got: {labels:?}");
+    assert!(!labels.contains(&"minimal".to_string()), "got: {labels:?}");
+
+    c.current_model = Some("gpt-5".into());
+    let labels: Vec<String> = complete("/effort ", 8, &c)
+        .into_iter()
+        .map(|x| x.label)
+        .collect();
+    assert!(labels.contains(&"xhigh".to_string()), "got: {labels:?}");
+    assert!(!labels.contains(&"max".to_string()), "got: {labels:?}");
+    assert!(!labels.contains(&"minimal".to_string()), "got: {labels:?}");
+
+    let keys: Vec<String> = complete("/config set ", 12, &c)
+        .into_iter()
+        .map(|x| x.label)
+        .collect();
+    assert!(keys.contains(&"effort".to_string()), "got: {keys:?}");
+    let vals: Vec<String> = complete("/config set effort ", 20, &c)
+        .into_iter()
+        .map(|x| x.label)
+        .collect();
+    assert!(vals.contains(&"xhigh".to_string()), "got: {vals:?}");
+    assert!(!vals.contains(&"max".to_string()), "got: {vals:?}");
 }
 
 #[test]

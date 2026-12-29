@@ -84,6 +84,8 @@ pub fn request_from_py(_py: Python<'_>, obj: Py<PyAny>) -> PyResult<ChatRequest>
         tool_choice: None,
         response_format: None,
         prompt_caching: None,
+        reasoning_effort: None,
+        thinking_budget: None,
     })
 }
 

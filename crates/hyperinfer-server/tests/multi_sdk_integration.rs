@@ -339,6 +339,8 @@ async fn test_deployment_mutators_applied_on_select() {
         tool_choice: None,
         response_format: None,
         prompt_caching: None,
+        reasoning_effort: None,
+        thinking_budget: None,
     };
     mutators.apply_to_request(&mut req);
     assert_eq!(req.model, "gpt-4o-mini-2024-07-18");

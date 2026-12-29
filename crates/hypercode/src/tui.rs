@@ -1197,6 +1197,7 @@ impl TuiViewport {
                 models: Vec::new(),
                 mcp_servers: Vec::new(),
                 skills: Vec::new(),
+                current_model: None,
                 max_results: 20,
             },
             completion_candidates: Vec::new(),
@@ -5219,6 +5220,7 @@ mod tests {
             models: Vec::new(),
             mcp_servers: Vec::new(),
             skills: Vec::new(),
+            current_model: None,
             max_results: 20,
         });
 

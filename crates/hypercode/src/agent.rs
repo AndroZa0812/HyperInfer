@@ -384,6 +384,8 @@ pub struct AgentConfig {
     pub max_steps: usize,
     pub temperature: Option<f64>,
     pub max_tokens: Option<u32>,
+    /// Reasoning effort level requested from the model, if any.
+    pub effort: Option<hyperinfer_core::ReasoningEffort>,
     pub approval_mode: ApprovalMode,
     pub compaction: CompactionConfig,
     pub hook_runner: Option<Arc<HookRunner>>,
@@ -422,7 +424,8 @@ impl Default for AgentConfig {
             .to_string(),
             max_steps: 50,
             temperature: Some(0.0),
-            max_tokens: Some(4096),
+            max_tokens: Some(16384),
+            effort: None,
             approval_mode: ApprovalMode::SmartSandbox,
             compaction: CompactionConfig::default(),
             hook_runner: None,
@@ -451,6 +454,40 @@ impl AgentConfig {
             &self.model
         }
     }
+}
+
+/// Maximum number of retries after an empty (thinking-overflow) response
+/// within a single step before giving up on the step.
+const MAX_EMPTY_OUTPUT_RETRIES: usize = 2;
+
+/// Steering message appended (only to the retry request, never to
+/// `self.history`) when a response came back empty after exhausting its
+/// thinking/output token quota.
+const THINKING_OVERFLOW_STEERING_MSG: &str = "Your previous response exhausted its thinking/output token quota without producing visible output or a tool call. Keep reasoning brief and immediately emit your final response or tool call now.";
+
+/// Resolve per-step effort parameters for a request.
+///
+/// Returns `(reasoning_effort, thinking_budget, max_tokens)`. For
+/// self-hosted models with an effort set, the effort's thinking budget and
+/// output quota override the configured `max_tokens`; otherwise the
+/// configured `max_tokens` is used unchanged.
+fn resolve_step_effort_params(
+    model: &str,
+    effort: Option<hyperinfer_core::ReasoningEffort>,
+    configured_max_tokens: Option<u32>,
+) -> (
+    Option<hyperinfer_core::ReasoningEffort>,
+    Option<u32>,
+    Option<u32>,
+) {
+    if let Some(e) = effort {
+        if crate::effort::is_self_hosted_model(model, None) {
+            let (thinking_budget, quota_max_tokens) = crate::effort::resolve_self_hosted_quotas(e);
+            return (Some(e), thinking_budget, quota_max_tokens);
+        }
+        return (Some(e), None, configured_max_tokens);
+    }
+    (None, None, configured_max_tokens)
 }
 
 /// Summary returned when `Agent::run_turn` completes.
@@ -799,6 +836,14 @@ impl Agent {
 
     pub fn max_cost_usd(&self) -> Option<f64> {
         self.config.max_cost_usd
+    }
+
+    pub fn effort(&self) -> Option<hyperinfer_core::ReasoningEffort> {
+        self.config.effort
+    }
+
+    pub fn set_effort(&mut self, effort: Option<hyperinfer_core::ReasoningEffort>) {
+        self.config.effort = effort;
     }
 
     pub fn set_verification_gates(&mut self, gates: Vec<crate::gates::VerificationGate>) {
@@ -1629,89 +1674,169 @@ impl Agent {
             });
 
             let tool_defs = self.tool_defs_for_current_mode();
-            let request = ChatRequest {
-                model: step_model.clone(),
-                messages: self.history.clone(),
-                temperature: self.config.temperature,
-                max_tokens: self.config.max_tokens,
-                stream: Some(true),
-                stop: None,
-                tools: tool_defs.clone(),
-                tool_choice: None,
-                response_format: None,
-                prompt_caching: Some(true),
-            };
-
-            // Stream the response, racing against cancellation
-            let stream = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
-                res = self.backend.chat_stream(&self.config.api_key_id, request) => res?,
-            };
-
-            let mut full_content = String::new();
-            let mut tool_calls: Vec<ToolCall> = Vec::new();
-            let mut stream_usage = None;
-            let mut emitted_thinking = false;
-
-            let mut stream = stream;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        return Err(AgentError::Cancelled);
+            let mut attempt_effort = self.config.effort;
+            // Retry empty (thinking-overflow) responses with stepped-down
+            // effort and a steering message, without polluting history.
+            let mut attempt = 0usize;
+            let (full_content, tool_calls) = loop {
+                if cancel.is_cancelled() {
+                    return Err(AgentError::Cancelled);
+                }
+                if attempt > 0 {
+                    attempt_effort = match attempt_effort {
+                        Some(e) => e
+                            .step_down()
+                            .or(Some(hyperinfer_core::ReasoningEffort::Minimal)),
+                        None => Some(hyperinfer_core::ReasoningEffort::Low),
+                    };
+                }
+                let (reasoning_effort, thinking_budget, mut step_max_tokens) =
+                    resolve_step_effort_params(&step_model, attempt_effort, self.config.max_tokens);
+                // On retry, preserve max_tokens headroom: a stepped-down
+                // effort's smaller quota must not shrink the output cap.
+                if attempt > 0 {
+                    if let (Some(m), Some(cfg_m)) = (step_max_tokens, self.config.max_tokens) {
+                        step_max_tokens = Some(m.max(cfg_m));
                     }
-                    chunk_result = stream.next() => {
-                        match chunk_result {
-                            Some(Ok(chunk)) => {
-                                if !chunk.delta.is_empty() {
-                                    if !emitted_thinking {
-                                        emitted_thinking = true;
-                                        self.event_sink.on_event(&AgentEvent::PhaseChanged {
-                                            phase: AgentPhase::Thinking,
-                                            detail: None,
+                }
+                let mut request_messages = self.history.clone();
+                if attempt > 0 {
+                    // Local only: never push into self.history so the
+                    // steering message can never leak into persisted history.
+                    request_messages.push(ChatMessage::user(THINKING_OVERFLOW_STEERING_MSG));
+                }
+                let request = ChatRequest {
+                    model: step_model.clone(),
+                    messages: request_messages,
+                    temperature: self.config.temperature,
+                    max_tokens: step_max_tokens,
+                    stream: Some(true),
+                    stop: None,
+                    tools: tool_defs.clone(),
+                    tool_choice: None,
+                    response_format: None,
+                    prompt_caching: Some(true),
+                    reasoning_effort,
+                    thinking_budget,
+                };
+
+                // Stream the response, racing against cancellation
+                let stream = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                    res = self.backend.chat_stream(&self.config.api_key_id, request) => res?,
+                };
+
+                let mut full_content = String::new();
+                let mut tool_calls: Vec<ToolCall> = Vec::new();
+                let mut stream_usage = None;
+                let mut emitted_thinking = false;
+                let mut last_finish_reason: Option<String> = None;
+
+                let mut stream = stream;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(AgentError::Cancelled);
+                        }
+                        chunk_result = stream.next() => {
+                            match chunk_result {
+                                Some(Ok(chunk)) => {
+                                    if !chunk.delta.is_empty() {
+                                        if !emitted_thinking {
+                                            emitted_thinking = true;
+                                            self.event_sink.on_event(&AgentEvent::PhaseChanged {
+                                                phase: AgentPhase::Thinking,
+                                                detail: None,
+                                            });
+                                        }
+                                        full_content.push_str(&chunk.delta);
+                                        self.event_sink.on_event(&AgentEvent::AssistantDelta {
+                                            text: chunk.delta.clone(),
                                         });
                                     }
-                                    full_content.push_str(&chunk.delta);
-                                    self.event_sink.on_event(&AgentEvent::AssistantDelta {
-                                        text: chunk.delta.clone(),
-                                    });
+                                    if let Some(tcs) = chunk.tool_calls {
+                                        tool_calls.extend(tcs);
+                                    }
+                                    if chunk.usage.is_some() {
+                                        stream_usage = chunk.usage;
+                                    }
+                                    if chunk.finish_reason.is_some() {
+                                        last_finish_reason = chunk.finish_reason;
+                                    }
                                 }
-                                if let Some(tcs) = chunk.tool_calls {
-                                    tool_calls.extend(tcs);
-                                }
-                                if chunk.usage.is_some() {
-                                    stream_usage = chunk.usage;
-                                }
+                                Some(Err(e)) => return Err(AgentError::Llm(e)),
+                                None => break,
                             }
-                            Some(Err(e)) => return Err(AgentError::Llm(e)),
-                            None => break,
                         }
                     }
                 }
-            }
 
-            let usage = stream_usage.unwrap_or_default();
-            total_usage.input_tokens += usage.input_tokens;
-            total_usage.output_tokens += usage.output_tokens;
-            if let Some(cr) = usage.cache_read_tokens {
-                total_usage.cache_read_tokens = Some(
-                    total_usage
-                        .cache_read_tokens
-                        .unwrap_or(0)
-                        .saturating_add(cr),
+                let usage = stream_usage.unwrap_or_default();
+                total_usage.input_tokens += usage.input_tokens;
+                total_usage.output_tokens += usage.output_tokens;
+                if let Some(cr) = usage.cache_read_tokens {
+                    total_usage.cache_read_tokens = Some(
+                        total_usage
+                            .cache_read_tokens
+                            .unwrap_or(0)
+                            .saturating_add(cr),
+                    );
+                }
+                if let Some(cc) = usage.cache_creation_tokens {
+                    total_usage.cache_creation_tokens = Some(
+                        total_usage
+                            .cache_creation_tokens
+                            .unwrap_or(0)
+                            .saturating_add(cc),
+                    );
+                }
+                self.token_accounting.record_usage_for_model(
+                    &step_model,
+                    &usage,
+                    self.history.len(),
                 );
-            }
-            if let Some(cc) = usage.cache_creation_tokens {
-                total_usage.cache_creation_tokens = Some(
-                    total_usage
-                        .cache_creation_tokens
-                        .unwrap_or(0)
-                        .saturating_add(cc),
-                );
-            }
-            self.token_accounting
-                .record_usage_for_model(&step_model, &usage, self.history.len());
+
+                let is_empty_output = full_content.trim().is_empty() && tool_calls.is_empty();
+                if is_empty_output {
+                    if attempt < MAX_EMPTY_OUTPUT_RETRIES {
+                        tracing::warn!(
+                                step,
+                                attempt,
+                                finish_reason = last_finish_reason.as_deref(),
+                                effort = attempt_effort.map(|e| e.as_str()),
+                                "Empty assistant output (possible thinking/output token quota exhaustion); retrying with stepped-down effort"
+                            );
+                        attempt += 1;
+                        continue;
+                    }
+                    // Retries exhausted: do not push an empty assistant
+                    // message to history; surface a clear warning instead.
+                    let warning = format!(
+                            "The model exhausted its thinking/output token quota across {} attempt(s) (last finish_reason: {}) without producing visible output or a tool call. Try lowering the reasoning effort (e.g. /effort low) or increasing max_tokens and retry.",
+                            attempt + 1,
+                            last_finish_reason.as_deref().unwrap_or("unknown")
+                        );
+                    self.event_sink.on_event(&AgentEvent::AssistantResponse {
+                        content: warning.clone(),
+                        tool_calls: Vec::new(),
+                    });
+                    self.event_sink.on_event(&AgentEvent::TurnCompleted {
+                        final_response: warning.clone(),
+                        steps_taken: step,
+                        total_usage: total_usage.clone(),
+                    });
+                    return Ok(TurnOutcome {
+                        final_response: warning,
+                        steps_taken: step,
+                        tool_calls_executed,
+                        total_usage,
+                        gate_results: Vec::new(),
+                    });
+                }
+                break (full_content, tool_calls);
+            };
 
             let assistant_msg = if tool_calls.is_empty() {
                 ChatMessage::assistant(full_content.clone())
@@ -3067,6 +3192,123 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, AgentEvent::SteerDiscarded { count: 1 })));
+    }
+
+    /// Records full requests; returns empty/"length" on first call (or always),
+    /// then a valid final answer.
+    struct EmptyOutputBackend {
+        requests: Arc<Mutex<Vec<ChatRequest>>>,
+        call: Mutex<usize>,
+        always_empty: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatBackend for EmptyOutputBackend {
+        async fn chat(&self, _k: &str, _r: ChatRequest) -> Result<ChatResponse, HyperInferError> {
+            Err(HyperInferError::Config(std::io::Error::other(
+                "chat() not implemented",
+            )))
+        }
+        async fn chat_stream(
+            &self,
+            _k: &str,
+            request: ChatRequest,
+        ) -> Result<ChatStream, HyperInferError> {
+            let idx = {
+                let mut c = self.call.lock().unwrap();
+                let i = *c;
+                *c += 1;
+                i
+            };
+            self.requests.lock().unwrap().push(request);
+            let (delta, finish) = if self.always_empty || idx == 0 {
+                (String::new(), Some("length".to_string()))
+            } else {
+                ("Recovered answer.".to_string(), Some("stop".to_string()))
+            };
+            Ok(Box::pin(futures::stream::iter(vec![Ok(ChatChunk {
+                id: format!("chunk-{idx}"),
+                model: "mock-model".into(),
+                delta,
+                tool_calls: None,
+                finish_reason: finish,
+                usage: None,
+            })])))
+        }
+    }
+
+    fn empty_output_agent(backend: Arc<EmptyOutputBackend>) -> Agent {
+        Agent::new(
+            AgentConfig {
+                model: "mock-model".into(),
+                effort: Some(hyperinfer_core::ReasoningEffort::High),
+                ..Default::default()
+            },
+            backend,
+            ToolRegistry::new(),
+            ToolContext::new(std::env::temp_dir()),
+        )
+    }
+
+    fn assert_no_steering_or_empty_assistant(agent: &Agent) {
+        assert!(!agent
+            .history()
+            .iter()
+            .any(|m| m.content == THINKING_OVERFLOW_STEERING_MSG));
+        assert!(!agent
+            .history()
+            .iter()
+            .any(|m| m.role == hyperinfer_core::MessageRole::Assistant
+                && m.content.trim().is_empty()));
+    }
+
+    #[tokio::test]
+    async fn test_empty_output_retries_with_stepped_down_effort() {
+        let backend = Arc::new(EmptyOutputBackend {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            call: Mutex::new(0),
+            always_empty: false,
+        });
+        let mut agent = empty_output_agent(backend.clone());
+        let outcome = agent.run_turn("hello").await.unwrap();
+        assert_eq!(outcome.final_response, "Recovered answer.");
+        let requests = backend.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].reasoning_effort,
+            Some(hyperinfer_core::ReasoningEffort::High)
+        );
+        assert_eq!(
+            requests[1].reasoning_effort,
+            Some(hyperinfer_core::ReasoningEffort::Medium)
+        );
+        assert!(requests[1]
+            .messages
+            .iter()
+            .any(|m| m.content == THINKING_OVERFLOW_STEERING_MSG));
+        assert!(!requests[0]
+            .messages
+            .iter()
+            .any(|m| m.content == THINKING_OVERFLOW_STEERING_MSG));
+        drop(requests);
+        assert_no_steering_or_empty_assistant(&agent);
+    }
+
+    #[tokio::test]
+    async fn test_empty_output_retries_exhausted_warns() {
+        let backend = Arc::new(EmptyOutputBackend {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            call: Mutex::new(0),
+            always_empty: true,
+        });
+        let mut agent = empty_output_agent(backend.clone());
+        let outcome = agent.run_turn("hello").await.unwrap();
+        assert_eq!(backend.requests.lock().unwrap().len(), 3);
+        assert!(outcome
+            .final_response
+            .contains("thinking/output token quota"));
+        assert!(outcome.final_response.contains("/effort"));
+        assert_no_steering_or_empty_assistant(&agent);
     }
 }
 

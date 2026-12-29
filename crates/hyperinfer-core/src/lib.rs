@@ -58,8 +58,9 @@ pub use traits::{
 };
 pub use types::{
     ChatChunk, ChatMessage, ChatRequest, ChatResponse, Choice, Config, ContentPart,
-    CreateDeploymentRequest, Deployment, ImageUrl, MessageRole, Provider, RoutingConfig,
-    RoutingRule, ToolCall, ToolDefinition, UpdateRoutingConfigRequest, Usage, UsageRecord,
+    CreateDeploymentRequest, Deployment, ImageUrl, MessageRole, Provider, ReasoningEffort,
+    RoutingConfig, RoutingRule, ToolCall, ToolDefinition, UpdateRoutingConfigRequest, Usage,
+    UsageRecord,
 };
 
 /// SHA-256 hash of a key, returned as a hex string.
