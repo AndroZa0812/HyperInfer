@@ -101,8 +101,8 @@ pub static SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "resume",
         aliases: &[],
-        description: "List or resume a saved session",
-        usage: "/resume [id|prefix|latest]",
+        description: "List or resume a saved session by title, keyword, index, or ID",
+        usage: "/resume [title|keywords|N|id|latest]",
     },
     SlashCommandSpec {
         name: "init",
@@ -750,70 +750,8 @@ pub async fn execute_repl_command(
             (result, false)
         }
         ReplCommand::Resume { target } => {
-            let store = agent.session_store().cloned().map(Ok).unwrap_or_else(|| {
-                crate::session::SessionStore::open_default().map(std::sync::Arc::new)
-            });
-            let store = match store {
-                Ok(s) => s,
-                Err(e) => return (format!("Failed to open session store: {}", e), false),
-            };
-            let ws = agent.workspace_root().to_string_lossy().to_string();
-
-            if target.is_none() {
-                let sessions = match store.list_sessions(Some(&ws), Some(15)) {
-                    Ok(s) if !s.is_empty() => s,
-                    _ => match store.list_sessions(None, Some(15)) {
-                        Ok(s) => s,
-                        Err(e) => return (format!("Failed to list sessions: {}", e), false),
-                    },
-                };
-                if sessions.is_empty() {
-                    return ("No saved sessions found.".to_string(), false);
-                }
-                let mut msg = "Recent sessions:\n".to_string();
-                for s in &sessions {
-                    let id_prefix = &s.id[..8.min(s.id.len())];
-                    let status = s.status.as_str();
-                    msg.push_str(&format!(
-                        "  {} | {} | {} | {} msgs | {}\n",
-                        id_prefix,
-                        s.updated_at.format("%Y-%m-%d %H:%M"),
-                        status,
-                        s.message_count,
-                        s.prompt_preview
-                    ));
-                }
-                msg.push_str("Use /resume <id> to resume a session.");
-                return (msg, false);
-            }
-
-            let target = target.unwrap();
-            let session = match store.find_by_prefix(&target, Some(&ws)) {
-                Ok(Some(s)) => s,
-                Ok(None) => match store.find_by_prefix(&target, None) {
-                    Ok(Some(s)) => s,
-                    Ok(None) => return (format!("No session found matching '{}'", target), false),
-                    Err(e) => return (format!("Failed to find session: {}", e), false),
-                },
-                Err(e) => return (format!("Failed to find session: {}", e), false),
-            };
-
-            match agent.resume_from_store(&store, &session.id) {
-                Ok(step) => {
-                    agent.set_session_store(Some(store), Some(session.id.clone()));
-                    let id_prefix = &session.id[..8.min(session.id.len())];
-                    (
-                        format!(
-                            "Resumed session {} (step {}, {} messages)",
-                            id_prefix,
-                            step,
-                            agent.history().len()
-                        ),
-                        false,
-                    )
-                }
-                Err(e) => (format!("Failed to resume session: {}", e), false),
-            }
+            let (msg, _) = execute_resume(agent, target);
+            (msg, false)
         }
         ReplCommand::Init { force } => {
             let msg =
@@ -1607,6 +1545,291 @@ fn run_git(root: &std::path::Path, args: &[&str]) -> String {
     }
 }
 
+/// Format a clean, terminal-safe single-line display title (stripping control
+/// characters and collapsing whitespace).
+fn sanitize_display_title(raw: &str) -> String {
+    let stripped: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let single_line: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let char_count = single_line.chars().count();
+    if char_count > 72 {
+        let prefix: String = single_line.chars().take(71).collect();
+        format!("{}…", prefix)
+    } else {
+        single_line
+    }
+}
+
+/// Format a clean single-line display title for a saved session.
+pub(crate) fn session_display_title(s: &crate::session::SessionListEntry) -> String {
+    let raw_title = s.title.trim();
+    let raw_preview = s.prompt_preview.trim();
+    let chosen = if !raw_title.is_empty()
+        && !raw_title.eq_ignore_ascii_case("untitled")
+        && !raw_title.eq_ignore_ascii_case("new session")
+    {
+        raw_title
+    } else if !raw_preview.is_empty() {
+        raw_preview
+    } else if !raw_title.is_empty() {
+        raw_title
+    } else {
+        "(untitled session)"
+    };
+    let clean = sanitize_display_title(chosen);
+    if clean.is_empty() {
+        "(untitled session)".to_string()
+    } else {
+        clean
+    }
+}
+
+/// List recent sessions for `ws`, falling back to global sessions when the
+/// workspace has none yet.
+pub(crate) fn list_resumable_sessions(
+    store: &crate::session::SessionStore,
+    ws: &str,
+    limit: usize,
+) -> Result<Vec<crate::session::SessionListEntry>, crate::session::SessionError> {
+    match store.list_sessions(Some(ws), Some(limit)) {
+        Ok(s) if !s.is_empty() => Ok(s),
+        _ => store.list_sessions(None, Some(limit)),
+    }
+}
+
+/// Build `/resume ` completion candidates for a specific workspace only (no
+/// global fallback — safe for web completion endpoints).
+pub(crate) fn build_workspace_session_completions(
+    store: &crate::session::SessionStore,
+    ws: &str,
+) -> Vec<crate::completions::SessionCompletion> {
+    let Ok(sessions) = store.list_sessions(Some(ws), Some(50)) else {
+        return Vec::new();
+    };
+    sessions
+        .iter()
+        .map(|s| {
+            let id_prefix: String = s.id.chars().take(8).collect();
+            crate::completions::SessionCompletion {
+                title: session_display_title(s),
+                meta: format!(
+                    "{} · {} · {} msgs",
+                    id_prefix,
+                    s.updated_at.format("%Y-%m-%d %H:%M"),
+                    s.message_count
+                ),
+                id_prefix,
+            }
+        })
+        .collect()
+}
+
+/// Build `/resume ` completion candidates (newest first, labeled by title).
+pub(crate) fn build_session_completions(
+    store: &crate::session::SessionStore,
+    ws: &str,
+) -> Vec<crate::completions::SessionCompletion> {
+    let Ok(sessions) = list_resumable_sessions(store, ws, 50) else {
+        return Vec::new();
+    };
+    sessions
+        .iter()
+        .map(|s| {
+            let id_prefix: String = s.id.chars().take(8).collect();
+            crate::completions::SessionCompletion {
+                title: session_display_title(s),
+                meta: format!(
+                    "{} · {} · {} msgs",
+                    id_prefix,
+                    s.updated_at.format("%Y-%m-%d %H:%M"),
+                    s.message_count
+                ),
+                id_prefix,
+            }
+        })
+        .collect()
+}
+
+fn format_session_list(
+    header: &str,
+    sessions: &[crate::session::SessionListEntry],
+    footer: &str,
+    numbered: bool,
+) -> String {
+    let mut msg = format!("{}\n", header);
+    for (idx, s) in sessions.iter().enumerate() {
+        let id_prefix: String = s.id.chars().take(8).collect();
+        let title = session_display_title(s);
+        if numbered {
+            msg.push_str(&format!(
+                "  {}. {}  [{} · {} · {} msgs]\n",
+                idx + 1,
+                title,
+                id_prefix,
+                s.updated_at.format("%Y-%m-%d %H:%M"),
+                s.message_count
+            ));
+        } else {
+            msg.push_str(&format!(
+                "  - {}  [{} · {} · {} msgs]\n",
+                title,
+                id_prefix,
+                s.updated_at.format("%Y-%m-%d %H:%M"),
+                s.message_count
+            ));
+        }
+    }
+    msg.push_str(footer);
+    msg
+}
+
+fn matches_session_keywords(s: &crate::session::SessionListEntry, keywords: &[String]) -> bool {
+    let title_lower = s.title.to_lowercase();
+    let preview_lower = s.prompt_preview.to_lowercase();
+    keywords
+        .iter()
+        .all(|kw| title_lower.contains(kw) || preview_lower.contains(kw))
+}
+
+/// Execute `/resume [title|keywords|N|id|latest]`.
+/// Returns `(output_message, did_resume)` so TUI callers know when to rebuild
+/// the visible transcript from the resumed agent history.
+pub(crate) fn execute_resume(agent: &mut Agent, target: Option<String>) -> (String, bool) {
+    let store =
+        agent.session_store().cloned().map(Ok).unwrap_or_else(|| {
+            crate::session::SessionStore::open_default().map(std::sync::Arc::new)
+        });
+    let store = match store {
+        Ok(s) => s,
+        Err(e) => return (format!("Failed to open session store: {}", e), false),
+    };
+    let ws = agent.workspace_root().to_string_lossy().to_string();
+
+    let Some(raw_target) = target
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+    else {
+        let sessions = match list_resumable_sessions(&store, &ws, 15) {
+            Ok(s) => s,
+            Err(e) => return (format!("Failed to list sessions: {}", e), false),
+        };
+        if sessions.is_empty() {
+            return ("No saved sessions found.".to_string(), false);
+        }
+        return (
+            format_session_list(
+                "Recent sessions:",
+                &sessions,
+                "Use /resume <title|keywords|N|id|latest> to resume a session.",
+                true,
+            ),
+            false,
+        );
+    };
+
+    // 1. Resolve session ID via: "latest", short 1-based numeric index (<8 digits),
+    // ID prefix (including 8-char all-digit prefixes), or workspace-scoped title/keyword search.
+    let resolved: Option<(String, String)> = if raw_target.eq_ignore_ascii_case("latest") {
+        match list_resumable_sessions(&store, &ws, 1) {
+            Ok(list) => list
+                .into_iter()
+                .next()
+                .map(|s| (s.id.clone(), session_display_title(&s))),
+            Err(e) => return (format!("Failed to list sessions: {}", e), false),
+        }
+    } else if let Some(n) = raw_target
+        .parse::<usize>()
+        .ok()
+        .filter(|_| raw_target.len() < 8)
+    {
+        let sessions = match list_resumable_sessions(&store, &ws, 100) {
+            Ok(s) => s,
+            Err(e) => return (format!("Failed to list sessions: {}", e), false),
+        };
+        if n >= 1 && n <= sessions.len() {
+            let s = &sessions[n - 1];
+            Some((s.id.clone(), session_display_title(s)))
+        } else {
+            return (
+                format!(
+                    "Invalid session index {}. Available: 1-{}",
+                    n,
+                    sessions.len()
+                ),
+                false,
+            );
+        }
+    } else if let Ok(Some(s)) = store.find_by_prefix(&raw_target, Some(&ws)) {
+        Some((s.id.clone(), sanitize_display_title(&s.title)))
+    } else if let Ok(Some(s)) = store.find_by_prefix(&raw_target, None) {
+        Some((s.id.clone(), sanitize_display_title(&s.title)))
+    } else {
+        let sessions = match list_resumable_sessions(&store, &ws, 100) {
+            Ok(s) => s,
+            Err(e) => return (format!("Failed to list sessions: {}", e), false),
+        };
+        let keywords: Vec<String> = raw_target
+            .split_whitespace()
+            .map(|k| k.to_lowercase())
+            .collect();
+        let matches: Vec<crate::session::SessionListEntry> = sessions
+            .into_iter()
+            .filter(|s| matches_session_keywords(s, &keywords))
+            .collect();
+        match matches.len() {
+            0 => None,
+            1 => {
+                let s = &matches[0];
+                Some((s.id.clone(), session_display_title(s)))
+            }
+            _ => {
+                let shown = &matches[..matches.len().min(15)];
+                return (
+                    format_session_list(
+                        &format!("Multiple sessions match '{}':", raw_target),
+                        shown,
+                        "Narrow your keywords or use /resume <id> to pick one.",
+                        false,
+                    ),
+                    false,
+                );
+            }
+        }
+    };
+
+    let Some((session_id, display_title)) = resolved else {
+        return (
+            format!("No session found matching '{}'.", raw_target),
+            false,
+        );
+    };
+
+    match agent.resume_from_store(&store, &session_id) {
+        Ok(step) => {
+            agent.set_session_store(Some(store), Some(session_id.clone()));
+            let id_prefix: String = session_id.chars().take(8).collect();
+            let title_part = if display_title.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", display_title.trim())
+            };
+            (
+                format!(
+                    "Resumed session {}{} (step {}, {} messages)",
+                    id_prefix,
+                    title_part,
+                    step,
+                    agent.history().len()
+                ),
+                true,
+            )
+        }
+        Err(e) => (format!("Failed to resume session: {}", e), false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2392,5 +2615,131 @@ mod tests {
         assert!(output.contains("repo_id:"));
         assert!(output.contains("/config set memory."));
         assert!(output.contains("/memory reindex"));
+    }
+
+    #[test]
+    fn test_execute_resume_by_title_keywords_and_index() {
+        struct DummyClient;
+        #[async_trait::async_trait]
+        impl crate::ChatBackend for DummyClient {
+            async fn chat(
+                &self,
+                _key: &str,
+                _request: hyperinfer_core::ChatRequest,
+            ) -> Result<hyperinfer_core::ChatResponse, hyperinfer_core::HyperInferError>
+            {
+                unimplemented!("unused in resume test")
+            }
+
+            async fn chat_stream(
+                &self,
+                _key: &str,
+                _request: hyperinfer_core::ChatRequest,
+            ) -> Result<crate::ChatStream, hyperinfer_core::HyperInferError> {
+                unimplemented!("unused in resume test")
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = std::sync::Arc::new(crate::session::SessionStore::in_memory().unwrap());
+        let ws = tmp.path().to_string_lossy().to_string();
+        let now = chrono::Utc::now();
+
+        let seed =
+            |id: &str, title: &str, msgs: Vec<hyperinfer_core::ChatMessage>, offset_secs: i64| {
+                let ts = now + chrono::Duration::seconds(offset_secs);
+                store
+                    .upsert_session(&crate::session::PersistedSession {
+                        id: id.to_string(),
+                        title: title.to_string(),
+                        model: "muse-glimmer-1.5-30b".to_string(),
+                        workspace: ws.clone(),
+                        status: crate::session::SessionStatus::Active,
+                        pending_approval: None,
+                        ui_state_json: None,
+                        created_at: ts,
+                        updated_at: ts,
+                    })
+                    .unwrap();
+                store
+                    .append_step(&crate::session::SessionStepRecord {
+                        session_id: id.to_string(),
+                        step_index: 1,
+                        messages: msgs,
+                        tool_results: vec![],
+                        token_usage: None,
+                        pending_approval: None,
+                        git_snapshot_ref: None,
+                        created_at: ts,
+                    })
+                    .unwrap();
+            };
+
+        seed(
+            "aaaa1111-0000-0000-0000-000000000001",
+            "Fix ACP MCP auto_load",
+            vec![
+                hyperinfer_core::ChatMessage::user("Fix ACP MCP auto_load"),
+                hyperinfer_core::ChatMessage::assistant("Done fixing ACP."),
+            ],
+            1,
+        );
+        seed(
+            "bbbb2222-0000-0000-0000-000000000002",
+            "Plan mode live checklist",
+            vec![
+                hyperinfer_core::ChatMessage::user("Plan mode live checklist"),
+                hyperinfer_core::ChatMessage::assistant("Checklist ready."),
+            ],
+            2,
+        );
+        seed(
+            "cccc3333-0000-0000-0000-000000000003",
+            "Fix status bar model",
+            vec![hyperinfer_core::ChatMessage::user("Fix status bar model")],
+            3,
+        );
+
+        let client: std::sync::Arc<dyn crate::ChatBackend> = std::sync::Arc::new(DummyClient);
+        let mut agent = Agent::new(
+            crate::agent::AgentConfig::default(),
+            client,
+            crate::tool::ToolRegistry::new(),
+            crate::tool::ToolContext::new(tmp.path()),
+        );
+        agent.set_session_store(Some(store.clone()), None);
+
+        // No-arg list shows numbered titles
+        let (list_msg, resumed) = execute_resume(&mut agent, None);
+        assert!(!resumed);
+        assert!(list_msg.contains("1. "));
+        assert!(list_msg.contains("Fix ACP MCP auto_load"));
+
+        // Ambiguous keyword ("fix" matches s1 and s3) returns disambiguation list
+        let (ambig_msg, resumed) = execute_resume(&mut agent, Some("fix".into()));
+        assert!(!resumed);
+        assert!(ambig_msg.contains("Multiple sessions match 'fix'"));
+
+        // Multi-word keyword uniquely matches s1 and restores its history
+        let (ok_msg, resumed) = execute_resume(&mut agent, Some("acp mcp".into()));
+        assert!(resumed, "expected resume to succeed, got: {}", ok_msg);
+        assert!(ok_msg.contains("Fix ACP MCP auto_load"));
+        assert!(agent
+            .history()
+            .iter()
+            .any(|m| m.content.contains("Done fixing ACP.")));
+
+        // 1-based index resumes the newest session
+        let (idx_msg, resumed) = execute_resume(&mut agent, Some("1".into()));
+        assert!(
+            resumed,
+            "expected index resume to succeed, got: {}",
+            idx_msg
+        );
+
+        // Completions list newest-first with title labels
+        let comps = build_session_completions(&store, &ws);
+        assert_eq!(comps.len(), 3);
+        assert!(comps.iter().any(|c| c.title == "Plan mode live checklist"));
     }
 }

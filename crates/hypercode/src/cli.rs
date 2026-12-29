@@ -1722,6 +1722,18 @@ impl ReplOutput<'_> {
         }
     }
 
+    /// `/resume <target>`: rebuild the TUI transcript from restored history
+    /// identically to `hypercode --resume <id>`, then show `msg`.
+    fn rebuild_transcript(&mut self, messages: Vec<hyperinfer_core::ChatMessage>, msg: &str) {
+        match self {
+            ReplOutput::Terminal { .. } => println!("{}", msg),
+            ReplOutput::Channel { tx, .. } => {
+                let _ = tx.send(crate::tui::UiUpdate::RebuildTranscript { messages });
+                let _ = tx.send(crate::tui::UiUpdate::System(msg.to_string()));
+            }
+        }
+    }
+
     fn assistant_outcome(&mut self, final_response: &str) {
         match self {
             ReplOutput::Terminal { sink } => {
@@ -2079,6 +2091,11 @@ async fn run_one_prompt(
         models.push(args.agent.model().to_string());
         let _ = args.update_tx.send(UiUpdate::ModelsUpdated(models));
     }
+    if let Some(store) = args.agent.session_store() {
+        let ws = args.agent.workspace_root().to_string_lossy().to_string();
+        let sessions = crate::commands::build_session_completions(store, &ws);
+        let _ = args.update_tx.send(UiUpdate::SessionsUpdated(sessions));
+    }
 
     let should_exit = !cont || shutdown;
     let _ = args.update_tx.send(UiUpdate::TurnFinished { should_exit });
@@ -2218,6 +2235,14 @@ async fn process_repl_input(
             Ok(cmd @ (ReplCommand::Reset | ReplCommand::Clear)) => {
                 let (msg, _) = execute_repl_command(agent, cmd, sandbox_label).await;
                 output.reset_transcript(&msg);
+            }
+            Ok(ReplCommand::Resume { target }) => {
+                let (msg, did_resume) = crate::commands::execute_resume(agent, target);
+                if did_resume {
+                    output.rebuild_transcript(agent.history().to_vec(), &msg);
+                } else {
+                    output.system(&msg);
+                }
             }
             Ok(ReplCommand::Update {
                 check,
@@ -3001,6 +3026,13 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
             ws_context.workspace_root.display(),
             sandbox_label
         );
+        let initial_sessions = SessionStore::open_default()
+            .ok()
+            .map(|store| {
+                let ws = ws_context.workspace_root.to_string_lossy().to_string();
+                crate::commands::build_session_completions(&store, &ws)
+            })
+            .unwrap_or_default();
         viewport.set_completion_context(crate::completions::CompletionContext {
             workspace_root: Some(ws_context.workspace_root.clone()),
             models: vec![model.clone()],
@@ -3009,6 +3041,7 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
                 .into_iter()
                 .map(|l| l.skill.name)
                 .collect(),
+            sessions: initial_sessions,
             max_results: 20,
         });
 

@@ -32,6 +32,14 @@ pub struct CompletionCandidate {
     pub replace_end: usize,
 }
 
+/// Compact session entry for `/resume <title|keywords|id>` autocompletion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCompletion {
+    pub id_prefix: String,
+    pub title: String,
+    pub meta: String,
+}
+
 /// Context needed to generate completions.
 #[derive(Debug, Clone, Default)]
 pub struct CompletionContext {
@@ -40,6 +48,8 @@ pub struct CompletionContext {
     pub mcp_servers: Vec<String>,
     /// Skill names available to `/skills <name>` and `/docs <name>`.
     pub skills: Vec<String>,
+    /// Saved sessions (newest first) available to `/resume <title|keywords|id>`.
+    pub sessions: Vec<SessionCompletion>,
     pub max_results: usize,
 }
 
@@ -108,7 +118,7 @@ pub fn complete(
     if let Some(query) = trimmed.strip_prefix('/') {
         // If there's whitespace after the slash, it's argument completion
         if trimmed.chars().any(char::is_whitespace) {
-            return args::complete_slash_args(&before, cursor, ctx, max_results);
+            return args::complete_slash_args(&before, input, cursor, ctx, max_results);
         }
 
         // Command name completion

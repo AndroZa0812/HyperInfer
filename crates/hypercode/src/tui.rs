@@ -1093,6 +1093,8 @@ pub enum UiUpdate {
     },
     /// Discovered model ids for completion refresh.
     ModelsUpdated(Vec<String>),
+    /// Saved sessions for `/resume ` completion refresh.
+    SessionsUpdated(Vec<crate::completions::SessionCompletion>),
     /// Active primary model changed (e.g. via `/model` or `/resume`).
     ModelChanged(String),
     /// One-line background update notice for the status strip.
@@ -1197,6 +1199,7 @@ impl TuiViewport {
                 models: Vec::new(),
                 mcp_servers: Vec::new(),
                 skills: Vec::new(),
+                sessions: Vec::new(),
                 max_results: 20,
             },
             completion_candidates: Vec::new(),
@@ -1984,6 +1987,13 @@ impl TuiViewport {
 
     pub fn set_completion_models(&mut self, models: Vec<String>) {
         self.completion_context.models = models;
+    }
+
+    pub fn set_completion_sessions(
+        &mut self,
+        sessions: Vec<crate::completions::SessionCompletion>,
+    ) {
+        self.completion_context.sessions = sessions;
     }
 
     /// Set the available skill names for `/skills` / `/docs` completion
@@ -2977,6 +2987,10 @@ impl UiLoopState {
             }
             UiUpdate::ModelsUpdated(models) => {
                 viewport.set_completion_models(models);
+                false
+            }
+            UiUpdate::SessionsUpdated(sessions) => {
+                viewport.set_completion_sessions(sessions);
                 false
             }
             UiUpdate::ModelChanged(model) => {
@@ -5219,6 +5233,7 @@ mod tests {
             models: Vec::new(),
             mcp_servers: Vec::new(),
             skills: Vec::new(),
+            sessions: Vec::new(),
             max_results: 20,
         });
 
