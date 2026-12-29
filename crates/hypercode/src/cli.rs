@@ -277,6 +277,7 @@ pub struct CliOptions {
     pub a2a_token: Option<String>,
     pub a2a_stdio: bool,
     pub acp: bool,
+    pub acp_allow_client_stdio: bool,
     pub web_port: Option<u16>,
     pub web_token: Option<String>,
     pub web_no_open: bool,
@@ -301,6 +302,9 @@ impl Default for CliOptions {
         let use_rtk = std::env::var("HYPERCODE_USE_RTK")
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"))
             .unwrap_or(false);
+        let acp_allow_client_stdio = std::env::var("HYPERCODE_ACP_ALLOW_CLIENT_STDIO")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"))
+            .unwrap_or(false);
         Self {
             model: None,
             editor_model: std::env::var("HYPERCODE_EDITOR_MODEL").ok(),
@@ -317,6 +321,7 @@ impl Default for CliOptions {
             a2a_token: std::env::var("HYPERCODE_A2A_TOKEN").ok(),
             a2a_stdio: false,
             acp: false,
+            acp_allow_client_stdio,
             web_port: None,
             web_token: std::env::var("HYPERCODE_WEB_TOKEN").ok(),
             web_no_open: false,
@@ -479,6 +484,9 @@ impl CliOptions {
                 }
                 "--acp" => {
                     opts.acp = true;
+                }
+                "--acp-allow-client-stdio" => {
+                    opts.acp_allow_client_stdio = true;
                 }
                 "run"
                     if opts.prompt.is_none()
@@ -920,6 +928,7 @@ OPTIONS:
         --a2a-token <TOKEN>    Bearer token for A2A auth (or set HYPERCODE_A2A_TOKEN)
         --a2a-stdio              Start an A2A JSON-RPC 2.0 server over stdin/stdout
         --acp                    Start an ACP JSON-RPC 2.0 server over stdin/stdout
+        --acp-allow-client-stdio Allow client-supplied stdio MCP servers in ACP mode (or set HYPERCODE_ACP_ALLOW_CLIENT_STDIO=1)
         --use-rtk                Wrap bash commands with rtk (requires rtk on PATH)
         --resume [id]            Resume a previous session (default: latest)
         --worktree [NAME]        Create isolated git worktree (default: auto-generated name)
@@ -2672,7 +2681,8 @@ pub async fn run_cli(opts: CliOptions) -> Result<(), CliError> {
         }
         let dispatcher = AcpDispatcher::new(factory, store, ws_context.workspace_root.clone())
             .with_model_options(model_options)
-            .with_require_initialize(true);
+            .with_require_initialize(true)
+            .with_allow_client_mcp_stdio(opts.acp_allow_client_stdio);
         let mut inbound = StdioInbound::new();
         let (outbound, writer) = spawn_stdio_writer();
         dispatcher.serve(&mut inbound, outbound).await;

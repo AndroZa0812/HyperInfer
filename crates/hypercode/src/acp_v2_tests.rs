@@ -1205,9 +1205,9 @@ async fn test_v2_session_new_mcp_servers_validation_and_registration() {
         );
     }
 
-    // Valid stdio + http descriptors register in-memory without writing mcp.json.
+    // Client-supplied stdio MCP servers are rejected by default without explicit opt-in.
     h.send(request(
-        json!(20),
+        json!(15),
         "session/new",
         json!({
             "cwd": h.root().to_string_lossy(),
@@ -1217,7 +1217,25 @@ async fn test_v2_session_new_mcp_servers_validation_and_registration() {
                     "command": "/nonexistent-acp-mcp-binary",
                     "args": ["--flag"],
                     "env": [{"name": "API_KEY", "value": "secret"}]
-                },
+                }
+            ]
+        }),
+    ))
+    .await;
+    let stdio_err = h.next_response().await;
+    assert_eq!(
+        stdio_err["error"]["code"],
+        errors::INVALID_PARAMS,
+        "stdio MCP server must be rejected without explicit opt-in: {stdio_err}"
+    );
+
+    // HTTP client-supplied MCP servers are still accepted by default without opt-in.
+    h.send(request(
+        json!(16),
+        "session/new",
+        json!({
+            "cwd": h.root().to_string_lossy(),
+            "mcpServers": [
                 {
                     "type": "http",
                     "name": "remote-http",
@@ -1228,7 +1246,85 @@ async fn test_v2_session_new_mcp_servers_validation_and_registration() {
         }),
     ))
     .await;
-    let (_notes, created) = h.collect().await;
+    let (_notes, http_created) = h.collect().await;
+    assert!(
+        http_created["result"]["sessionId"].is_string(),
+        "HTTP client MCP server should be accepted by default: {http_created}"
+    );
+    assert!(
+        !h.root().join(".hypercode/mcp.json").exists(),
+        "client-supplied mcpServers must not be persisted to disk"
+    );
+
+    // With explicit opt-in, valid stdio + http descriptors register in-memory without writing mcp.json.
+    let workspace_opt = tempfile::TempDir::new().unwrap();
+    let root_opt = workspace_opt.path().to_path_buf();
+    let backend_opt = Arc::new(MockBackend {
+        delay_ms: 0,
+        calls: AtomicUsize::new(0),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let store_opt = Arc::new(SessionStore::in_memory().unwrap());
+    let (fr, fb) = (root_opt.clone(), backend_opt.clone());
+    let factory_opt: AgentFactory = Arc::new(move |_cwd: PathBuf| {
+        Agent::new(
+            AgentConfig {
+                model: "mock".into(),
+                api_key_id: "k".into(),
+                max_steps: 5,
+                approval_mode: ApprovalMode::AutoApprove,
+                ..Default::default()
+            },
+            fb.clone(),
+            ToolRegistry::with_read_only_tools(),
+            ToolContext::new(fr.clone()),
+        )
+    });
+    let dispatcher_opt = Arc::new(
+        AcpDispatcher::new(factory_opt, Some(store_opt.clone()), root_opt.clone())
+            .with_allow_client_mcp_stdio(true),
+    );
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(32);
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel(32);
+    tokio::spawn(async move {
+        let mut inbound = ChannelInbound { rx: in_rx };
+        dispatcher_opt
+            .serve(&mut inbound, AcpOutbound::new(out_tx))
+            .await;
+    });
+    let mut h_opt = Harness {
+        in_tx,
+        out_rx,
+        store: store_opt,
+        workspace: workspace_opt,
+        backend: backend_opt,
+    };
+    let _ = h_opt.initialize(json!(2)).await;
+
+    h_opt
+        .send(request(
+            json!(20),
+            "session/new",
+            json!({
+                "cwd": h_opt.root().to_string_lossy(),
+                "mcpServers": [
+                    {
+                        "name": "local-stdio",
+                        "command": "/nonexistent-acp-mcp-binary",
+                        "args": ["--flag"],
+                        "env": [{"name": "API_KEY", "value": "secret"}]
+                    },
+                    {
+                        "type": "http",
+                        "name": "remote-http",
+                        "url": "http://127.0.0.1:1/mcp",
+                        "headers": {"Authorization": "Bearer tok"}
+                    }
+                ]
+            }),
+        ))
+        .await;
+    let (_notes, created) = h_opt.collect().await;
     let session_id = created["result"]["sessionId"]
         .as_str()
         .expect("sessionId")
@@ -1236,23 +1332,24 @@ async fn test_v2_session_new_mcp_servers_validation_and_registration() {
 
     // Ephemeral registration must NOT create `.hypercode/mcp.json` on disk.
     assert!(
-        !h.root().join(".hypercode/mcp.json").exists(),
+        !h_opt.root().join(".hypercode/mcp.json").exists(),
         "client-supplied mcpServers must not be persisted to disk"
     );
 
     // Verify both servers are registered on the session's McpManager via `/mcp list`.
-    h.send(request(
-        json!(21),
-        "session/prompt",
-        json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "/mcp list"}]}),
-    ))
-    .await;
-    let (_pre, resp) = h.collect().await;
+    h_opt
+        .send(request(
+            json!(21),
+            "session/prompt",
+            json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "/mcp list"}]}),
+        ))
+        .await;
+    let (_pre, resp) = h_opt.collect().await;
     assert!(resp["result"]["messageId"].is_string());
 
     let mut chunks = String::new();
     for _ in 0..30 {
-        let msg = h.reply().await;
+        let msg = h_opt.reply().await;
         let Some(update) = msg.get("params").and_then(|p| p.get("update")) else {
             continue;
         };
@@ -1273,6 +1370,105 @@ async fn test_v2_session_new_mcp_servers_validation_and_registration() {
         chunks.contains("remote-http"),
         "expected remote-http in /mcp list: {chunks}"
     );
+}
+
+#[tokio::test]
+async fn test_shared_source_rejects_client_mcp_servers() {
+    struct DummyRunner;
+    #[async_trait]
+    impl AttachedTurn for DummyRunner {
+        async fn run_turn_with_io(
+            &self,
+            _prompt: String,
+            _token: tokio_util::sync::CancellationToken,
+            _sink: Arc<dyn crate::agent::EventSink>,
+            _handler: Arc<dyn crate::agent::ApprovalHandler>,
+        ) -> Result<crate::agent::TurnOutcome, crate::agent::AgentError> {
+            unreachable!()
+        }
+    }
+
+    struct DummySource {
+        session: AttachedSession,
+    }
+    #[async_trait]
+    impl SessionSource for DummySource {
+        async fn resolve(&self, id: &str) -> Option<AttachedSession> {
+            (id == "shared-1").then(|| self.session.clone())
+        }
+        async fn create(
+            &self,
+            _cwd: &std::path::Path,
+        ) -> Result<(String, AttachedSession), String> {
+            Ok(("shared-1".into(), self.session.clone()))
+        }
+        async fn load(&self, id: &str, _cwd: &std::path::Path) -> Result<AttachedSession, String> {
+            self.resolve(id).await.ok_or_else(|| "not found".into())
+        }
+    }
+
+    let workspace = tempfile::TempDir::new().unwrap();
+    let root = workspace.path().to_path_buf();
+    let source = Arc::new(DummySource {
+        session: AttachedSession {
+            turn: Arc::new(TurnHandle::new()),
+            runner: Arc::new(DummyRunner),
+        },
+    });
+    let dispatcher = Arc::new(AcpDispatcher::from_source(source, root.clone()));
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut inbound = ChannelInbound { rx: in_rx };
+        dispatcher
+            .serve(&mut inbound, AcpOutbound::new(out_tx))
+            .await;
+    });
+
+    // session/new with non-empty mcpServers must be rejected on shared-source sessions.
+    in_tx
+        .send(
+            request(
+                json!(1),
+                "session/new",
+                json!({
+                    "cwd": root.to_string_lossy(),
+                    "mcpServers": [{
+                        "type": "http",
+                        "name": "remote-http",
+                        "url": "http://127.0.0.1:1/mcp"
+                    }]
+                }),
+            )
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let new_reply: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+    assert_eq!(new_reply["error"]["code"], errors::INVALID_PARAMS);
+
+    // session/load with non-empty mcpServers must also be rejected on shared-source sessions.
+    in_tx
+        .send(
+            request(
+                json!(2),
+                "session/load",
+                json!({
+                    "sessionId": "shared-1",
+                    "cwd": root.to_string_lossy(),
+                    "mcpServers": [{
+                        "type": "http",
+                        "name": "remote-http",
+                        "url": "http://127.0.0.1:1/mcp"
+                    }]
+                }),
+            )
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let load_reply: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+    assert_eq!(load_reply["error"]["code"], errors::INVALID_PARAMS);
 }
 
 #[tokio::test]

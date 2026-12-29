@@ -836,6 +836,7 @@ fn parse_kv_pairs(val: Option<&Value>, field: &str) -> Result<HashMap<String, St
 /// Parse and validate ACP `params.mcpServers` into `McpServerConfig` entries.
 pub(crate) fn parse_acp_mcp_servers(
     params: &Value,
+    allow_stdio: bool,
 ) -> Result<Vec<crate::mcp::McpServerConfig>, String> {
     let Some(raw) = params.get("mcpServers") else {
         return Ok(Vec::new());
@@ -874,6 +875,11 @@ pub(crate) fn parse_acp_mcp_servers(
                 crate::mcp::McpTransport::Sse { url, headers }
             }
             None | Some("stdio") => {
+                if !allow_stdio {
+                    return Err(format!(
+                        "client-supplied stdio MCP server '{name}' is disabled; start HyperCode with --acp-allow-client-stdio or HYPERCODE_ACP_ALLOW_CLIENT_STDIO=1 to opt in"
+                    ));
+                }
                 let command = obj
                     .get("command")
                     .and_then(Value::as_str)
@@ -1105,6 +1111,8 @@ pub struct AcpDispatcher {
     initialized: Arc<AtomicBool>,
     /// Negotiated protocol version (1 by default for legacy callers).
     negotiated_version: Arc<AtomicI64>,
+    /// Explicit opt-in required before accepting client-supplied stdio MCP servers.
+    allow_client_mcp_stdio: bool,
 }
 
 impl AcpDispatcher {
@@ -1129,7 +1137,13 @@ impl AcpDispatcher {
             require_initialize: false,
             initialized: Arc::new(AtomicBool::new(false)),
             negotiated_version: Arc::new(AtomicI64::new(ACP_PROTOCOL_VERSION)),
+            allow_client_mcp_stdio: false,
         }
+    }
+
+    pub fn with_allow_client_mcp_stdio(mut self, allow: bool) -> Self {
+        self.allow_client_mcp_stdio = allow;
+        self
     }
 
     pub fn with_available_models(mut self, models: Vec<String>) -> Self {
@@ -1517,7 +1531,10 @@ impl AcpDispatcher {
             Some(c) => c,
             None => return error_response(id, errors::INVALID_PARAMS, "missing cwd", None),
         };
-        let mcp_servers = match parse_acp_mcp_servers(&params) {
+        let mcp_servers = match parse_acp_mcp_servers(
+            &params,
+            self.session_source.is_some() || self.allow_client_mcp_stdio,
+        ) {
             Ok(servers) => servers,
             Err(msg) => return error_response(id, errors::INVALID_PARAMS, &msg, None),
         };
@@ -1526,6 +1543,14 @@ impl AcpDispatcher {
             Err(msg) => return error_response(id, errors::INVALID_PARAMS, &msg, None),
         };
         if let Some(source) = &self.session_source {
+            if !mcp_servers.is_empty() {
+                return error_response(
+                    id,
+                    errors::INVALID_PARAMS,
+                    "client-supplied mcpServers are not supported on shared-source sessions",
+                    None,
+                );
+            }
             return match source.create(&cwd).await {
                 Ok((session_id, _attached)) => {
                     self.closed_sessions
@@ -1680,11 +1705,22 @@ impl AcpDispatcher {
                 ))
             }
         };
-        let mcp_servers = match parse_acp_mcp_servers(&params) {
+        let mcp_servers = match parse_acp_mcp_servers(
+            &params,
+            self.session_source.is_some() || self.allow_client_mcp_stdio,
+        ) {
             Ok(servers) => servers,
             Err(msg) => return Some(error_response(id, errors::INVALID_PARAMS, &msg, None)),
         };
         if let Some(source) = &self.session_source {
+            if !mcp_servers.is_empty() {
+                return Some(error_response(
+                    id,
+                    errors::INVALID_PARAMS,
+                    "client-supplied mcpServers are not supported on shared-source sessions",
+                    None,
+                ));
+            }
             return match source.load(&session_id, &cwd).await {
                 Ok(attached) => {
                     // Replay the live conversation before the response so a
@@ -2344,7 +2380,6 @@ impl AcpDispatcher {
                 self.permission_timeout,
             ));
             let connection_turns = connection_turns.clone();
-            let workspace_root = self.workspace_root.clone();
             tokio::spawn(async move {
                 struct SharedTurnGuard(
                     Arc<TurnHandle>,
@@ -2366,7 +2401,7 @@ impl AcpDispatcher {
                     connection_turns.clone(),
                     session_id.clone(),
                 );
-                let mut effective_prompt = prompt;
+                let effective_prompt = prompt;
                 let outcome = if effective_prompt.trim_start().starts_with('/') {
                     match attached
                         .runner
@@ -2392,12 +2427,6 @@ impl AcpDispatcher {
                                 .await
                         }
                         crate::acp_slash::AcpSlashAction::NotHandled => {
-                            if let Some(expanded) = crate::acp_slash::expand_skill_prompt(
-                                &workspace_root,
-                                &effective_prompt,
-                            ) {
-                                effective_prompt = expanded;
-                            }
                             attached
                                 .runner
                                 .run_turn_with_io(effective_prompt, token, sink, handler)
@@ -2606,7 +2635,7 @@ impl AcpDispatcher {
                                             }
                                         }),
                                     );
-                                    let _ = outbound.try_send(cfg_note.to_string());
+                                    let _ = outbound.send(cfg_note.to_string()).await;
                                 }
                                 Ok(crate::agent::TurnOutcome {
                                     final_response: output,

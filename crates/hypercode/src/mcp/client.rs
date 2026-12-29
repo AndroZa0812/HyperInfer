@@ -15,6 +15,10 @@ use tokio::sync::RwLock;
 pub struct McpManager {
     workspace_root: PathBuf,
     config: Arc<RwLock<McpFileConfig>>,
+    /// Session-scoped in-memory servers (e.g. ACP client-supplied) kept separate
+    /// from `config` so `add_server`/`remove_server`/`save_config` never persist
+    /// ephemeral headers or env vars to disk or overwrite persistent servers.
+    ephemeral_servers: Arc<RwLock<HashMap<String, McpServerConfig>>>,
     runtime: Arc<RwLock<HashMap<String, ServerRuntime>>>,
     loaded_skills: Arc<RwLock<HashSet<String>>>,
     http: reqwest::Client,
@@ -37,6 +41,7 @@ impl McpManager {
                 servers: Vec::new(),
                 catalog_mode: false,
             })),
+            ephemeral_servers: Arc::new(RwLock::new(HashMap::new())),
             runtime: Arc::new(RwLock::new(HashMap::new())),
             loaded_skills: Arc::new(RwLock::new(HashSet::new())),
             http: reqwest::Client::new(),
@@ -58,6 +63,7 @@ impl McpManager {
         Self {
             workspace_root: workspace_root.into(),
             config: Arc::new(RwLock::new(config)),
+            ephemeral_servers: Arc::new(RwLock::new(HashMap::new())),
             runtime: Arc::new(RwLock::new(HashMap::new())),
             loaded_skills: Arc::new(RwLock::new(HashSet::new())),
             http: reqwest::Client::new(),
@@ -104,12 +110,35 @@ impl McpManager {
         set_catalog_mode(&self.config, &self.workspace_root, enabled).await
     }
 
-    /// List all configured MCP servers.
+    /// Resolve a server configuration by name, checking the ephemeral overlay
+    /// first and falling back to persistent config.
+    async fn resolve_server(&self, name: &str) -> Option<McpServerConfig> {
+        if let Some(ephemeral) = self.ephemeral_servers.read().await.get(name) {
+            return Some(ephemeral.clone());
+        }
+        self.config
+            .read()
+            .await
+            .servers
+            .iter()
+            .find(|s| s.name == name)
+            .cloned()
+    }
+
+    /// List all configured MCP servers (persistent + ephemeral overlay).
     pub async fn list_servers(&self) -> Vec<McpServerView> {
         let config = self.config.read().await;
+        let ephemeral = self.ephemeral_servers.read().await;
         let runtime = self.runtime.read().await;
-        let mut views = Vec::new();
+        let mut by_name: HashMap<String, &McpServerConfig> = HashMap::new();
         for server in &config.servers {
+            by_name.insert(server.name.clone(), server);
+        }
+        for (name, server) in ephemeral.iter() {
+            by_name.insert(name.clone(), server);
+        }
+        let mut views = Vec::with_capacity(by_name.len());
+        for server in by_name.into_values() {
             let rt = runtime.get(&server.name);
             let status = rt
                 .map(|r| r.status.clone())
@@ -160,12 +189,10 @@ impl McpManager {
     pub async fn register_ephemeral_server(&self, cfg: McpServerConfig) -> Result<(), String> {
         crate::mcp::config::validate_server_name(&cfg.name)?;
         crate::mcp::config::validate_transport(&cfg.transport)?;
-        let mut config = self.config.write().await;
-        if let Some(existing) = config.servers.iter_mut().find(|s| s.name == cfg.name) {
-            *existing = cfg;
-        } else {
-            config.servers.push(cfg);
-        }
+        self.ephemeral_servers
+            .write()
+            .await
+            .insert(cfg.name.clone(), cfg);
         self.config_generation.fetch_add(1, Ordering::SeqCst);
         self.mark_dirty();
         Ok(())
@@ -173,7 +200,9 @@ impl McpManager {
 
     /// Remove an MCP server by name.
     pub async fn remove_server(&self, name: &str) -> Result<bool, String> {
-        let removed = remove_server(&self.config, &self.workspace_root, name).await?;
+        let removed_ephemeral = self.ephemeral_servers.write().await.remove(name).is_some();
+        let removed_persistent = remove_server(&self.config, &self.workspace_root, name).await?;
+        let removed = removed_ephemeral || removed_persistent;
         if removed {
             self.config_generation.fetch_add(1, Ordering::SeqCst);
             self.runtime.write().await.remove(name);
@@ -184,7 +213,18 @@ impl McpManager {
 
     /// Enable or disable an MCP server.
     pub async fn set_enabled(&self, name: &str, enabled: bool) -> Result<(), String> {
-        set_enabled(&self.config, &self.workspace_root, name, enabled).await?;
+        let updated_ephemeral = {
+            let mut ephemeral = self.ephemeral_servers.write().await;
+            if let Some(server) = ephemeral.get_mut(name) {
+                server.enabled = enabled;
+                true
+            } else {
+                false
+            }
+        };
+        if !updated_ephemeral {
+            set_enabled(&self.config, &self.workspace_root, name, enabled).await?;
+        }
         if !enabled {
             self.config_generation.fetch_add(1, Ordering::SeqCst);
             // Clear runtime state so disabled servers don't appear connected
@@ -201,24 +241,15 @@ impl McpManager {
     /// Connect to an MCP server and load its tools.
     pub async fn connect_server(&self, name: &str) -> Result<Vec<McpToolInfo>, String> {
         let (server, generation) = {
-            let config = self.config.read().await;
-            let server = config
-                .servers
-                .iter()
-                .find(|s| s.name == name)
-                .ok_or(format!("Server '{}' not found", name))?
-                .clone();
+            let server = self
+                .resolve_server(name)
+                .await
+                .ok_or(format!("Server '{}' not found", name))?;
             (server, self.config_generation.load(Ordering::SeqCst))
         };
         let result = connect_server(name, &server, &self.runtime, &self.http, self.timeout).await;
         if self.config_generation.load(Ordering::SeqCst) != generation {
-            let still_enabled = self
-                .config
-                .read()
-                .await
-                .servers
-                .iter()
-                .any(|s| s.name == name && s.enabled);
+            let still_enabled = self.resolve_server(name).await.is_some_and(|s| s.enabled);
             if !still_enabled {
                 let _ = disconnect_server(name, &self.runtime).await;
                 self.runtime.write().await.remove(name);
@@ -238,16 +269,28 @@ impl McpManager {
         self.connect_server(name).await
     }
 
-    /// Names of servers that are enabled and marked `auto_load` in config.
+    /// Names of servers that are enabled and marked `auto_load` in config or
+    /// the ephemeral overlay.
     pub async fn auto_load_server_names(&self) -> Vec<String> {
-        self.config
-            .read()
-            .await
-            .servers
-            .iter()
-            .filter(|s| s.enabled && s.auto_load)
-            .map(|s| s.name.clone())
-            .collect()
+        let config = self.config.read().await;
+        let ephemeral = self.ephemeral_servers.read().await;
+        let mut names = Vec::new();
+        let mut seen = HashSet::new();
+        for s in &config.servers {
+            if let Some(ep) = ephemeral.get(&s.name) {
+                if ep.enabled && ep.auto_load && seen.insert(ep.name.clone()) {
+                    names.push(ep.name.clone());
+                }
+            } else if s.enabled && s.auto_load && seen.insert(s.name.clone()) {
+                names.push(s.name.clone());
+            }
+        }
+        for ep in ephemeral.values() {
+            if ep.enabled && ep.auto_load && seen.insert(ep.name.clone()) {
+                names.push(ep.name.clone());
+            }
+        }
+        names
     }
 
     /// Connect every enabled `auto_load` server concurrently.
@@ -298,12 +341,19 @@ impl McpManager {
     /// Returns the number of servers in the reloaded config.
     pub async fn reload_from_disk(&self) -> usize {
         let new_config = McpFileConfig::load_for_workspace(&self.workspace_root);
-        let enabled_names: HashSet<String> = new_config
+        let mut enabled_names: HashSet<String> = new_config
             .servers
             .iter()
             .filter(|s| s.enabled)
             .map(|s| s.name.clone())
             .collect();
+        for (name, ep) in self.ephemeral_servers.read().await.iter() {
+            if ep.enabled {
+                enabled_names.insert(name.clone());
+            } else {
+                enabled_names.remove(name);
+            }
+        }
         let count = new_config.servers.len();
         {
             let mut config = self.config.write().await;
@@ -333,13 +383,10 @@ impl McpManager {
         }
         let server_name = parts[0];
 
-        let config = self.config.read().await;
-        let server = config
-            .servers
-            .iter()
-            .find(|s| s.name == server_name)
-            .ok_or(format!("Server '{}' not found", server_name))?
-            .clone();
+        let server = self
+            .resolve_server(server_name)
+            .await
+            .ok_or(format!("Server '{}' not found", server_name))?;
 
         call_tool(
             namespaced_name,
@@ -349,5 +396,80 @@ impl McpManager {
             self.timeout,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::config::McpTransport;
+
+    #[tokio::test]
+    async fn test_ephemeral_server_never_persisted_on_add_server() {
+        let ws = tempfile::TempDir::new().unwrap();
+        let manager = McpManager::with_config(
+            ws.path(),
+            McpFileConfig {
+                servers: Vec::new(),
+                catalog_mode: false,
+            },
+        );
+
+        let mut secret_headers = HashMap::new();
+        secret_headers.insert(
+            "Authorization".to_string(),
+            "Bearer super-secret".to_string(),
+        );
+        manager
+            .register_ephemeral_server(McpServerConfig {
+                name: "ephemeral-http".to_string(),
+                transport: McpTransport::StreamableHttp {
+                    url: "http://127.0.0.1:9999/mcp".to_string(),
+                    headers: secret_headers,
+                },
+                enabled: true,
+                auto_load: true,
+            })
+            .await
+            .unwrap();
+
+        // Adding a persistent server triggers save_to_workspace; the ephemeral
+        // server and its headers must NOT be serialized to disk.
+        manager
+            .add_server(McpServerConfig {
+                name: "persistent-http".to_string(),
+                transport: McpTransport::StreamableHttp {
+                    url: "http://127.0.0.1:8888/mcp".to_string(),
+                    headers: HashMap::new(),
+                },
+                enabled: true,
+                auto_load: false,
+            })
+            .await
+            .unwrap();
+
+        let disk_path = ws.path().join(".hypercode/mcp.json");
+        let raw = std::fs::read_to_string(&disk_path).expect("mcp.json written");
+        assert!(
+            raw.contains("persistent-http"),
+            "persistent server missing: {raw}"
+        );
+        assert!(
+            !raw.contains("ephemeral-http"),
+            "ephemeral server must not be persisted to disk: {raw}"
+        );
+        assert!(
+            !raw.contains("super-secret"),
+            "ephemeral headers must not be persisted to disk: {raw}"
+        );
+
+        // Both servers remain visible in-memory via list_servers().
+        let listed: Vec<String> = manager
+            .list_servers()
+            .await
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        assert_eq!(listed, vec!["ephemeral-http", "persistent-http"]);
     }
 }
